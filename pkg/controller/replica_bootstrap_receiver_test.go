@@ -505,6 +505,14 @@ func testReplicaBootstrapReceiverOffsets(t *testing.T, legacy bool) {
 	require.Equal(t, committedEnd, p.GetHWM())
 	if legacy {
 		require.ErrorIs(t, c.ConsumerOperationsReadinessError(), coordinator.ErrConsumerMetadataRecovering)
+		require.ErrorIs(t, h.RecoverDistributedConsumerMetadata(context.Background()), ErrConsumerRecoveryPending)
+		// The transfer only installs the local log. The replay becomes eligible
+		// after the controller's separate ISR admission is visible in Raft.
+		for id := 0; id < def.Partitions; id++ {
+			metadata := state.GetPartitionMetadata(fmt.Sprintf("%s-%d", def.Name, id))
+			metadata.ISR = append(metadata.ISR, request.BrokerID)
+			applyProjectionMetadata(t, state, id, metadata)
+		}
 		require.NoError(t, h.RecoverDistributedConsumerMetadata(context.Background()))
 		offset, found := c.GetOffset("workers", "orders", 0)
 		require.True(t, found)

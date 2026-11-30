@@ -257,3 +257,113 @@ func TestBuildEmptyISRRecoveryProofsForZeroAndDataHWM(t *testing.T) {
 		})
 	}
 }
+
+func emptyISRReplicaWithTail(t *testing.T, tail string) (*BrokerFSM, *topic.Partition) {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.LogDir = t.TempDir()
+	cfg.EnabledDistribution = true
+	cfg.DiskMinFreeBytes = 1
+	cfg.DiskMinFreePercent = 0.1
+	dm := disk.NewDiskManager(cfg)
+	tm := topic.NewTopicManager(cfg, dm, nil)
+	t.Cleanup(func() { tm.Stop(); dm.CloseAllHandlers() })
+	require.NoError(t, tm.CreateTopic("orders", 1, false, true))
+	local := tm.GetTopic("orders")
+	partition, err := local.GetPartition(0)
+	require.NoError(t, err)
+	records := []types.Message{{Offset: 0, Payload: "committed", LeaderEpoch: 7, AppendTimeMS: 1}}
+	if tail != "" {
+		records = append(records, types.Message{Offset: 1, Payload: tail, LeaderEpoch: 7, AppendTimeMS: 2})
+	}
+	require.NoError(t, partition.ReplicaAppendWithMode(records, true))
+	require.NoError(t, partition.ApplyReplicaHWM(1))
+	partition.FlushDisk()
+	state := newEmptyISRRecoveryFSM(t, 1)
+	state.tm = tm
+	definition := local.Definition()
+	state.topicState[definition.Name] = &definition
+	return state, partition
+}
+
+func TestEmptyISRRecoveryRepairsUncommittedTailsBeforeRestoringQuorum(t *testing.T) {
+	var proofs []ISRCatchupProof
+	var authority *BrokerFSM
+	for i, tail := range []string{"uncommitted-a", "", "uncommitted-b"} {
+		state, partition := emptyISRReplicaWithTail(t, tail)
+		if tail != "" {
+			require.EqualValues(t, 2, partition.NextOffset())
+		}
+		before, err := partition.ReplicaLineagePrefixContext(context.Background(), 1)
+		require.NoError(t, err)
+		local, err := state.BuildEmptyISRRecoveryProofsContext(context.Background(), []string{"node-1", "node-2", "node-3"}[i])
+		require.NoError(t, err)
+		require.Len(t, local, 1)
+		require.EqualValues(t, 1, partition.NextOffset())
+		require.EqualValues(t, 1, partition.GetHWM())
+		after, err := partition.ReplicaLineagePrefixContext(context.Background(), 1)
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+		require.Equal(t, &after, local[0].LineagePrefix)
+		proofs = append(proofs, local[0])
+		authority = state
+	}
+	_, ready, err := authority.BuildISREmptyRecoveryCommand(proofs[1:2])
+	require.NoError(t, err)
+	require.False(t, ready)
+	command, ready, err := authority.BuildISREmptyRecoveryCommand(proofs)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Nil(t, applyEmptyISRRecovery(t, authority, command))
+	require.Equal(t, []string{"node-1", "node-2"}, authority.GetPartitionMetadata("orders-0").ISR)
+}
+
+func TestEmptyISRRecoveryKeepsTailWithoutCurrentAuthority(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*PartitionMetadata)
+	}{
+		{"unknown HWM", func(meta *PartitionMetadata) { meta.CommittedHWMKnown = false }},
+		{"different HWM", func(meta *PartitionMetadata) { meta.CommittedHWM++ }},
+		{"nonempty ISR", func(meta *PartitionMetadata) { meta.ISR = []string{"node-2"} }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			state, partition := emptyISRReplicaWithTail(t, "uncommitted")
+			test.change(state.partitionMetadata["orders-0"])
+			proofs, err := state.BuildEmptyISRRecoveryProofsContext(context.Background(), "node-1")
+			require.NoError(t, err)
+			require.Empty(t, proofs)
+			require.EqualValues(t, 2, partition.NextOffset())
+		})
+	}
+
+	t.Run("leadership changed during proof", func(t *testing.T) {
+		state, partition := emptyISRReplicaWithTail(t, "uncommitted")
+		ctx := context.Background()
+		candidates, err := state.emptyISRProofCandidates(ctx, "node-1")
+		require.NoError(t, err)
+		require.Len(t, candidates, 1)
+		state.partitionMetadata["orders-0"].LeaderEpoch++
+		_, err = state.buildEmptyISRRecoveryProof(ctx, candidates[0])
+		require.ErrorContains(t, err, "authority changed")
+		require.EqualValues(t, 2, partition.NextOffset())
+	})
+
+	t.Run("local generation changed at the same offsets", func(t *testing.T) {
+		state, partition := emptyISRReplicaWithTail(t, "old tail")
+		ctx := context.Background()
+		candidates, err := state.emptyISRProofCandidates(ctx, "node-1")
+		require.NoError(t, err)
+		require.Len(t, candidates, 1)
+		require.NoError(t, partition.TruncateReplicaTail(1))
+		require.NoError(t, partition.ReplicaAppendWithMode([]types.Message{
+			{Offset: 1, Payload: "new tail", LeaderEpoch: 7, AppendTimeMS: 3},
+		}, true))
+		partition.FlushDisk()
+		_, err = state.buildEmptyISRRecoveryProof(ctx, candidates[0])
+		require.ErrorIs(t, err, disk.ErrStaleContentGeneration)
+		require.EqualValues(t, 2, partition.NextOffset())
+		require.EqualValues(t, 1, partition.GetHWM())
+	})
+}

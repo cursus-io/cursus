@@ -72,6 +72,38 @@ func TestLegacyRecoveryAcrossRoutingActivation(t *testing.T) {
 	}
 }
 
+func TestLegacyStartupWaitsForLocalReplicaToRejoinISR(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.EnabledDistribution = true
+	cfg.LogDir = t.TempDir()
+	tm := topic.NewTopicManager(cfg, &testMockHandlerProvider{}, nil)
+	t.Cleanup(tm.Stop)
+	c, err := coordinator.NewCoordinatorAwaitingDistributedRecovery(context.Background(), cfg, tm)
+	require.NoError(t, err)
+	t.Cleanup(c.Stop)
+	require.NoError(t, c.ImportStateWithRecovery(nil, nil))
+	state := fsm.NewBrokerFSM(tm, c)
+	registerRoutingBroker(t, state, "local")
+	registerRoutingBroker(t, state, "remote")
+	installRoutingOffsetsTopology(t, state, "remote")
+	h := newCoordinatorRoutingHandler("local", state, c)
+	h.TopicManager = tm
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	metadata := state.GetPartitionMetadata(config.ConsumerOffsetsTopicName + "-0")
+	metadata.Replicas = append(metadata.Replicas, "local")
+	applyProjectionMetadata(t, state, 0, metadata)
+
+	require.ErrorContains(t, h.RecoverDistributedConsumerMetadata(context.Background()), "replica 0 is outside ISR")
+	require.True(t, c.ConsumerRecoveryRequirement().StartupPending)
+	require.ErrorIs(t, c.ConsumerOperationsReadinessError(), coordinator.ErrConsumerMetadataRecovering)
+
+	metadata.ISR = append(metadata.ISR, "local")
+	applyProjectionMetadata(t, state, 0, metadata)
+	require.NoError(t, h.RecoverDistributedConsumerMetadata(context.Background()))
+	require.False(t, c.ConsumerRecoveryRequirement().Pending())
+	require.NoError(t, c.ConsumerOperationsReadinessError())
+}
+
 func TestLegacyRecoveryRequiresPhysicalCommittedCoverage(t *testing.T) {
 	for _, fault := range []string{"none", "gap", "prefix", "tail", "corrupt", "uncommitted tail"} {
 		t.Run(fault, func(t *testing.T) {

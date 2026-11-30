@@ -25,6 +25,7 @@ type emptyISRProofCandidate struct {
 	local      *topic.Partition
 	generation disk.ContentGeneration
 	anchor     uint64
+	leo        uint64
 	compacted  bool
 }
 
@@ -111,7 +112,8 @@ func (f *BrokerFSM) emptyISRProofCandidates(ctx context.Context, brokerID string
 		if err != nil || partition.BootstrapPending() || partition.SnapshotRecoveryPending() || partition.RecoveryError() != nil {
 			continue
 		}
-		if partition.NextOffset() != input.metadata.CommittedHWM || partition.GetHWM() != input.metadata.CommittedHWM {
+		leo := partition.NextOffset()
+		if leo < input.metadata.CommittedHWM || partition.GetHWM() != input.metadata.CommittedHWM {
 			continue
 		}
 		generation, err := partition.CaptureReplicaContentGeneration(ctx)
@@ -133,7 +135,7 @@ func (f *BrokerFSM) emptyISRProofCandidates(ctx context.Context, brokerID string
 		}
 		candidates = append(candidates, emptyISRProofCandidate{
 			key: input.key, topic: topicName, partition: partitionID, metadata: input.metadata,
-			definition: *input.definition, broker: brokerCopy, local: partition, generation: generation, anchor: anchor,
+			definition: *input.definition, broker: brokerCopy, local: partition, generation: generation, anchor: anchor, leo: leo,
 			compacted: config.HasCleanupPolicy(input.definition.Policy.CleanupPolicy, config.CleanupPolicyCompact),
 		})
 	}
@@ -152,7 +154,7 @@ func (f *BrokerFSM) buildEmptyISRRecoveryProof(ctx context.Context, candidate em
 		if err == nil {
 			proof.RecoveryProtocol = IndexedRecoveryProtocolVersion
 			proof.LineagePrefix = &lineage
-			return proof, f.revalidateEmptyISRProofCandidate(ctx, candidate)
+			return proof, f.finishEmptyISRProof(ctx, candidate)
 		}
 		if !errors.Is(err, disk.ErrLineageUnsupported) {
 			return ISRCatchupProof{}, err
@@ -170,10 +172,21 @@ func (f *BrokerFSM) buildEmptyISRRecoveryProof(ctx context.Context, candidate em
 	}
 	proof.RecoveryProtocol = BootstrapRecoveryProtocolVersion
 	proof.RetainedPrefix = &retained.Proof
-	return proof, f.revalidateEmptyISRProofCandidate(ctx, candidate)
+	return proof, f.finishEmptyISRProof(ctx, candidate)
 }
 
-func (f *BrokerFSM) revalidateEmptyISRProofCandidate(ctx context.Context, candidate emptyISRProofCandidate) error {
+func (f *BrokerFSM) finishEmptyISRProof(ctx context.Context, candidate emptyISRProofCandidate) error {
+	hwm := candidate.metadata.CommittedHWM
+	var prepared *topic.ReplicaRollbackPreparation
+	if candidate.leo > hwm {
+		// Prepare from the same committed prefix certified by the proof without
+		// holding the FSM gates during the disk scan.
+		var err error
+		prepared, err = candidate.local.PrepareReplicaRollbackContext(ctx, hwm, candidate.leo, nil, 0)
+		if err != nil {
+			return err
+		}
+	}
 	unlock, err := lockSourceContext(ctx, &f.transitionMu, &f.materializationMu)
 	if err != nil {
 		return err
@@ -195,11 +208,19 @@ func (f *BrokerFSM) revalidateEmptyISRProofCandidate(ctx context.Context, candid
 		return fmt.Errorf("empty ISR local topic changed")
 	}
 	partition, err := localTopic.GetPartition(candidate.partition)
-	if err != nil || partition != candidate.local || partition.NextOffset() != candidate.metadata.CommittedHWM || partition.GetHWM() != candidate.metadata.CommittedHWM ||
+	if err != nil || partition != candidate.local || partition.NextOffset() != candidate.leo || partition.GetHWM() != hwm ||
 		partition.BootstrapPending() || partition.SnapshotRecoveryPending() || partition.RecoveryError() != nil {
 		return fmt.Errorf("empty ISR local partition changed")
 	}
-	return partition.CheckReplicaContentGeneration(ctx, candidate.generation)
+	if err := partition.CheckReplicaContentGeneration(ctx, candidate.generation); err != nil {
+		return err
+	}
+	if prepared != nil {
+		// Empty ISR, the authoritative HWM and the prepared storage generation
+		// still agree. Trim only the speculative suffix before publishing proof.
+		return partition.TruncatePreparedReplicaTailContext(ctx, prepared, hwm)
+	}
+	return nil
 }
 
 func sameEmptyISRProofMetadata(current, captured PartitionMetadata) bool {

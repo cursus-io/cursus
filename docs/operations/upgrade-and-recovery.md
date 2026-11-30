@@ -27,6 +27,19 @@ For older consumer snapshots with unknown recovery authority, use the
 Recovery requires complete committed source coverage and preserves unknown
 authority. Routing capability alone does not establish recovery readiness.
 
+When a partition has lost its entire ISR, a replica with a local high-water
+mark equal to the authoritative committed boundary can recover even if its log
+extends past that boundary. The broker verifies the committed prefix, then
+removes the uncommitted suffix while the metadata and local storage fences
+still match. The ISR is restored only after the existing quorum of matching
+committed-prefix proofs is available. An unknown or changed commitment boundary
+does not authorize tail repair.
+
+Startup recovery with unknown consumer metadata authority waits for assigned
+local offsets replicas to join the ISR before reopening consumer admission.
+This lets physical startup repair finish on a lagging broker after a quorum
+has recovered, without authorizing live legacy bootstrap.
+
 For an instance-bound truncate, save the CREATE response's `instance_id` and
 `revision` with the requested operation before sending it. Retry only that pair
 after a timeout or lost connection. `replayed=true` acknowledges the retained
