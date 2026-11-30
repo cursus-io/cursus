@@ -136,17 +136,24 @@ func TestLegacyConsumerStartupBootstrapPreservesOffsets(t *testing.T) {
 }
 
 func TestLegacyConsumerStartupBootstrapRejectsIncompleteTransfer(t *testing.T) {
-	for _, start := range []uint64{0, 1} {
-		t.Run(fmt.Sprint(start), func(t *testing.T) {
-			h, p, receiver, id, _ := consumerBootstrapFixtureWithLog(t, true, start, stagedConsumerRecords(t, "workers"))
-			if start == 0 {
-				setConsumerBootstrapCommittedEnd(t, h, 3)
-			}
+	for _, test := range []struct {
+		name         string
+		start        uint64
+		committedEnd uint64
+		want         error
+	}{
+		{"stale end", 0, 3, fsm.ErrBootstrapTransferStaleFence},
+		{"missing prefix", 1, 2, coordinator.ErrConsumerMetadataBootstrapUnknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h, p, receiver, id, _ := consumerBootstrapFixtureWithLog(t, true, test.start, stagedConsumerRecords(t, "workers"))
+			setConsumerBootstrapCommittedEnd(t, h, test.committedEnd)
 			err := h.RunConsumerMetadataBootstrap(context.Background(), id, receiver, func() error {
 				t.Fatal("incomplete transfer reached disk installation")
 				return nil
 			}, nil, func(bool) error { return nil })
-			require.ErrorIs(t, err, ErrConsumerRecoveryPending)
+			require.ErrorIs(t, err, test.want)
+			require.NotErrorIs(t, err, ErrConsumerRecoveryPending, "retrying the same staged range cannot repair it")
 			require.False(t, p.BootstrapPending())
 			require.True(t, h.Coordinator.ConsumerRecoveryRequirement().StartupPending)
 		})

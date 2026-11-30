@@ -320,7 +320,7 @@ func validateLegacyConsumerBootstrap(p *topic.Partition, receiver *disk.Bootstra
 	if receiver != nil {
 		manifest = receiver.Manifest()
 		if manifest.EndOffset != committedEnd {
-			return fmt.Errorf("%w: legacy bootstrap does not reach the current committed end", ErrConsumerRecoveryPending)
+			return fmt.Errorf("%w: legacy bootstrap end %d differs from current committed end %d", fsm.ErrBootstrapTransferStaleFence, manifest.EndOffset, committedEnd)
 		}
 	} else {
 		pending, err := p.BootstrapStatus()
@@ -330,7 +330,7 @@ func validateLegacyConsumerBootstrap(p *topic.Partition, receiver *disk.Bootstra
 		manifest = *pending
 	}
 	if manifest.StartOffset != 0 || manifest.Compacted {
-		return fmt.Errorf("%w: legacy bootstrap requires complete physical coverage from offset zero", ErrConsumerRecoveryPending)
+		return fmt.Errorf("%w: legacy bootstrap requires complete physical coverage from offset zero", coordinator.ErrConsumerMetadataBootstrapUnknown)
 	}
 	return nil
 }
