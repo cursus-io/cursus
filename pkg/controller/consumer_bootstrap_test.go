@@ -15,6 +15,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/coordinator"
 	"github.com/cursus-io/cursus/pkg/disk"
 	"github.com/cursus-io/cursus/pkg/topic"
+	"github.com/cursus-io/cursus/pkg/types"
 	"github.com/hashicorp/raft"
 	"github.com/stretchr/testify/require"
 )
@@ -25,6 +26,10 @@ func consumerBootstrapFixture(t *testing.T) (*CommandHandler, *topic.Partition, 
 }
 
 func consumerBootstrapFixtureWithStorage(t *testing.T) (*CommandHandler, *topic.Partition, *disk.BootstrapReceiver, coordinator.ConsumerBootstrapIdentity, *disk.DiskHandler) {
+	return consumerBootstrapFixtureWithLog(t, false, 0, nil)
+}
+
+func consumerBootstrapFixtureWithLog(t *testing.T, legacy bool, start uint64, records []types.Message) (*CommandHandler, *topic.Partition, *disk.BootstrapReceiver, coordinator.ConsumerBootstrapIdentity, *disk.DiskHandler) {
 	t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.EnabledDistribution = true
@@ -33,8 +38,15 @@ func consumerBootstrapFixtureWithStorage(t *testing.T) (*CommandHandler, *topic.
 	cfg.IndexSize = 4096
 	dm := disk.NewDiskManager(cfg)
 	tm := topic.NewTopicManager(cfg, dm, nil)
-	c, err := coordinator.NewCoordinatorWithRecovery(context.Background(), cfg, &dummyPublisher{})
+	newCoordinator := coordinator.NewCoordinatorWithRecovery
+	if legacy {
+		newCoordinator = coordinator.NewCoordinatorAwaitingDistributedRecovery
+	}
+	c, err := newCoordinator(context.Background(), cfg, &dummyPublisher{})
 	require.NoError(t, err)
+	if legacy {
+		require.NoError(t, c.ImportStateWithRecovery(nil, nil))
+	}
 	state := fsm.NewBrokerFSM(tm, c)
 	registerRoutingBroker(t, state, "local")
 	installRoutingOffsetsTopology(t, state, "local")
@@ -43,13 +55,21 @@ func consumerBootstrapFixtureWithStorage(t *testing.T) (*CommandHandler, *topic.
 	t.Cleanup(func() { _ = h.Close(); c.Stop(); tm.Stop(); dm.CloseAllHandlers() })
 	p, err := tm.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(0)
 	require.NoError(t, err)
+	end := uint64(len(records))
+	if end != 0 {
+		setConsumerBootstrapCommittedEnd(t, h, end)
+	}
 	sourceCfg := *cfg
 	sourceCfg.LogDir = t.TempDir()
 	source, err := disk.NewDiskHandler(&sourceCfg, config.ConsumerOffsetsTopicName, 0)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, source.Close()) })
+	for _, record := range records {
+		_, err := source.AppendMessageSync(config.ConsumerOffsetsTopicName, 0, &record)
+		require.NoError(t, err)
+	}
 	lifecycle := tm.GetTopic(config.ConsumerOffsetsTopicName).Definition().LifecycleEpoch
-	export, err := source.ExportBootstrap(0, 0, disk.BootstrapFence{Topic: config.ConsumerOffsetsTopicName, Partition: 0, LifecycleEpoch: lifecycle, LeaderEpoch: 1, LeaderID: "local", SourceID: "local", ReceiverID: "local", RecoveryProtocol: 3}, nil)
+	export, err := source.ExportBootstrap(start, end, disk.BootstrapFence{Topic: config.ConsumerOffsetsTopicName, Partition: 0, LifecycleEpoch: lifecycle, LeaderEpoch: 1, LeaderID: "local", SourceID: "local", ReceiverID: "local", CommittedHWM: end, RecoveryProtocol: 3}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, export.Close()) })
 	receiver, err := p.StageBootstrap(export.Manifest())
@@ -73,6 +93,83 @@ func consumerBootstrapFixtureWithStorage(t *testing.T) (*CommandHandler, *topic.
 	target, err := dm.GetHandler(config.ConsumerOffsetsTopicName, 0)
 	require.NoError(t, err)
 	return h, p, receiver, coordinator.ConsumerBootstrapIdentity{Partition: 0, Lifecycle: lifecycle, Attempt: export.Manifest().TransferID}, target.(*disk.DiskHandler)
+}
+
+func setConsumerBootstrapCommittedEnd(t *testing.T, h *CommandHandler, end uint64) {
+	t.Helper()
+	state := h.Cluster.RaftManager.GetFSM()
+	key := config.ConsumerOffsetsTopicName + "-0"
+	m := state.GetPartitionMetadata(key)
+	m.CommittedHWM = end
+	data, err := json.Marshal(m)
+	require.NoError(t, err)
+	require.Nil(t, state.Apply(&raft.Log{Data: append([]byte("PARTITION:"+key+":"), data...)}))
+}
+
+func TestLegacyConsumerStartupBootstrapPreservesOffsets(t *testing.T) {
+	h, p, receiver, id, _ := consumerBootstrapFixtureWithLog(t, true, 0, stagedConsumerRecords(t, "workers"))
+	c := h.Coordinator
+	overlay := map[string]*coordinator.GroupStateSnapshot{
+		"existing": {TopicName: "orders", RegistrationEpoch: 1, Partitions: []int{0}, Offsets: map[string]map[int]uint64{"orders": {0: 17}}, LastActivity: time.Unix(1, 0).UTC()},
+	}
+	require.NoError(t, c.ImportStateWithRecovery(overlay, nil))
+	require.Error(t, h.RecoverDistributedConsumerMetadata(context.Background()), "the restarted replica lacks the committed range")
+	require.ErrorIs(t, h.RunConsumerMetadataBootstrap(context.Background(), id, receiver, nil, nil), coordinator.ErrConsumerMetadataBootstrapUnknown)
+	before := c.ExportState()
+	require.NoError(t, h.RunConsumerMetadataBootstrap(context.Background(), id, receiver, nil, nil, func(resuming bool) error {
+		require.False(t, resuming)
+		return nil
+	}))
+	require.False(t, p.BootstrapPending())
+	require.Equal(t, uint64(2), p.GetHWM())
+	require.Equal(t, before, c.ExportState(), "disk installation cannot publish consumer state")
+	require.ErrorIs(t, c.ConsumerOperationsReadinessError(), coordinator.ErrConsumerMetadataRecovering)
+	require.NoError(t, h.RecoverDistributedConsumerMetadata(context.Background()))
+	require.NoError(t, c.ConsumerOperationsReadinessError())
+	for group, want := range map[string]uint64{"existing": 17, "workers": 37} {
+		offset, ok := c.GetOffset(group, "orders", 0)
+		require.True(t, ok, group)
+		require.Equal(t, want, offset, group)
+	}
+	require.ErrorIs(t, c.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown)
+	require.ErrorIs(t, h.RunConsumerMetadataBootstrap(context.Background(), id, receiver, nil, nil, func(bool) error { return nil }), coordinator.ErrConsumerMetadataBootstrapUnknown, "legacy bootstrap is limited to startup")
+}
+
+func TestLegacyConsumerStartupBootstrapRejectsIncompleteTransfer(t *testing.T) {
+	for _, start := range []uint64{0, 1} {
+		t.Run(fmt.Sprint(start), func(t *testing.T) {
+			h, p, receiver, id, _ := consumerBootstrapFixtureWithLog(t, true, start, stagedConsumerRecords(t, "workers"))
+			if start == 0 {
+				setConsumerBootstrapCommittedEnd(t, h, 3)
+			}
+			err := h.RunConsumerMetadataBootstrap(context.Background(), id, receiver, func() error {
+				t.Fatal("incomplete transfer reached disk installation")
+				return nil
+			}, nil, func(bool) error { return nil })
+			require.ErrorIs(t, err, ErrConsumerRecoveryPending)
+			require.False(t, p.BootstrapPending())
+			require.True(t, h.Coordinator.ConsumerRecoveryRequirement().StartupPending)
+		})
+	}
+}
+
+func TestLegacyConsumerStartupBootstrapResumesAtOriginalEnd(t *testing.T) {
+	h, p, receiver, id, _ := consumerBootstrapFixtureWithLog(t, true, 0, stagedConsumerRecords(t, "workers"))
+	interrupted := errors.New("interrupted before completing durable transfer")
+	err := h.RunConsumerMetadataBootstrap(context.Background(), id, receiver, nil, func(*topic.PartitionReadView, []byte) error {
+		return interrupted
+	}, func(bool) error { return nil })
+	require.ErrorIs(t, err, interrupted)
+	require.True(t, p.BootstrapPending())
+	setConsumerBootstrapCommittedEnd(t, h, 3)
+	require.NoError(t, h.RunConsumerMetadataBootstrap(context.Background(), id, nil, nil, nil, func(resuming bool) error {
+		require.True(t, resuming)
+		return nil
+	}))
+	require.False(t, p.BootstrapPending())
+	require.Equal(t, uint64(2), p.GetHWM())
+	require.Error(t, h.RecoverDistributedConsumerMetadata(context.Background()))
+	require.ErrorIs(t, h.Coordinator.ConsumerOperationsReadinessError(), coordinator.ErrConsumerMetadataRecovering)
 }
 
 func TestConsumerBootstrapPreparedRetryAfterManifestRemovalAndRestore(t *testing.T) {

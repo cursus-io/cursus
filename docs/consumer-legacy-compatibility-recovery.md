@@ -10,7 +10,7 @@ status and offset fetch returned `coordinator_not_available`.
 
 ## Existing evidence and support boundary
 
-The mixed group snapshot is not an independent historical Raft baseline. A
+The mixed group snapshot cannot certify an independent historical Raft baseline. A
 missing recovery envelope, or an envelope whose compatibility/source flags are
 false, stays unknown after this recovery. Retained Raft entries are replayed by
 the existing FSM restore path; scanning surviving consumer records cannot
@@ -19,7 +19,7 @@ reconstruct discarded Raft history or establish source-partition provenance.
 Compatibility recovery instead proves a narrower operation: materialize the
 existing snapshot plus every committed consumer source, under one current FSM
 metadata cut, before publishing current local ownership. It does not grant
-permission for destructive or partition-scoped bootstrap.
+permission for scoped consumer-state replacement.
 
 1. Require local coverage of every consumer metadata partition through its
    authoritative FSM HWM, including partitions outside the current hash route.
@@ -50,6 +50,24 @@ Errors preserve the installed consumer state and keep requests fenced. Normal
 Raft startup/replication may still advance its own durable state; this is not an
 offline filesystem transaction. The compatibility validator itself performs
 reads and detached preparation before it publishes anything.
+
+## Startup replica repair
+
+An older snapshot can require full local replay while a replica of
+`__consumer_offsets` is missing part of its committed log. During startup the
+broker can install the complete range from offset zero through the current
+Raft committed end using the existing fenced replica transfer. The source must
+be in the ISR. The transfer checksums and the canonical index builder verify
+the complete physical range before recording a disk replacement intent.
+Compacted transfers and transfers with an incomplete range are rejected.
+
+This transfer repairs only the physical partition. Consumer admission stays
+closed and the existing startup replay still certifies every local partition
+and preserves acknowledged group state before publishing ownership. A durable
+transfer interrupted by a restart can finish at its recorded end. Replication
+must then fill any newer committed suffix before startup replay can open
+admission. Historical authority stays unknown, and strict routing activation
+still requires its original proof.
 
 ## Cluster activation
 
