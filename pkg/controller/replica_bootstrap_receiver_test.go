@@ -432,7 +432,24 @@ func TestReplicaBootstrapReceiverCancellationDuringUncertainBegin(t *testing.T) 
 }
 
 func TestReplicaBootstrapReceiverOffsetsUsesConsumerFence(t *testing.T) {
+	t.Run("known authority", func(t *testing.T) { testReplicaBootstrapReceiverOffsets(t, false) })
+	t.Run("legacy startup", func(t *testing.T) { testReplicaBootstrapReceiverOffsets(t, true) })
+}
+
+func testReplicaBootstrapReceiverOffsets(t *testing.T, legacy bool) {
+	t.Helper()
 	source, _, begin := replicaTransferFixture(t)
+	var committedEnd uint64
+	if legacy {
+		records := stagedConsumerRecords(t, "workers")
+		records[1].Offset = 1
+		p, err := source.TopicManager.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(0)
+		require.NoError(t, err)
+		require.NoError(t, p.ReplicaAppendWithMode(records, true))
+		committedEnd = uint64(len(records))
+		require.NoError(t, p.ApplyReplicaHWM(committedEnd))
+		setConsumerBootstrapCommittedEnd(t, source, committedEnd)
+	}
 	cfg := config.DefaultConfig()
 	cfg.LogDir = t.TempDir()
 	cfg.EnabledDistribution = true
@@ -440,8 +457,15 @@ func TestReplicaBootstrapReceiverOffsetsUsesConsumerFence(t *testing.T) {
 	cfg.DiskMinFreePercent = .1
 	dm := disk.NewDiskManager(cfg)
 	tm := topic.NewTopicManager(cfg, dm, nil)
-	c, err := coordinator.NewCoordinatorWithRecovery(context.Background(), cfg, &dummyPublisher{})
+	newCoordinator := coordinator.NewCoordinatorWithRecovery
+	if legacy {
+		newCoordinator = coordinator.NewCoordinatorAwaitingDistributedRecovery
+	}
+	c, err := newCoordinator(context.Background(), cfg, &dummyPublisher{})
 	require.NoError(t, err)
+	if legacy {
+		require.NoError(t, c.ImportStateWithRecovery(nil, nil))
+	}
 	state := fsm.NewBrokerFSM(tm, c)
 	for _, id := range []string{"source", "requester"} {
 		transferRegister(t, state, id, id+"-process", "active", 2)
@@ -465,8 +489,8 @@ func TestReplicaBootstrapReceiverOffsetsUsesConsumerFence(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, h.Close()); c.Stop(); tm.Stop(); dm.CloseAllHandlers() })
 	client := &replicaReceiverClient{source: source}
 	require.NoError(t, h.ConfigureReplicaBootstrapRecovery(context.Background(), "requester-process", client))
-	request := fsm.ReplicaCatchupRequest{Topic: def.Name, Partition: 0, BrokerID: "requester", SourceBroker: "source", Leader: begin.Leader, LeaderEpoch: begin.LeaderEpoch, LifecycleEpoch: begin.LifecycleEpoch, RecoveryProtocol: fsm.IndexedRecoveryProtocolVersion}
-	batch, err := fsm.SealReplicaCatchupBatch(fsm.ReplicaCatchupBatch{Topic: request.Topic, Partition: 0, BrokerID: request.BrokerID, SourceBroker: request.SourceBroker, Leader: request.Leader, LeaderEpoch: request.LeaderEpoch, LifecycleEpoch: request.LifecycleEpoch, RecoveryProtocol: request.RecoveryProtocol, BootstrapRequired: true})
+	request := fsm.ReplicaCatchupRequest{Topic: def.Name, Partition: 0, BrokerID: "requester", SourceBroker: "source", Leader: begin.Leader, LeaderEpoch: begin.LeaderEpoch, LifecycleEpoch: begin.LifecycleEpoch, RecoveryProtocol: fsm.IndexedRecoveryProtocolVersion, CommittedHWM: committedEnd}
+	batch, err := fsm.SealReplicaCatchupBatch(fsm.ReplicaCatchupBatch{Topic: request.Topic, Partition: 0, BrokerID: request.BrokerID, SourceBroker: request.SourceBroker, Leader: request.Leader, LeaderEpoch: request.LeaderEpoch, LifecycleEpoch: request.LifecycleEpoch, RecoveryProtocol: request.RecoveryProtocol, BootstrapRequired: true, CommittedHWM: committedEnd})
 	require.NoError(t, err)
 	require.NoError(t, h.RecoverReplicaBootstrap(context.Background(), request, batch))
 	h.replicaBootstrap.mu.Lock()
@@ -478,6 +502,15 @@ func TestReplicaBootstrapReceiverOffsetsUsesConsumerFence(t *testing.T) {
 	p, err := tm.GetTopic(def.Name).GetPartition(0)
 	require.NoError(t, err)
 	require.False(t, p.BootstrapPending())
+	require.Equal(t, committedEnd, p.GetHWM())
+	if legacy {
+		require.ErrorIs(t, c.ConsumerOperationsReadinessError(), coordinator.ErrConsumerMetadataRecovering)
+		require.NoError(t, h.RecoverDistributedConsumerMetadata(context.Background()))
+		offset, found := c.GetOffset("workers", "orders", 0)
+		require.True(t, found)
+		require.EqualValues(t, 37, offset)
+		require.ErrorIs(t, c.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown)
+	}
 	require.NoError(t, c.ConsumerOperationsReadinessError())
 	require.Empty(t, state.BuildISRCatchupProofs("requester"))
 	other, err := tm.GetTopic(def.Name).GetPartition(1)

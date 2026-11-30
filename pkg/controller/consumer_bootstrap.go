@@ -104,21 +104,28 @@ func (ch *CommandHandler) RunConsumerMetadataBootstrap(ctx context.Context, iden
 	if requirement.Installing || requirement.Failure != nil {
 		return ErrConsumerRecoveryPending
 	}
+	legacy := ch.legacyConsumerRecoveryRequired()
+	if legacy && (!requirement.StartupPending || len(validate) != 1 || validate[0] == nil) {
+		return coordinator.ErrConsumerMetadataBootstrapUnknown
+	}
 	if receiver != nil {
 		m := receiver.Manifest()
 		if m.TransferID != identity.Attempt || m.Fence.Partition != identity.Partition || m.Fence.Topic != config.ConsumerOffsetsTopicName || m.Fence.LifecycleEpoch != identity.Lifecycle {
 			return fmt.Errorf("consumer bootstrap transfer identity mismatch")
 		}
 	}
-	metadata, err := ch.Cluster.RaftManager.GetFSM().ConsumerMetadataBootstrapSnapshot()
-	if err != nil {
-		return err
+	var plan *consumerRecoveryPlan
+	if !legacy {
+		metadata, err := ch.Cluster.RaftManager.GetFSM().ConsumerMetadataBootstrapSnapshot()
+		if err != nil {
+			return err
+		}
+		plan, err = ch.prepareConsumerRecoveryPlan(ctx, metadata, identity.Partition, false)
+		if err != nil {
+			return err
+		}
+		defer plan.close()
 	}
-	plan, err := ch.prepareConsumerRecoveryPlan(ctx, metadata, identity.Partition, false)
-	if err != nil {
-		return err
-	}
-	defer plan.close()
 	// Dependency staging can perform network transfers and atomic storage work.
 	// Reserve installation only after that work returns, before any drain/FSM/
 	// storage gate. Otherwise a one-slot budget deadlocks its own provider.
@@ -157,8 +164,14 @@ func (ch *CommandHandler) RunConsumerMetadataBootstrap(ctx context.Context, iden
 	}
 	defer writeLock.Unlock()
 	return ch.Cluster.RaftManager.GetFSM().WithConsumerMetadataBootstrapFence(identity.Partition, identity.Lifecycle, func(metadata []fsm.PartitionMetadata) error {
-		if err := ch.validateConsumerRecoveryPlan(plan, metadata); err != nil {
-			return err
+		current := ch.Coordinator.ConsumerRecoveryRequirement()
+		if legacy != ch.legacyConsumerRecoveryRequired() || legacy && (!current.StartupPending || current.RequiredGeneration != requirement.RequiredGeneration || current.Installing || current.Failure != nil) {
+			return ErrConsumerRecoveryPending
+		}
+		if plan != nil {
+			if err := ch.validateConsumerRecoveryPlan(plan, metadata); err != nil {
+				return err
+			}
 		}
 		if len(validate) == 1 && validate[0] != nil {
 			t := ch.TopicManager.GetTopic(config.ConsumerOffsetsTopicName)
@@ -173,25 +186,20 @@ func (ch *CommandHandler) RunConsumerMetadataBootstrap(ctx context.Context, iden
 				return err
 			}
 		}
-		// Recheck every other local view before intent; the target is the only
-		// deliberately absent view in this preflight and no records are read.
-		if err := ch.withConsumerRecoveryPlan(ctx, plan, -1, nil, func(*consumerRecoveryReader) error { return nil }); err != nil {
-			return err
+		if plan != nil {
+			// Scoped replay needs the other partitions at the same cut. Startup
+			// disk repair makes no consumer-state publication and can fill them
+			// independently before full replay.
+			if err := ch.withConsumerRecoveryPlan(ctx, plan, -1, nil, func(*consumerRecoveryReader) error { return nil }); err != nil {
+				return err
+			}
 		}
-		return ch.runConsumerBootstrapSession(ctx, identity, receiver, plan, detach, rebuild)
+		return ch.runConsumerBootstrapSession(ctx, identity, receiver, plan, metadata[identity.Partition].CommittedHWM, detach, rebuild)
 	})
 }
 
-func (ch *CommandHandler) runConsumerBootstrapSession(ctx context.Context, identity coordinator.ConsumerBootstrapIdentity, receiver *disk.BootstrapReceiver, plan *consumerRecoveryPlan, detach func() error, rebuild func(*topic.PartitionReadView, []byte) error) (result error) {
+func (ch *CommandHandler) runConsumerBootstrapSession(ctx context.Context, identity coordinator.ConsumerBootstrapIdentity, receiver *disk.BootstrapReceiver, plan *consumerRecoveryPlan, committedEnd uint64, detach func() error, rebuild func(*topic.PartitionReadView, []byte) error) (result error) {
 	c := ch.Coordinator
-	// Full scratch reconstruction needs every other committed partition. Refuse
-	// a second physical pending install before intent; otherwise neither pending
-	// partition could acquire a complete reader on resume. Independent tickets
-	// remain supported and keep admission closed until each resolves.
-	ticket, err := c.RetainConsumerBootstrapTicket(identity, nil)
-	if err != nil {
-		return err
-	}
 	t := ch.TopicManager.GetTopic(config.ConsumerOffsetsTopicName)
 	if t == nil || t.Definition().LifecycleEpoch != identity.Lifecycle {
 		return fmt.Errorf("consumer bootstrap local partition missing")
@@ -200,12 +208,24 @@ func (ch *CommandHandler) runConsumerBootstrapSession(ctx context.Context, ident
 	if err != nil {
 		return err
 	}
+	legacy := plan == nil
+	if legacy {
+		if err := validateLegacyConsumerBootstrap(p, receiver, committedEnd); err != nil {
+			return err
+		}
+	}
+	// Each physical transfer retains its own admission barrier until the disk
+	// session reports a durable outcome.
+	ticket, err := c.RetainConsumerBootstrapTicket(identity, nil)
+	if err != nil {
+		return err
+	}
 	route := func(group string) (int, error) {
 		_, _, partition, _, err := ch.Cluster.Router.FindCoordinatorWithEpoch(group)
 		// #nosec G115 -- the router reduces partition modulo the positive int PartitionCount; error paths return zero.
 		return int(partition), err
 	}
-	if !p.BootstrapPending() {
+	if !p.BootstrapPending() && !legacy {
 		err = p.WithReadView(func(v *topic.PartitionReadView) error {
 			scope, captureErr := c.CaptureConsumerMetadataScope(identity.Partition, &consumerRawView{v, identity.Partition, p.NextOffset()}, route)
 			_, retainErr := c.RetainConsumerBootstrapTicket(identity, scope)
@@ -216,7 +236,7 @@ func (ch *CommandHandler) runConsumerBootstrapSession(ctx context.Context, ident
 			cleanupErr := c.FinishConsumerBootstrapTicket(ticket, coordinator.ConsumerBootstrapPreIntentAbort, p.BootstrapPending(), 0)
 			return errors.Join(err, cleanupErr)
 		}
-	} else {
+	} else if p.BootstrapPending() {
 		manifest, err := p.BootstrapStatus()
 		if manifest == nil {
 			return errors.Join(fmt.Errorf("pending consumer bootstrap manifest unavailable"), err)
@@ -240,7 +260,12 @@ func (ch *CommandHandler) runConsumerBootstrapSession(ctx context.Context, ident
 		case topic.BootstrapOutcomeCompleted:
 			outcome = coordinator.ConsumerBootstrapCompleted
 		}
-		finishErr := c.FinishConsumerBootstrapTicket(ticket, outcome, p.BootstrapPending(), preparedView)
+		var finishErr error
+		if legacy {
+			finishErr = c.FinishLegacyConsumerStartupBootstrap(ticket, outcome, p.BootstrapPending())
+		} else {
+			finishErr = c.FinishConsumerBootstrapTicket(ticket, outcome, p.BootstrapPending(), preparedView)
+		}
 		if finishErr != nil && result == nil {
 			result = finishErr
 		}
@@ -249,6 +274,11 @@ func (ch *CommandHandler) runConsumerBootstrapSession(ctx context.Context, ident
 		if err := session.Install(receiver, detach); err != nil {
 			return err
 		}
+	}
+	if legacy {
+		// Complete the physical replica only. The startup gate stays closed
+		// until the ordinary fenced replay validates every committed partition.
+		return session.Complete(rebuild)
 	}
 	prepare := func(v *topic.PartitionReadView) error {
 		preparedView = v.Generation()
@@ -283,4 +313,24 @@ func (ch *CommandHandler) runConsumerBootstrapSession(ctx context.Context, ident
 		}
 		return prepare(v)
 	})
+}
+
+func validateLegacyConsumerBootstrap(p *topic.Partition, receiver *disk.BootstrapReceiver, committedEnd uint64) error {
+	var manifest disk.BootstrapMetadata
+	if receiver != nil {
+		manifest = receiver.Manifest()
+		if manifest.EndOffset != committedEnd {
+			return fmt.Errorf("%w: legacy bootstrap end %d differs from current committed end %d", fsm.ErrBootstrapTransferStaleFence, manifest.EndOffset, committedEnd)
+		}
+	} else {
+		pending, err := p.BootstrapStatus()
+		if pending == nil || pending.EndOffset > committedEnd {
+			return errors.Join(fmt.Errorf("%w: legacy bootstrap manifest is unavailable or ahead of committed end", ErrConsumerRecoveryPending), err)
+		}
+		manifest = *pending
+	}
+	if manifest.StartOffset != 0 || manifest.Compacted {
+		return fmt.Errorf("%w: legacy bootstrap requires complete physical coverage from offset zero", coordinator.ErrConsumerMetadataBootstrapUnknown)
+	}
+	return nil
 }

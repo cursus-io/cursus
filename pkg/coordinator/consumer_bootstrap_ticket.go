@@ -181,6 +181,16 @@ func (c *Coordinator) ConsumerBootstrapPreparedCurrent(ticket *ConsumerBootstrap
 // FinishConsumerBootstrapTicket must run AFTER session.Close and BEFORE lease
 // release. No error or an absent manifest alone is never completion evidence.
 func (c *Coordinator) FinishConsumerBootstrapTicket(ticket *ConsumerBootstrapTicket, outcome ConsumerBootstrapOutcome, partitionPending bool, view uint64) error {
+	return c.finishConsumerBootstrapTicket(ticket, outcome, partitionPending, view, false)
+}
+
+// FinishLegacyConsumerStartupBootstrap retires an installed physical transfer
+// while leaving startup recovery pending. Only full replay may open admission.
+func (c *Coordinator) FinishLegacyConsumerStartupBootstrap(ticket *ConsumerBootstrapTicket, outcome ConsumerBootstrapOutcome, partitionPending bool) error {
+	return c.finishConsumerBootstrapTicket(ticket, outcome, partitionPending, 0, true)
+}
+
+func (c *Coordinator) finishConsumerBootstrapTicket(ticket *ConsumerBootstrapTicket, outcome ConsumerBootstrapOutcome, partitionPending bool, view uint64, legacyStartup bool) error {
 	c.authorityMu.Lock()
 	defer c.authorityMu.Unlock()
 	g := &c.consumerAdmission
@@ -192,6 +202,9 @@ func (c *Coordinator) FinishConsumerBootstrapTicket(ticket *ConsumerBootstrapTic
 	valid := !partitionPending && outcome == ConsumerBootstrapPreIntentAbort && !ticket.spliced
 	if !partitionPending && outcome == ConsumerBootstrapCompleted {
 		valid = ticket.prepared && !g.restoreInstalling && g.restoreError == nil && ticket.stamp == (consumerBootstrapPreparedStamp{g.requiredGeneration, c.authorityRevision, view})
+		if legacyStartup {
+			valid = g.startupPending && !g.restoreInstalling && g.restoreError == nil && !ticket.spliced
+		}
 	}
 	if !valid {
 		return fmt.Errorf("consumer bootstrap outcome remains uncertain")
