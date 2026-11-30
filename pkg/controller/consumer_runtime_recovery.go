@@ -116,6 +116,16 @@ func (ch *CommandHandler) recoverDistributedConsumerMetadata(ctx context.Context
 	// coverage check. It requires full physical coverage under the final fence;
 	// known authority must always use its independent historical baseline.
 	legacy := errors.Is(ch.Coordinator.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown)
+	if legacy && requirement.StartupPending && ch.Cluster.Router != nil {
+		local := ch.Cluster.Router.BrokerID()
+		for partition, current := range metadata {
+			if containsReplica(current.Replicas, local) && !containsReplica(current.ISR, local) {
+				// A local watermark cannot certify a replica outside ISR. Keep
+				// startup repair available until its physical history is verified.
+				return fmt.Errorf("%w: local consumer offsets replica %d is outside ISR", ErrConsumerRecoveryPending, partition)
+			}
+		}
+	}
 	plan, err := ch.prepareConsumerRecoveryPlan(ctx, metadata, -1, legacy)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrConsumerRecoveryPending, err)
