@@ -85,6 +85,14 @@ func TestVersionNineSnapshotMigratesProducerEpochAfterTransactionGC(t *testing.T
 	require.NotEqual(t, "txn-old-identity", producer)
 	require.Equal(t, int64(42), epoch)
 
+	// A legacy snapshot must derive the floor from retained records. Trusting
+	// a supplied lower watermark here would allow an expired identity to recur.
+	mixed := legacy
+	mixed.NextProducerEpoch = testProducerEpochWatermark()
+	data, err = json.Marshal(mixed)
+	require.NoError(t, err)
+	require.ErrorContains(t, NewBrokerFSM(nil, nil).Restore(io.NopCloser(bytes.NewReader(data))), "cannot contain a producer epoch watermark")
+
 	current := legacy
 	current.Version = SnapshotVersionCurrent
 	data, err = json.Marshal(current)
