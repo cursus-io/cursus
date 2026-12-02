@@ -288,7 +288,12 @@ func TestCooperativeBrokerGoFaultRecovery(t *testing.T) {
 	require.Equal(t, uint64(12), a.Stats().WorkerStarts, "broker restarts should retain valid SDK workers")
 	stopPublishing()
 	<-publishDone
-	admin, err := sdk.NewAdminClient(&sdk.AdminConfig{BrokerAddrs: addrs, RequestTimeoutMS: 2000})
+	// Raft recovery may leave the first address serving partition metadata
+	// while another broker owns the group. Retry the read across the brokers.
+	adminConfig := sdk.NewDefaultAdminConfig()
+	adminConfig.BrokerAddrs = addrs
+	adminConfig.RequestTimeoutMS = 2000
+	admin, err := sdk.NewAdminClient(adminConfig)
 	require.NoError(t, err)
 	var acknowledged [cooperativePartitionCount]uint64
 	for partition := range acknowledged {

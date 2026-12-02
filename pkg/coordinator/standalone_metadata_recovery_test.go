@@ -100,6 +100,47 @@ func TestStandaloneMultiTopicRegistrationSurvivesRestart(t *testing.T) {
 	require.Equal(t, 3, status.PartitionCount)
 }
 
+func TestStandaloneInactiveGroupExpansionPreservesOffsetsOnRestart(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.LogDir = t.TempDir()
+	dm, tm, cd := startStandaloneCoordinator(t, cfg, false)
+	require.NoError(t, tm.CreateTopic("orders", 1, false, false))
+	require.NoError(t, cd.RegisterGroup("orders", "workers", 1))
+	require.NoError(t, cd.CommitOffset("workers", "orders", 0, 17))
+	initialEpoch := cd.GetRegistrationEpoch("workers")
+
+	handler := controller.NewCommandHandler(tm, cfg, cd, nil, nil)
+	client := controller.NewClientContext("", 0)
+	require.Contains(t, handler.HandleCommand("CREATE topic=orders partitions=4", client), "OK topic=orders partitions=4")
+	for range 2 {
+		require.Equal(t, "OK group=workers topic=orders registered=true",
+			handler.HandleCommand("REGISTER_GROUP topic=orders group=workers", client))
+		require.Equal(t, initialEpoch+1, cd.GetRegistrationEpoch("workers"))
+	}
+	require.ErrorContains(t, cd.RegisterGroup("orders", "workers", 1), "partition count mismatch")
+	require.NoError(t, handler.Close())
+	cd.Stop()
+	tm.Stop()
+	dm.CloseAllHandlers()
+
+	restartedDM, restartedTM, restarted := startStandaloneCoordinator(t, cfg, true)
+	t.Cleanup(restartedDM.CloseAllHandlers)
+	t.Cleanup(restartedTM.Stop)
+	t.Cleanup(restarted.Stop)
+	require.Equal(t, initialEpoch+1, restarted.GetRegistrationEpoch("workers"))
+	offset, found := restarted.GetOffset("workers", "orders", 0)
+	require.True(t, found)
+	require.Equal(t, uint64(17), offset)
+	for partition := 1; partition < 4; partition++ {
+		_, found = restarted.GetOffset("workers", "orders", partition)
+		require.False(t, found, "new partitions have no committed offsets")
+	}
+	assigned, err := restarted.AddConsumer("workers", "member")
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 1, 2, 3}, assigned)
+	require.NoError(t, restarted.CommitOffset("workers", "orders", 3, 1))
+}
+
 func TestStandaloneOffsetAndTombstoneRecovery(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.LogDir = t.TempDir()
