@@ -58,6 +58,30 @@ func TestConsumerMembershipDistinguishesJoinedIdleFromUnavailable(t *testing.T) 
 	require.Equal(t, ConsumerMembership{}, consumer.Membership())
 }
 
+func TestConsumerMembershipClearsInvalidCurrentIdentity(t *testing.T) {
+	for _, test := range []struct {
+		name                 string
+		generation           int64
+		memberID             string
+		assignmentGeneration uint64
+	}{
+		{name: "missing broker generation", memberID: "worker", assignmentGeneration: 1},
+		{name: "missing member ID", generation: 7, assignmentGeneration: 1},
+		{name: "missing assignment generation", generation: 7, memberID: "worker"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			consumer := newTestConsumer(t)
+			t.Cleanup(func() { _ = consumer.Close() })
+			consumer.publishMembership(7, "worker", 1, nil)
+			require.True(t, consumer.Membership().Joined)
+
+			consumer.assignmentGeneration.Store(test.assignmentGeneration)
+			consumer.publishMembership(test.generation, test.memberID, test.assignmentGeneration, nil)
+			require.Equal(t, ConsumerMembership{}, consumer.Membership())
+		})
+	}
+}
+
 func TestConsumerMembershipRejectsStaleAndClosedPublications(t *testing.T) {
 	consumer := newTestConsumer(t)
 	consumer.assignmentGeneration.Store(2)
