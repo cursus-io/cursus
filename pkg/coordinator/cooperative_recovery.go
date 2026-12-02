@@ -3,6 +3,7 @@ package coordinator
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 var errCooperativeProtocolRequired = errors.New("ERROR: cooperative_protocol_required")
@@ -87,6 +88,25 @@ func sameCooperativeAssignment(a, b *CooperativeAssignment) bool {
 	return a.RegistrationEpoch == b.RegistrationEpoch && a.Revision == b.Revision && a.TargetRevision == b.TargetRevision &&
 		sameSessionItems(a.Partitions, b.Partitions) && sameSessionItems(a.Members, b.Members) &&
 		sameSessionItems(a.Target, b.Target) && sameSessionItems(a.Current, b.Current)
+}
+
+// A cooperative lifecycle snapshot is authoritative for append-only growth in
+// the same registration. The original registration still defines the topic
+// and the minimum partition set, even after compacting away earlier snapshots.
+func matchesRegisteredPartitions(group *GroupMetadata, lifecycle *GroupLifecycleSnapshot) bool {
+	if slices.Equal(lifecycle.Partitions, group.Partitions) {
+		return true
+	}
+	if lifecycle.Cooperative == nil || len(group.Topics) != 0 || group.TopicPattern != "" ||
+		len(group.TopicPartitions) != 0 || len(lifecycle.Partitions) <= len(group.Partitions) {
+		return false
+	}
+	for i, partition := range lifecycle.Partitions {
+		if partition != i {
+			return false
+		}
+	}
+	return slices.Equal(lifecycle.Partitions[:len(group.Partitions)], group.Partitions)
 }
 
 // Version-6 records must advance past the eager generation and cannot be

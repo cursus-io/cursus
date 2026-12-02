@@ -64,3 +64,34 @@ func TestCooperativeConsumerRejectsHistoryOnlyBroker(t *testing.T) {
 	require.True(t, f.ConsumerHistoryEnabled())
 	require.False(t, f.CooperativeConsumerEnabled())
 }
+
+func TestCooperativePartitionGrowthActivationSurvivesLeaderRestore(t *testing.T) {
+	f := NewBrokerFSM(nil, nil)
+	register := func(f *BrokerFSM, id string, protocol int) interface{} {
+		return f.Apply(&raft.Log{Data: []byte(fmt.Sprintf(
+			`REGISTER:{"id":%q,"addr":"localhost:7000","status":"active","incarnation_id":%q,"lifecycle_protocol":%d,"recovery_protocol":2}`,
+			id, id+"-process", protocol))})
+	}
+	require.Nil(t, register(f, "leader", CooperativePartitionGrowthProtocolVersion))
+	require.Nil(t, register(f, "follower", ConsumerTransactionHistoryProtocolVersion))
+	require.Nil(t, f.Apply(&raft.Log{Data: []byte(`CONSUMER_HISTORY_ACTIVATE:{"voters":["leader","follower"]}`)}))
+	require.Nil(t, f.Apply(&raft.Log{Data: []byte(`CONSUMER_TRANSACTION_HISTORY_ACTIVATE:{"voters":["leader","follower"]}`)}))
+	require.Nil(t, f.Apply(&raft.Log{Data: []byte(`COOPERATIVE_CONSUMER_ACTIVATE:{"voters":["leader","follower"]}`)}))
+	growth := &raft.Log{Data: []byte(`COOPERATIVE_PARTITION_GROWTH_ACTIVATE:{"voters":["leader","follower"]}`)}
+	require.Error(t, resultError(f.Apply(growth)))
+	require.False(t, f.CooperativePartitionGrowthEnabled())
+
+	require.Nil(t, register(f, "follower", CooperativePartitionGrowthProtocolVersion))
+	require.Nil(t, f.Apply(growth))
+	require.Nil(t, f.Apply(growth))
+	snapshot, err := f.Snapshot()
+	require.NoError(t, err)
+	buffer := new(bytes.Buffer)
+	require.NoError(t, snapshot.Persist(&MockSnapshotSink{Writer: buffer}))
+	restored := NewBrokerFSM(nil, nil)
+	require.NoError(t, restored.Restore(io.NopCloser(bytes.NewReader(buffer.Bytes()))))
+	require.True(t, restored.CooperativePartitionGrowthEnabled())
+	require.True(t, restored.ConsumerTransactionHistoryEnabled())
+	require.ErrorContains(t, resultError(register(restored, "old", ConsumerTransactionHistoryProtocolVersion)), "cooperative_partition_growth_protocol")
+	require.Nil(t, register(restored, "follower", CooperativePartitionGrowthProtocolVersion), "current processes must be able to re-register")
+}

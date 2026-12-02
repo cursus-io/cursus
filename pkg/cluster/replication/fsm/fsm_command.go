@@ -192,6 +192,9 @@ func (f *BrokerFSM) applyTopicCommand(jsonData string) interface{} {
 		if err != nil {
 			return err
 		}
+		if definition.Policy.Partitioner == topic.PartitionerFixedHashKey && !f.cooperativePartitionGrowthActivated {
+			return fmt.Errorf("fixed hash routing requires cluster activation of cooperative partition growth")
+		}
 		if config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
 			for _, broker := range f.brokers {
 				if broker.Status == "active" && broker.LifecycleProtocol < DistributedCompactionProtocolVersion {
@@ -798,6 +801,10 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
+	if f.cooperativePartitionGrowthActivated && (info.LifecycleProtocol < CooperativePartitionGrowthProtocolVersion || info.RecoveryProtocol < BootstrapRecoveryProtocolVersion || info.IncarnationID == "") {
+		f.mu.Unlock()
+		return fmt.Errorf("broker_registration_fenced reason=cooperative_partition_growth_protocol")
+	}
 	if f.consumerTransactionHistoryActivated && (info.LifecycleProtocol < ConsumerTransactionHistoryProtocolVersion || info.RecoveryProtocol < BootstrapRecoveryProtocolVersion || info.IncarnationID == "") {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced reason=consumer_transaction_history_protocol")

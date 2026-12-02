@@ -247,3 +247,91 @@ func TestCooperativeRuntimeStrictRecoveryClearsAmbiguousLifecycleFence(t *testin
 		})
 	}
 }
+
+func TestCooperativeRuntimeGrowsWithPendingTransaction(t *testing.T) {
+	c, original, _ := runtimeCooperativeFixture(t, 1)
+	a := runtimeJoin(t, c, original, "a")
+	b := runtimeJoin(t, c, original, "b")
+	require.Empty(t, b.Grants)
+	retained := a.Grants[0]
+	require.NoError(t, c.CommitCooperative("workers", a.RegistrationEpoch, retained, 5))
+	reservation := TransactionOffsetReservation{
+		TransactionalID: "saga", ProducerID: "producer", ProducerEpoch: 1, MemberID: a.Member,
+		Offsets: []ReservedTransactionOffset{{Topic: "orders", Partition: 0, Offset: 6}},
+		Grants:  []CooperativeGrant{retained},
+	}
+	require.NoError(t, c.PrepareOffsetReservation("workers", a.RegistrationEpoch, reservation))
+
+	grown := []CooperativePartition{
+		original[0],
+		{Topic: "orders", Partition: 1, LifecycleEpoch: 1},
+		{Topic: "orders", Partition: 2, LifecycleEpoch: 1},
+		{Topic: "orders", Partition: 3, LifecycleEpoch: 1},
+	}
+	a = runtimeHeartbeat(t, c, grown, a, nil)
+	b = runtimeHeartbeat(t, c, grown, b, nil)
+	require.Len(t, a.Grants, 2)
+	require.Len(t, b.Grants, 2)
+	require.Contains(t, a.Grants, retained)
+	group := c.ExportGroupState("workers")
+	require.Equal(t, []int{0, 1, 2, 3}, group.Partitions)
+	require.Equal(t, a.RegistrationEpoch, group.RegistrationEpoch)
+	require.Len(t, group.OffsetReservations, 1)
+
+	_, err := c.ReconcileCooperative("workers", a.Member, a.RegistrationEpoch, a.Session, original, nil, false)
+	require.ErrorContains(t, err, "stale_cooperative_topology")
+	require.Equal(t, group.Cooperative, c.ExportGroupState("workers").Cooperative)
+	require.NoError(t, c.ResolveOffsetReservation("workers", a.RegistrationEpoch, "saga", "producer", 1, true))
+	require.EqualValues(t, 6, mustOffset(t, c, "workers", "orders", 0))
+	require.NoError(t, c.CommitCooperative("workers", a.RegistrationEpoch, retained, 7))
+}
+
+func TestCooperativeRuntimeRecoversAmbiguousPartitionGrowth(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprint(published), func(t *testing.T) {
+			c := newAuthorityTestCoordinator(t)
+			reader := strictReader(c)
+			loseAck := false
+			c.SetRoutedOffsetRecordWriter(func(record ConsumerMetadataRecord) error {
+				c.RecordConsumerMetadataSource(record.Group, 0)
+				if !loseAck || published {
+					reader.messages[0] = append(reader.messages[0], encodedMetadataMessage(t, record, uint64(len(reader.messages[0]))))
+				}
+				if loseAck {
+					return errors.New("append acknowledgement lost")
+				}
+				return nil
+			})
+			require.NoError(t, c.RegisterGroup("orders", "workers", 1))
+			parts := []CooperativePartition{{Topic: "orders", Partition: 0, LifecycleEpoch: 1}}
+			member := runtimeJoin(t, c, parts, "a")
+			retained := member.Grants[0]
+			require.NoError(t, c.CommitCooperative("workers", member.RegistrationEpoch, retained, 9))
+			parts = append(parts, CooperativePartition{Topic: "orders", Partition: 1, LifecycleEpoch: 1})
+			loseAck = true
+			_, err := c.ReconcileCooperative("workers", member.Member, member.RegistrationEpoch, member.Session, parts, nil, false)
+			require.ErrorContains(t, err, "append acknowledgement lost")
+			require.Equal(t, []int{0}, c.ExportGroupState("workers").Partitions)
+			require.ErrorIs(t, c.CommitCooperative("workers", member.RegistrationEpoch, retained, 10), ErrConsumerMetadataRecovering)
+
+			release := acquireReplay(t, c)
+			t.Cleanup(release)
+			prepared, err := c.PrepareFullConsumerMetadataReplay(reader)
+			require.NoError(t, err)
+			require.NoError(t, c.ApplyFullConsumerMetadataReplayAndComplete(prepared))
+			release()
+			require.EqualValues(t, 9, mustOffset(t, c, "workers", "orders", 0))
+			writes := len(reader.messages[0])
+			loseAck = false
+			member = runtimeHeartbeat(t, c, parts, member, nil)
+			require.Len(t, member.Grants, 2)
+			require.Contains(t, member.Grants, retained)
+			require.Equal(t, []int{0, 1}, c.ExportGroupState("workers").Partitions)
+			if published {
+				require.Len(t, reader.messages[0], writes, "retry must reuse the recovered growth")
+			} else {
+				require.Len(t, reader.messages[0], writes+1, "retry must finish an unpublished growth")
+			}
+		})
+	}
+}

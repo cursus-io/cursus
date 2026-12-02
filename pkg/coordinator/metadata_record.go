@@ -1352,9 +1352,10 @@ func materializeConsumerMetadata(
 			continue
 		}
 		lifecycle := candidate.record.Lifecycle
-		if lifecycle == nil || lifecycle.TopicName != group.TopicName || !slices.Equal(lifecycle.Topics, group.Topics) || lifecycle.TopicPattern != group.TopicPattern || !slices.Equal(lifecycle.TopicPartitions, group.TopicPartitions) || !slices.Equal(lifecycle.Partitions, group.Partitions) {
+		if lifecycle == nil || lifecycle.TopicName != group.TopicName || !slices.Equal(lifecycle.Topics, group.Topics) || lifecycle.TopicPattern != group.TopicPattern || !slices.Equal(lifecycle.TopicPartitions, group.TopicPartitions) || !matchesRegisteredPartitions(group, lifecycle) {
 			return nil, nil, orphans, fmt.Errorf("lifecycle snapshot does not match registration group=%s", groupName)
 		}
+		group.Partitions = slices.Clone(lifecycle.Partitions)
 		group.Generation = lifecycle.Generation
 		group.Cooperative = lifecycle.Cooperative.Clone()
 		group.LastActivity = lifecycle.LastActivity

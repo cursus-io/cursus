@@ -587,12 +587,12 @@ func (ch *CommandHandler) groupAdmissionPartitionCount(topicName string) (int, s
 		return 0, fmt.Sprintf("ERROR: topic_materialization_pending topic=%s reason=%q", topicName, "local topic handler unavailable")
 	}
 	localDefinition := localTopic.Definition()
-	if localDefinition.LifecycleEpoch != definition.LifecycleEpoch || len(localTopic.Partitions) != definition.Partitions {
+	if localDefinition.LifecycleEpoch != definition.LifecycleEpoch || localDefinition.Partitions != definition.Partitions {
 		return 0, fmt.Sprintf(
 			"ERROR: topic_materialization_pending topic=%s reason=%q",
 			topicName,
 			fmt.Sprintf("local definition mismatch: local_epoch=%d authoritative_epoch=%d local_partitions=%d authoritative_partitions=%d",
-				localDefinition.LifecycleEpoch, definition.LifecycleEpoch, len(localTopic.Partitions), definition.Partitions),
+				localDefinition.LifecycleEpoch, definition.LifecycleEpoch, localDefinition.Partitions, definition.Partitions),
 		)
 	}
 	return definition.Partitions, ""

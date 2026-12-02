@@ -168,6 +168,16 @@ func MergeDefinitionPatch(current Definition, patch DefinitionPatch, existing bo
 		next.Revision = InitialDefinitionRevision
 		return next, nil
 	}
+	switch {
+	case base.Policy.Partitioner == PartitionerFixedHashKey:
+		if next.Partitions != base.Partitions || next.Policy.Partitioner != PartitionerFixedHashKey {
+			return current, fmt.Errorf("fixed hash routing for topic %q requires its existing partition count and partitioner", base.Name)
+		}
+	case next.Policy.Partitioner == PartitionerFixedHashKey:
+		if base.Policy.Partitioner != PartitionerHashKey || next.Partitions != base.Partitions {
+			return current, fmt.Errorf("fixed hash routing for topic %q requires unchanged hash routing and partition count", base.Name)
+		}
+	}
 	if definitionsEqualWithoutRevision(base, next) {
 		next.Revision = base.Revision
 		return next, nil

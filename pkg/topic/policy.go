@@ -8,12 +8,13 @@ import (
 )
 
 const (
-	PartitionerHashKey    = "hash_key"
-	PartitionerRoundRobin = "round_robin"
-	AuthPolicyOpen        = "open"
-	AuthPolicyDenyWrite   = "deny_write"
-	AuthPolicyDenyRead    = "deny_read"
-	AuthPolicyACL         = "acl"
+	PartitionerHashKey      = "hash_key"
+	PartitionerFixedHashKey = "fixed_hash_key"
+	PartitionerRoundRobin   = "round_robin"
+	AuthPolicyOpen          = "open"
+	AuthPolicyDenyWrite     = "deny_write"
+	AuthPolicyDenyRead      = "deny_read"
+	AuthPolicyACL           = "acl"
 )
 
 type Policy struct {
@@ -63,7 +64,7 @@ func (p Policy) Normalize() (Policy, error) {
 	}
 	p.Partitioner = strings.ToLower(strings.TrimSpace(p.Partitioner))
 	switch p.Partitioner {
-	case PartitionerHashKey, PartitionerRoundRobin:
+	case PartitionerHashKey, PartitionerFixedHashKey, PartitionerRoundRobin:
 	default:
 		return p, fmt.Errorf("invalid partitioner %q", p.Partitioner)
 	}

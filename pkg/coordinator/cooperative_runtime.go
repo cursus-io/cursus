@@ -46,7 +46,14 @@ func (c *Coordinator) ReconcileCooperative(groupName, member string, registratio
 		c.mu.Unlock()
 		return CooperativeMembership{}, fmt.Errorf("ERROR: coordinator_not_available")
 	}
+	if len(partitions) < len(group.Partitions) {
+		c.mu.Unlock()
+		return CooperativeMembership{}, fmt.Errorf("ERROR: coordinator_not_available reason=stale_cooperative_topology")
+	}
 	candidate := cloneGroupLifecycle(group)
+	if len(candidate.TopicPartitions) == 0 && len(partitions) > len(candidate.Partitions) {
+		candidate.Partitions = makePartitions(len(partitions))
+	}
 	state := candidate.Cooperative
 	joining := registration == 0 && session == 0 && !leave && len(acks) == 0
 	if state == nil {

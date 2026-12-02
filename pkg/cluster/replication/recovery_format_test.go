@@ -82,18 +82,23 @@ func TestEnsureRaftRecoveryFormatRejectsUnmarkedPersistedState(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(directory, raftFormatMarkerName))
 }
 
-func TestUpgradeRaftRecoveryFormatFromCooperativeRuntimeVersion(t *testing.T) {
-	directory := t.TempDir()
-	marker := filepath.Join(directory, raftFormatMarkerName)
-	require.NoError(t, os.WriteFile(marker, []byte("14\n"), 0600))
-	require.NoError(t, ensureRaftRecoveryFormat(directory))
-	data, err := os.ReadFile(marker)
-	require.NoError(t, err)
-	require.Equal(t, "14\n", string(data), "validation must not disable rollback before successful recovery")
-	require.NoError(t, upgradeRaftRecoveryFormat(directory))
-	data, err = os.ReadFile(marker)
-	require.NoError(t, err)
-	require.Equal(t, "15\n", string(data), "publish the new marker before advertising protocol 12")
+func TestUpgradeRaftRecoveryFormatFromPreviousConsumerRuntime(t *testing.T) {
+	for _, version := range []string{"14", "15"} {
+		t.Run(version, func(t *testing.T) {
+			directory := t.TempDir()
+			marker := filepath.Join(directory, raftFormatMarkerName)
+			previous := version + "\n"
+			require.NoError(t, os.WriteFile(marker, []byte(previous), 0o600))
+			require.NoError(t, ensureRaftRecoveryFormat(directory))
+			data, err := os.ReadFile(marker)
+			require.NoError(t, err)
+			require.Equal(t, previous, string(data), "validation preserves the old marker until recovery succeeds")
+			require.NoError(t, upgradeRaftRecoveryFormat(directory))
+			data, err = os.ReadFile(marker)
+			require.NoError(t, err)
+			require.Equal(t, "16\n", string(data), "publish the new marker before advertising protocol 13")
+		})
+	}
 }
 
 func TestEnsureRaftRecoveryFormatRejectsUnknownMarker(t *testing.T) {

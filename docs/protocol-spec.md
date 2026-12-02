@@ -253,7 +253,7 @@ identities. Current Raft FSM snapshots write version 11 (12 when cooperative
 ownership state is present, or 13 after cooperative runtime activation); the local Raft recovery marker is 14. Snapshot
 versions and directory markers are separate compatibility boundaries. The
 instance receipt was introduced at capability 7, and snapshot-persistent
-consumer cleanup cuts at capability 8; the current broker protocol is 11.
+consumer cleanup cuts at capability 8; the current broker protocol is 13.
 An older post-truncate snapshot without a historical cleanup cut cannot recover
 that cut from today's HWM. Retained authoritative Raft history or a snapshot
 containing the cut is required; otherwise cleanup stays pending.
@@ -1063,7 +1063,7 @@ Set `isIdempotent=true` on PUBLISH or in binary batch header.
 - Broker tracks the last seen `(epoch, seqNum)` per `(producerId)` per partition
 - Disk-backed partitions persist producer sequence checkpoints, rebuild producer state from partition logs on broker restart, and use that state to make transactional commit recovery idempotent
 - Distributed FSM snapshots also include producer sequence state for replicated message commands
-- Distributed recovery writes FSM snapshot version 11, 12 when cooperative ownership is present, or 13 after cooperative runtime activation. Legacy versions 9/10 are accepted only through the supported one-way recovery path. Every partition includes explicit committed-HWM provenance. The local Raft marker is separately versioned at 14; see the upgrade runbook before restoring older persistent state.
+- Distributed recovery writes FSM snapshot version 11, 12 with cooperative ownership, 13 after cooperative runtime activation, 14 after transaction-history activation, or 15 after cooperative partition growth activation. Legacy versions 9/10 are accepted through the supported one-way recovery path. Every partition includes explicit committed-HWM provenance. The local Raft marker is separately versioned at 16; see the upgrade runbook before restoring older persistent state.
 - Producer state expires from memory after `producer_state_ttl_ms` of inactivity (default 30 minutes); durable checkpoints retain the last persisted sequence until the partition data is removed
 
 ---

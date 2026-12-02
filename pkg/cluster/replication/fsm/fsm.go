@@ -36,7 +36,8 @@ const (
 	ConsumerHistoryProtocolVersion            = 10
 	CooperativeConsumerProtocolVersion        = 11
 	ConsumerTransactionHistoryProtocolVersion = 12
-	BrokerProtocolVersionCurrent              = ConsumerTransactionHistoryProtocolVersion
+	CooperativePartitionGrowthProtocolVersion = 13
+	BrokerProtocolVersionCurrent              = CooperativePartitionGrowthProtocolVersion
 	// Recovery capabilities are additive and do not raise lifecycle requirements.
 	IndexedRecoveryProtocolVersion   = 1
 	BootstrapRecoveryProtocolVersion = 2
@@ -82,6 +83,7 @@ type TransactionCoordinatorShard struct {
 
 type BrokerFSMState struct {
 	ConsumerTransactionHistoryActivated bool                                           `json:"consumerTransactionHistoryActivated,omitempty"`
+	CooperativePartitionGrowthActivated bool                                           `json:"cooperativePartitionGrowthActivated,omitempty"`
 	CooperativeConsumerActivated        bool                                           `json:"cooperativeConsumerActivated,omitempty"`
 	TopicCleanupBoundaries              map[string]*coordinator.TopicCleanupBoundary   `json:"topicCleanupBoundaries,omitempty"`
 	ConsumerHistoryActivated            bool                                           `json:"consumerHistoryActivated,omitempty"`
@@ -107,6 +109,7 @@ type BrokerFSMState struct {
 type BrokerFSM struct {
 	consumerTransactionHistoryActivated bool
 	consumerTransactionHistoryFlag      atomic.Bool
+	cooperativePartitionGrowthActivated bool
 	cooperativeConsumerActivated        bool
 	topicCleanupBoundaries              map[string]*coordinator.TopicCleanupBoundary
 	consumerHistoryFlag                 atomic.Bool
@@ -365,6 +368,8 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyOffsetSyncCommand(strings.TrimPrefix(data, "OFFSET_SYNC:"))
 	case strings.HasPrefix(data, "BATCH_OFFSET:"):
 		res = f.applyBatchOffsetSyncCommand(strings.TrimPrefix(data, "BATCH_OFFSET:"))
+	case strings.HasPrefix(data, "COOPERATIVE_PARTITION_GROWTH_ACTIVATE:"):
+		res = f.applyCooperativePartitionGrowthActivation(strings.TrimPrefix(data, "COOPERATIVE_PARTITION_GROWTH_ACTIVATE:"))
 	case strings.HasPrefix(data, "CONSUMER_TRANSACTION_HISTORY_ACTIVATE:"):
 		res = f.applyConsumerTransactionHistoryActivation(strings.TrimPrefix(data, "CONSUMER_TRANSACTION_HISTORY_ACTIVATE:"))
 	case strings.HasPrefix(data, "CONSUMER_HISTORY_ACTIVATE:"):
@@ -411,7 +416,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot: %v", err)
 		return fmt.Errorf("failed to restore snapshot: %w", err)
 	}
-	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory {
+	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth {
 		return fmt.Errorf("%w: snapshot version %d is not supported; remove all Cursus persistent state and clean bootstrap version %d", ErrUnsupportedRecoveryProtocol, header.Version, SnapshotVersionCurrent)
 	}
 	var state BrokerFSMState
@@ -419,8 +424,19 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot version %d: %v", header.Version, err)
 		return fmt.Errorf("failed to restore snapshot version %d: %w", header.Version, err)
 	}
+	if state.CooperativePartitionGrowthActivated != (state.Version == SnapshotVersionCooperativePartitionGrowth) {
+		return fmt.Errorf("invalid cooperative partition growth snapshot activation")
+	}
+	if state.CooperativePartitionGrowthActivated {
+		if !state.CooperativeConsumerActivated {
+			return fmt.Errorf("cooperative partition growth requires cooperative consumers")
+		}
+		if err := validateCooperativeBrokers(state.Brokers, CooperativePartitionGrowthProtocolVersion); err != nil {
+			return err
+		}
+	}
 	if state.ConsumerTransactionHistoryActivated {
-		if state.Version != SnapshotVersionTransactionHistory || !state.ConsumerHistoryActivated {
+		if state.Version < SnapshotVersionTransactionHistory || !state.ConsumerHistoryActivated {
 			return fmt.Errorf("invalid transaction history snapshot activation")
 		}
 		if err := validateConsumerTransactionHistoryBrokers(state.Brokers); err != nil {
@@ -546,6 +562,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 	f.consumerTransactionHistoryFlag.Store(state.ConsumerTransactionHistoryActivated)
 	f.consumerHistoryActivated = state.ConsumerHistoryActivated
 	f.consumerHistoryFlag.Store(state.ConsumerHistoryActivated)
+	f.cooperativePartitionGrowthActivated = state.CooperativePartitionGrowthActivated
 	f.cooperativeConsumerActivated = state.CooperativeConsumerActivated
 	f.retentionTimeActivated = state.RetentionTimeActivated
 	f.retentionTimeFlag.Store(state.RetentionTimeActivated)
@@ -1011,6 +1028,7 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 		transactionCoordinatorShards:        transactionCoordinatorShards,
 		transactionCoordinatorShardCount:    f.effectiveTransactionCoordinatorShardCountLocked(),
 		consumerHistoryActivated:            f.consumerHistoryActivated,
+		cooperativePartitionGrowthActivated: f.cooperativePartitionGrowthActivated,
 		cooperativeConsumerActivated:        f.cooperativeConsumerActivated,
 		retentionTimeActivated:              f.retentionTimeActivated,
 		offsetReservationsActivated:         f.offsetReservationsActivated,

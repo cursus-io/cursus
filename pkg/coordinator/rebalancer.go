@@ -741,6 +741,7 @@ func applyGroupLifecycle(group, candidate *GroupMetadata) {
 	// the group; publish ownership under that lock as well as the caller's c.mu.
 	if group.Cooperative != nil || candidate.Cooperative != nil {
 		group.mu.Lock()
+		group.Partitions = candidate.Partitions
 		group.Cooperative = candidate.Cooperative.Clone()
 		group.mu.Unlock()
 	}

@@ -8,13 +8,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/protocol"
 	"github.com/google/uuid"
 )
 
 // BrokerSagaTopics contains the public broker topics used by the broker-native
 // Saga runtime. None of these names are reserved Cursus topics; applications
 // may configure them per environment. Command and history topics with multiple
-// partitions must use hash-key partitioning to keep each run ordered.
+// partitions must use hash-key partitioning to keep each run ordered. Set
+// fixed_hash_key on Saga topics that must prevent remapping during expansion.
 type BrokerSagaTopics struct {
 	Inbox    string
 	State    string
@@ -77,6 +79,9 @@ type BrokerSagaInput struct {
 	Group      string
 	Member     string
 	Generation int
+	// Ownership is the original grant from CooperativeMessage. When provided,
+	// it replaces the eager protocol's member and generation for the commit.
+	Ownership *protocol.CooperativeToken
 }
 
 func (i BrokerSagaInput) validate() error {
@@ -89,8 +94,21 @@ func (i BrokerSagaInput) validate() error {
 	if err := validateSDKTopicName(i.Topic); err != nil {
 		return fmt.Errorf("broker saga input topic: %w", err)
 	}
-	if i.Partition < 0 || i.Group == "" || i.Member == "" || i.Generation < 0 {
+	if i.Partition < 0 || i.Group == "" || i.Offset == math.MaxUint64 {
 		return fmt.Errorf("broker saga transactional input metadata is incomplete")
+	}
+	if i.Ownership == nil {
+		if i.Member == "" || i.Generation < 0 {
+			return fmt.Errorf("broker saga transactional input metadata is incomplete")
+		}
+		return nil
+	}
+	token := i.Ownership
+	grant := token.Grant
+	if token.RegistrationEpoch == 0 || grant.Session == 0 || grant.Epoch == 0 || grant.Member == "" ||
+		grant.Partition.Topic != i.Topic || grant.Partition.Partition != i.Partition ||
+		(i.Member != "" && i.Member != grant.Member) {
+		return fmt.Errorf("broker saga cooperative ownership does not match the input")
 	}
 	return nil
 }
@@ -386,7 +404,12 @@ func (r *BrokerSagaRuntime) commit(input BrokerSagaInput, record BrokerSagaState
 			return fmt.Errorf("publish broker saga history: %w", err)
 		}
 	}
-	if err := producer.SendOffsets(input.Topic, input.Group, input.Member, input.Generation, map[int]uint64{input.Partition: input.Offset + 1}); err != nil {
+	if input.Ownership != nil {
+		err = producer.sendCooperativeOffset(input.Group, *input.Ownership, input.Offset+1)
+	} else {
+		err = producer.SendOffsets(input.Topic, input.Group, input.Member, input.Generation, map[int]uint64{input.Partition: input.Offset + 1})
+	}
+	if err != nil {
 		return fmt.Errorf("stage broker saga inbox offset: %w", err)
 	}
 	if err := producer.Commit(); err != nil {
@@ -445,6 +468,13 @@ func (r *BrokerSagaRuntime) commitStateOnly(input BrokerSagaInput, record Broker
 		}
 		if err := producer.Publish(r.config.Topics.History, -1, Message{SeqNum: uint64(index + 1), Payload: string(payload), Key: runKey, EventType: event.EventType, SchemaVersion: 1}); err != nil {
 			return err
+		}
+	}
+	if input.Ownership != nil {
+		// Fence the failure record with the original grant while leaving the
+		// failed input at the consumer's next read position.
+		if err := producer.sendCooperativeOffset(input.Group, *input.Ownership, input.Offset); err != nil {
+			return fmt.Errorf("fence broker saga failure with inbox ownership: %w", err)
 		}
 	}
 	if err := producer.Commit(); err != nil {

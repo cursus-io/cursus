@@ -31,6 +31,9 @@ func (ch *CommandHandler) handleHelp() string {
 	features := ""
 	if ch.cooperativeEnabled() {
 		features = " features=consumer_cooperative_v1"
+		if ch.cooperativePartitionGrowthEnabled() {
+			features += ",consumer_cooperative_partition_growth"
+		}
 	}
 	return fmt.Sprintf("OK commands=%s%s", strings.Join(names, ","), features)
 }

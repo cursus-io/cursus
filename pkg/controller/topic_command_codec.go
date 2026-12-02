@@ -97,7 +97,7 @@ func parseTopicDefinitionPatch(args map[string]string) (topic.DefinitionPatch, s
 	}
 	if value, ok := args["partitioner"]; ok {
 		switch strings.ToLower(strings.TrimSpace(value)) {
-		case topic.PartitionerHashKey, topic.PartitionerRoundRobin:
+		case topic.PartitionerHashKey, topic.PartitionerFixedHashKey, topic.PartitionerRoundRobin:
 			patch.Partitioner = &value
 		default:
 			return patch, fmt.Sprintf("ERROR: invalid_topic_policy field=partitioner reason=%q", "invalid partitioner "+value)
