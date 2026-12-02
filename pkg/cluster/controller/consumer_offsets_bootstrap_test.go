@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
@@ -79,4 +80,31 @@ func TestBootstrapConsumerOffsetsTopicWaitsForConfiguredReplicationFactor(t *tes
 	require.ErrorContains(t, err, "waiting for 3 durable active brokers; only 1 registered")
 	require.Equal(t, 0, manager.applyCount)
 	require.Nil(t, state.GetPartitionMetadata(config.ConsumerOffsetsTopicName+"-0"))
+}
+
+func TestCooperativeActivationWaitsForLastVoterUpgrade(t *testing.T) {
+	state := fsm.NewBrokerFSM(nil, nil)
+	manager := &bootstrapRaftManager{
+		MockRaftManager: &MockRaftManager{isLeader: true, mockFSM: state},
+		configuration:   raft.Configuration{Servers: []raft.Server{{ID: "a", Suffrage: raft.Voter}, {ID: "b", Suffrage: raft.Voter}}},
+	}
+	register := func(id string, version int) {
+		payload, err := json.Marshal(fsm.BrokerInfo{ID: id, Addr: id + ":7000", Status: "active", IncarnationID: id, LifecycleProtocol: version, RecoveryProtocol: fsm.BootstrapRecoveryProtocolVersion})
+		require.NoError(t, err)
+		require.Nil(t, state.Apply(&raft.Log{Data: append([]byte("REGISTER:"), payload...)}))
+	}
+	register("a", fsm.CooperativePartitionGrowthProtocolVersion)
+	require.NoError(t, ActivateCooperativeConsumer(manager))
+	require.Zero(t, manager.applyCount)
+	register("b", fsm.CooperativeConsumerProtocolVersion)
+	require.NoError(t, ActivateCooperativeConsumer(manager))
+	require.True(t, state.CooperativeConsumerEnabled())
+	require.NoError(t, ActivateCooperativeConsumer(manager))
+	require.False(t, state.CooperativePartitionGrowthEnabled())
+	require.Equal(t, 1, manager.applyCount)
+	register("b", fsm.CooperativePartitionGrowthProtocolVersion)
+	require.NoError(t, ActivateCooperativeConsumer(manager))
+	require.True(t, state.CooperativePartitionGrowthEnabled())
+	require.NoError(t, ActivateCooperativeConsumer(manager))
+	require.Equal(t, 2, manager.applyCount)
 }

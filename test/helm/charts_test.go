@@ -1,10 +1,13 @@
 package helm_test
 
 import (
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cursus-io/cursus/pkg/buildinfo"
 )
 
 const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -78,6 +81,22 @@ func TestChartSecurityDefaults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClusterImageContractMatchesBroker(t *testing.T) {
+	output, err := render(t, "helm-cluster")
+	if err != nil {
+		t.Fatalf("render: %v\n%s", err, output)
+	}
+	for name, version := range map[string]string{
+		"WIRE_PROTOCOL": buildinfo.WireProtocolVersion, "BROKER_PROTOCOL": buildinfo.BrokerProtocolVersion,
+		"SNAPSHOT_FORMAT": buildinfo.SnapshotFormatVersion, "RECORD_FORMAT": buildinfo.RecordFormatVersion,
+	} {
+		want := fmt.Sprintf("name: EXPECTED_%s\n              value: %q", name, version)
+		if !strings.Contains(output, want) {
+			t.Errorf("chart must supply EXPECTED_%s=%q to the image verifier", name, version)
+		}
 	}
 }
 

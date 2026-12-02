@@ -2,9 +2,11 @@ package sdk
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,4 +65,24 @@ func TestBrokerSagaTopicsRejectReservedTopics(t *testing.T) {
 		Topics: BrokerSagaTopics{Inbox: "__inbox", State: "saga-state", Commands: "saga-commands", History: "saga-history"},
 	}
 	require.Error(t, config.validate())
+}
+
+func TestBrokerSagaInputRequiresMatchingOwnership(t *testing.T) {
+	input := BrokerSagaInput{SagaID: "order", RunID: "run", Topic: "orders", Group: "workers", Partition: 1,
+		Event: EventEnvelope{EventID: "created", EventType: "OrderCreated"}}
+	require.ErrorContains(t, input.validate(), "metadata is incomplete")
+	input.Member = "a"
+	require.NoError(t, input.validate())
+	token := protocol.CooperativeToken{RegistrationEpoch: 1, Grant: protocol.CooperativeGrant{
+		Member: "a", Epoch: 1, Session: 1, Partition: protocol.CooperativePartition{Topic: "orders", Partition: 1, LifecycleEpoch: 1}}}
+	input.Ownership = &token
+	require.NoError(t, input.validate())
+	input.Member = "b"
+	require.ErrorContains(t, input.validate(), "ownership does not match")
+	input.Member = ""
+	input.Partition = 0
+	require.ErrorContains(t, input.validate(), "ownership does not match")
+	input.Partition = 1
+	input.Offset = math.MaxUint64
+	require.ErrorContains(t, input.validate(), "metadata is incomplete")
 }

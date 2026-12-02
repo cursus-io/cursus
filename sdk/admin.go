@@ -423,7 +423,7 @@ func buildAdminCreateTopicCommand(topic string, patch TopicDefinitionPatch) (str
 	}
 	if patch.Partitioner != nil {
 		switch *patch.Partitioner {
-		case "hash_key", "round_robin":
+		case "hash_key", "fixed_hash_key", "round_robin":
 			fields = append(fields, "partitioner="+*patch.Partitioner)
 		default:
 			return "", fmt.Errorf("invalid partitioner %q", *patch.Partitioner)

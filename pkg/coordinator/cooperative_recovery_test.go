@@ -252,6 +252,16 @@ func TestCooperativeStrictReplayPublishesAtomically(t *testing.T) {
 	require.NoError(t, c.ApplyFullConsumerMetadataReplay(prepared))
 	before := c.ExportState()
 	require.Equal(t, record.Lifecycle.Cooperative, before["workers"].Cooperative)
+
+	// Individually valid records from the same registration cannot restore
+	// a partition set smaller than the original subscription.
+	larger := registration
+	larger.PartitionCount++
+	reader.messages[0][0] = encodedMetadataMessage(t, larger, 0)
+	_, err = c.PrepareFullConsumerMetadataReplay(reader)
+	require.ErrorContains(t, err, "lifecycle snapshot does not match registration")
+	require.Equal(t, before, c.ExportState())
+	reader.messages[0][0] = encodedMetadataMessage(t, registration, 0)
 	conflicting := canonicalConsumerMetadataRecord(record)
 	conflicting.Lifecycle.LastActivity = conflicting.Lifecycle.LastActivity.Add(time.Second)
 	reader.messages[0] = append(reader.messages[0], encodedMetadataMessage(t, conflicting, 2))

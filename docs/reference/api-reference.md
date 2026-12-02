@@ -28,7 +28,7 @@ The first frame is the Wire v2 binary negotiation request. It selects exactly pr
 ### CREATE
 
 ```text
-CREATE topic=<name> [partitions=<N>] [idempotent=<bool>] [event_sourcing=<bool>] [replication_factor=<N>] [min_in_sync_replicas=<N>] [cleanup_policy=<delete|compact|delete,compact>] [retention_hours=<N>] [retention_bytes=<N>] [partitioner=<hash_key|round_robin>] [auth_policy=<open|deny_write|deny_read|acl>] [read_acl=<principal[,principal]>] [write_acl=<principal[,principal]>]
+CREATE topic=<name> [partitions=<N>] [idempotent=<bool>] [event_sourcing=<bool>] [replication_factor=<N>] [min_in_sync_replicas=<N>] [cleanup_policy=<delete|compact|delete,compact>] [retention_hours=<N>] [retention_bytes=<N>] [partitioner=<hash_key|fixed_hash_key|round_robin>] [auth_policy=<open|deny_write|deny_read|acl>] [read_acl=<principal[,principal]>] [write_acl=<principal[,principal]>]
 ```
 
 Creates a topic or patches an existing definition. Defaults apply only when the topic is missing. On an existing topic, omitted fields are preserved and explicit `0`, `false`, or empty ACL values are authoritative. Partitions can only increase; replication factor, idempotent mode, and event-sourcing mode are immutable after creation.
@@ -225,7 +225,7 @@ Transaction metadata fields are not accepted on client `PUBLISH`; use the transa
 
 `acks` belongs to the publish request or publisher configuration; it is not topic metadata. For `acks=1` or `acks=all`, success is a JSON ack response with `status:"OK"`. `acks=0` emits no external response frame. `acks=1` responds after the leader's durable local append while bounded ordered follower replication continues; a leader failure before commit can lose the record. `acks=all` and `acks=-1` are aliases: the broker first requires the current ISR to meet the topic-effective minimum, then waits for the captured ISR and lifecycle-fenced committed HWM. Read-committed consumers remain bounded by committed HWM. Non-ISR failures do not delay the success response.
 
-`PUBLISH` may include `partition=<N>` to target a partition explicitly; otherwise the topic partition policy selects the partition. Idempotent publish uses `(producerId, epoch, seqNum)` per partition: each new `(producerId, epoch)` sequence starts at `seqNum=1`, higher epochs fence older producer sessions, lower epochs are rejected as stale, and `seqNum=0` disables dedup for that message. Distributed recovery writes snapshot version 11, 12 when cooperative ownership is present, or 13 after cooperative runtime activation; legacy snapshots are accepted only through the supported one-way recovery path. The local Raft marker is version 14. See the [upgrade runbook](../operations/upgrade-and-recovery.md) before restoring older persistent state.
+`PUBLISH` may include `partition=<N>` to target a partition explicitly; otherwise the topic partition policy selects the partition. Idempotent publish uses `(producerId, epoch, seqNum)` per partition: each new `(producerId, epoch)` sequence starts at `seqNum=1`, higher epochs fence older producer sessions, lower epochs are rejected as stale, and `seqNum=0` disables dedup for that message. Distributed recovery writes snapshot version 11, 12 with cooperative ownership, 13 after cooperative runtime activation, 14 after transaction-history activation, or 15 after cooperative partition growth activation. The local Raft marker is version 16. See the [upgrade runbook](../operations/upgrade-and-recovery.md) before restoring older persistent state.
 
 The effective minimum is the topic `min_in_sync_replicas` override when present and broker `min_insync_replicas` otherwise. Standalone has one replica, so `1`, `all`, and `-1` share the local durable-append completion point when the effective minimum is 1; `all`/`-1` reject when it is greater than 1. Idempotent publishers must use `all` or `-1`; `0` and `1` fail before append or sequence mutation.
 
@@ -359,9 +359,21 @@ OK group=<group> topic=<name> registered=true
 
 The multi-topic forms durably register the concrete topic-partition expansion. Multi-topic members omit `topic` from `JOIN_GROUP`/`SYNC_GROUP` and receive `topic_assignments=<topic>:P<partition>,...`.
 
-To expand an existing single-topic group, stop its consumers and resolve any pending transactional offset reservations. Increase the topic's partition count with `CREATE`, then run the same `REGISTER_GROUP` command before restarting the consumers. The broker preserves the committed offsets on existing partitions and opens a new registration epoch. New partitions have no committed offset and follow the consumer's offset reset policy. Use `earliest` when records published to new partitions must be read from their beginning.
+For an eager single-topic group, stop its consumers and resolve any pending transactional offset reservations before expanding it. Increase the topic's partition count with `CREATE`, then run the same `REGISTER_GROUP` command before restarting the consumers. The broker preserves the committed offsets on existing partitions and opens a new registration epoch. New partitions have no committed offset and follow the consumer's offset reset policy. Use `earliest` when records published to new partitions must be read from their beginning.
 
-Partition growth can change the destination of later messages with the same key. Drain producers and in-flight work before growth when key ordering matters. Event-sourced streams rely on partition placement for reads, so preserve the partition count of existing state topics unless their streams are migrated.
+A cooperative single-topic group picks up increased partition counts through
+membership heartbeats after the broker advertises
+`consumer_cooperative_partition_growth`. It preserves its registration epoch,
+committed offsets and retained grants. A moved partition waits for revocation
+and any outstanding transaction reservation. The consumer's offset reset
+policy determines the starting offset of each new partition.
+
+Partition growth can change the destination of later messages with the same
+key. Configure Saga inbox, command, history and state topics with
+`partitioner=fixed_hash_key` when their existing key placement must be
+preserved. The broker accepts this setting on an existing hash-key topic at
+its current partition count. It then rejects changes to the partition count
+and partitioner. Select the intended partition count before enabling it.
 
 ### JOIN_GROUP
 
@@ -769,7 +781,7 @@ OK snapshot=null
 
 - With `enable_sasl=true`, protected commands require connection or inline authentication. Every user must declare at least one of `admin`, `topic.read`, `topic.write`, `group`, `transaction`, or `*`; invalid authentication configuration fails startup. Cross-boundary commands require every applicable permission. Missing authentication returns `authentication_required`, and missing coarse permission returns `NOT_AUTHORIZED_FOR_OPERATION`. Per-topic `auth_policy=acl` is evaluated afterward with `read_acl`/`write_acl` and returns `NOT_AUTHORIZED_FOR_TOPIC` on denial. This is a token contract, not a mechanism-specific SASL byte protocol; use TLS/mTLS and network controls for broker exposure.
 - Topics expose `retention_hours` and `retention_bytes` policy metadata. `0` means broker default. Reads before the earliest retained offset fail with `ERROR: OFFSET_OUT_OF_RANGE requested=<N> earliest=<N> latest=<N>`. SDKs should apply `auto_offset_reset` (`earliest`, `latest`, or `error`) to decide whether to reset or fail; `latest` should use `LIST_OFFSETS latest`, the next readable committed offset.
-- `partitioner=hash_key` uses FNV-1a 64-bit hash modulo partition count for keyed messages and round-robin for missing keys. `partitioner=round_robin` ignores keys. Increasing partition count can remap future records for an existing key.
+- `partitioner=hash_key` uses FNV-1a 64-bit hash modulo partition count for keyed messages and round-robin for missing keys. `partitioner=round_robin` ignores keys. Increasing partition count can remap future records for an existing key. `fixed_hash_key` uses the same hash function and keeps the partition count fixed.
 
 ## Server-Level Errors
 

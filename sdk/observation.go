@@ -150,7 +150,7 @@ func NegotiateProtocol(conn net.Conn, request ProtocolNegotiation) (*NegotiatedP
 	}
 	available := wireV2CommandFeatures(splitObservationList(fields["commands"]))
 	for _, feature := range splitObservationList(fields["features"]) {
-		if feature == "consumer_cooperative_v1" {
+		if feature == "consumer_cooperative_v1" || feature == "consumer_cooperative_partition_growth" {
 			available = append(available, feature)
 		}
 	}

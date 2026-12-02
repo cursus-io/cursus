@@ -9,13 +9,14 @@ import (
 )
 
 const (
-	SnapshotVersionProducerEpoch      = 10
-	SnapshotVersionCurrent            = 11
-	SnapshotVersionCooperative        = 12
-	SnapshotVersionCooperativeRuntime = 13
-	SnapshotVersionTransactionHistory = 14
-	SnapshotVersionLegacyEpoch        = 9
-	CommittedHWMVersionCurrent        = 1
+	SnapshotVersionProducerEpoch              = 10
+	SnapshotVersionCurrent                    = 11
+	SnapshotVersionCooperative                = 12
+	SnapshotVersionCooperativeRuntime         = 13
+	SnapshotVersionTransactionHistory         = 14
+	SnapshotVersionCooperativePartitionGrowth = 15
+	SnapshotVersionLegacyEpoch                = 9
+	CommittedHWMVersionCurrent                = 1
 )
 
 var (

@@ -6,24 +6,24 @@ import (
 	"time"
 )
 
-// ValidateCooperativeSubscription checks the wire v1 subscription without
-// exporting offsets or waiting for their in-flight durable append.
-func (c *Coordinator) ValidateCooperativeSubscription(groupName, topic string) error {
+// CooperativeSubscription checks the wire v1 subscription and returns its
+// declared partition count without reading offsets or waiting on their append.
+func (c *Coordinator) CooperativeSubscription(groupName, topic string) (int, error) {
 	release, err := c.admitConsumerOperation()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer release()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	group := c.groups[groupName]
 	if group == nil {
-		return fmt.Errorf("ERROR: group_not_found")
+		return 0, fmt.Errorf("ERROR: group_not_found")
 	}
 	if group.TopicName != topic || len(group.Topics) != 0 || group.TopicPattern != "" {
-		return fmt.Errorf("ERROR: invalid_cooperative_payload")
+		return 0, fmt.Errorf("ERROR: invalid_cooperative_payload")
 	}
-	return nil
+	return len(group.Partitions), nil
 }
 
 // refreshCooperativeHeartbeat updates only volatile liveness for an unchanged

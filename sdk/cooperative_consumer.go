@@ -560,13 +560,16 @@ func cooperativeWait(ctx context.Context, delay time.Duration) bool {
 
 // SendCooperativeOffsets binds a transaction to the delivered input grant.
 func (p *TransactionalProducer) SendCooperativeOffsets(message CooperativeMessage, nextOffset uint64) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	token := message.Ownership
 	if nextOffset <= message.Offset {
 		return fmt.Errorf("invalid cooperative transaction offset")
 	}
-	cmd, err := buildSendOffsetsToTransactionCommand(p.session.TransactionalID, p.session.ProducerID, token.Grant.Partition.Topic, message.Group, token.Grant.Member, 0, p.session.Epoch, map[int]uint64{token.Grant.Partition.Partition: nextOffset})
+	return p.sendCooperativeOffset(message.Group, message.Ownership, nextOffset)
+}
+
+func (p *TransactionalProducer) sendCooperativeOffset(group string, token protocol.CooperativeToken, nextOffset uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cmd, err := buildSendOffsetsToTransactionCommand(p.session.TransactionalID, p.session.ProducerID, token.Grant.Partition.Topic, group, token.Grant.Member, 0, p.session.Epoch, map[int]uint64{token.Grant.Partition.Partition: nextOffset})
 	if err != nil {
 		return err
 	}

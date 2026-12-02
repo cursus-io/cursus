@@ -17,8 +17,12 @@ func ActivateCooperativeConsumer(rm RaftManager) error {
 		return nil
 	}
 	state := rm.GetFSM()
+	commandName, protocolVersion := "COOPERATIVE_CONSUMER_ACTIVATE", fsm.CooperativeConsumerProtocolVersion
 	if state.CooperativeConsumerEnabled() {
-		return nil
+		if state.CooperativePartitionGrowthEnabled() {
+			return nil
+		}
+		commandName, protocolVersion = "COOPERATIVE_PARTITION_GROWTH_ACTIVATE", fsm.CooperativePartitionGrowthProtocolVersion
 	}
 	brokers := state.GetBrokers()
 	if len(brokers) == 0 {
@@ -26,7 +30,7 @@ func ActivateCooperativeConsumer(rm RaftManager) error {
 	}
 	capable := make(map[string]bool, len(brokers))
 	for _, broker := range brokers {
-		if broker.RecoveryProtocol < fsm.BootstrapRecoveryProtocolVersion || broker.LifecycleProtocol < fsm.CooperativeConsumerProtocolVersion || broker.IncarnationID == "" || broker.IncarnationEpoch == 0 {
+		if broker.RecoveryProtocol < fsm.BootstrapRecoveryProtocolVersion || broker.LifecycleProtocol < protocolVersion || broker.IncarnationID == "" || broker.IncarnationEpoch == 0 {
 			return nil
 		}
 		capable[broker.ID] = true
@@ -56,5 +60,5 @@ func ActivateCooperativeConsumer(rm RaftManager) error {
 	if err != nil {
 		return err
 	}
-	return rm.ApplyCommand("COOPERATIVE_CONSUMER_ACTIVATE", data)
+	return rm.ApplyCommand(commandName, data)
 }

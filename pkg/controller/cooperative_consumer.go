@@ -18,6 +18,13 @@ func (ch *CommandHandler) cooperativeEnabled() bool {
 	return ch.Config != nil && ch.Config.ConsumerCooperativeEnabled
 }
 
+func (ch *CommandHandler) cooperativePartitionGrowthEnabled() bool {
+	if !ch.isDistributed() {
+		return true
+	}
+	return ch.Cluster.RaftManager.GetFSM().CooperativePartitionGrowthEnabled()
+}
+
 func (ch *CommandHandler) cooperativeTopic(name string) (topic.Definition, error) {
 	if ch.isDistributed() {
 		if ch.Cluster.RaftManager == nil || ch.Cluster.RaftManager.GetFSM() == nil {
@@ -77,11 +84,21 @@ func (ch *CommandHandler) handleCooperativeMembership(args map[string]string, ac
 	}
 	// This wire/API version supports one explicit topic per group. Reject a
 	// mismatched subscription without exporting the in-flight offset snapshot.
-	if err := ch.Coordinator.ValidateCooperativeSubscription(group, topicName); err != nil {
+	registeredPartitions, err := ch.Coordinator.CooperativeSubscription(group, topicName)
+	if err != nil {
 		return formatCoordinatorError(err)
 	}
-	var partitions []coordinator.CooperativePartition
-	for p := 0; p < definition.Partitions; p++ {
+	count := definition.Partitions
+	if count > registeredPartitions && ch.isDistributed() {
+		// A Raft topic definition can become visible before local storage.
+		// Keep serving the registered grants until it is safe to offer more.
+		materialized, pending := ch.groupAdmissionPartitionCount(topicName)
+		if !ch.cooperativePartitionGrowthEnabled() || pending != "" || materialized != count {
+			count = registeredPartitions
+		}
+	}
+	partitions := make([]coordinator.CooperativePartition, 0, count)
+	for p := range count {
 		partitions = append(partitions, coordinator.CooperativePartition{Topic: topicName, Partition: p, LifecycleEpoch: definition.LifecycleEpoch})
 	}
 	registration, session := uint64(0), uint64(0)

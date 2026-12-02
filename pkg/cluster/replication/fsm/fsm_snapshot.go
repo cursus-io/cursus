@@ -12,6 +12,7 @@ import (
 
 type BrokerFSMSnapshot struct {
 	consumerTransactionHistoryActivated bool
+	cooperativePartitionGrowthActivated bool
 	cooperativeConsumerActivated        bool
 	topicCleanupBoundaries              map[string]*coordinator.TopicCleanupBoundary
 	consumerHistoryActivated            bool
@@ -36,6 +37,7 @@ type BrokerFSMSnapshot struct {
 func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 	state := BrokerFSMState{
 		ConsumerTransactionHistoryActivated: s.consumerTransactionHistoryActivated,
+		CooperativePartitionGrowthActivated: s.cooperativePartitionGrowthActivated,
 		CooperativeConsumerActivated:        s.cooperativeConsumerActivated,
 		TopicCleanupBoundaries:              s.topicCleanupBoundaries,
 		ConsumerHistoryActivated:            s.consumerHistoryActivated,
@@ -71,6 +73,9 @@ func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 }
 
 func (s *BrokerFSMSnapshot) writeVersion() int {
+	if s.cooperativePartitionGrowthActivated {
+		return SnapshotVersionCooperativePartitionGrowth
+	}
 	if s.consumerTransactionHistoryActivated {
 		return SnapshotVersionTransactionHistory
 	}

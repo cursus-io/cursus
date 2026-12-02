@@ -49,6 +49,28 @@ not achieved by draining clients: retained new-format records/snapshots still
 require capable readers. Java/Python clients and their measurements are separate
 work; this change's end-to-end acceptance applies to the broker and Go SDK.
 
+## Online partition growth
+
+For a single-topic cooperative group, increasing the topic partition count
+preserves the group registration epoch. The next membership reconciliation
+stores the expanded partition list and new grants in one lifecycle snapshot.
+Retained grants and commits continue to use their original ownership tokens.
+A partition that moves waits for the old handler and any transaction
+reservation before a new owner may consume it. Use the `earliest` offset-reset
+policy to consume records produced before the new grants arrive.
+
+`consumer_cooperative_partition_growth` in HELP reports that the broker can
+perform this transition. A distributed cluster publishes it after all
+registered brokers and current voters support lifecycle protocol 13. After
+an ambiguous append, authoritative replay determines whether a retry must
+finish the expansion or use the recovered grants.
+
+The Go Saga runtime accepts `CooperativeMessage.Ownership` as
+`BrokerSagaInput.Ownership`. It uses that grant to commit results and inbox
+offsets atomically. A diagnostic failure leaves the failed inbox record
+pending. Choose `fixed_hash_key` for Saga topics to keep existing run keys
+mapped to the same partitions.
+
 ## Validation defined before implementation
 
 ### Broker read work and synchronous append experiments

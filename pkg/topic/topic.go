@@ -196,7 +196,7 @@ func (t *Topic) getPartitionIndex(msg types.Message, partitionsLen int) int {
 	}
 
 	var candidate uint64
-	if t.Policy.Partitioner == PartitionerHashKey && msg.Key != "" {
+	if (t.Policy.Partitioner == PartitionerHashKey || t.Policy.Partitioner == PartitionerFixedHashKey) && msg.Key != "" {
 		keyID := util.GenerateID(msg.Key)
 		candidate = keyID % partitionCount
 	} else {
