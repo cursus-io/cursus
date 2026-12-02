@@ -348,6 +348,9 @@ func (c *Coordinator) MaterializeCommittedTransactionOffsets(groupName string, r
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.lifecyclePending[groupName] {
+		return fmt.Errorf("group %q lifecycle update in progress", groupName)
+	}
 	group := c.groups[groupName]
 	if group == nil {
 		return fmt.Errorf("group %q not found", groupName)

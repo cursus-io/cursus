@@ -359,6 +359,10 @@ OK group=<group> topic=<name> registered=true
 
 The multi-topic forms durably register the concrete topic-partition expansion. Multi-topic members omit `topic` from `JOIN_GROUP`/`SYNC_GROUP` and receive `topic_assignments=<topic>:P<partition>,...`.
 
+To expand an existing single-topic group, stop its consumers and resolve any pending transactional offset reservations. Increase the topic's partition count with `CREATE`, then run the same `REGISTER_GROUP` command before restarting the consumers. The broker preserves the committed offsets on existing partitions and opens a new registration epoch. New partitions have no committed offset and follow the consumer's offset reset policy. Use `earliest` when records published to new partitions must be read from their beginning.
+
+Partition growth can change the destination of later messages with the same key. Drain producers and in-flight work before growth when key ordering matters. Event-sourced streams rely on partition placement for reads, so preserve the partition count of existing state topics unless their streams are migrated.
+
 ### JOIN_GROUP
 
 ```text
@@ -366,8 +370,8 @@ JOIN_GROUP topic=<name> group=<group> member=<member-id>
 ```
 
 A fresh join atomically registers a missing group for the topic. Use
-`REGISTER_GROUP` only when an empty group must be provisioned before its first
-member.
+`REGISTER_GROUP` to provision an empty group before its first member or to
+expand an inactive single-topic group after topic growth.
 
 Success:
 

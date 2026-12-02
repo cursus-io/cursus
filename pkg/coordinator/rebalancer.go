@@ -9,8 +9,8 @@ import (
 	"github.com/cursus-io/cursus/util"
 )
 
-// RegisterGroup creates a new consumer group for a topic. Standalone success
-// means the versioned registration record has been synchronously persisted.
+// RegisterGroup creates a consumer group or expands an inactive single-topic
+// group to the topic's current partition count.
 func (c *Coordinator) RegisterGroup(topicName, groupName string, partitionCount int) error {
 	release, err := c.admitConsumerOperation()
 	if err != nil {
@@ -33,6 +33,10 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 	now := time.Now()
 
 	c.mu.Lock()
+	if c.lifecyclePending[groupName] {
+		c.mu.Unlock()
+		return fmt.Errorf("group %q lifecycle update in progress", groupName)
+	}
 	importGeneration := c.stateImportGeneration
 	existing := c.groups[groupName]
 	if existing != nil {
@@ -47,11 +51,19 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 			c.mu.Unlock()
 			return fmt.Errorf("topic mismatch (existing: %s, requested: %s)", existing.TopicName, topicName)
 		}
-		if len(existing.Partitions) != 0 && len(existing.Partitions) != partitionCount {
-			current := len(existing.Partitions)
+		current := len(existing.Partitions)
+		if current > partitionCount || (current > 0 && current != partitionCount && mode == replayLifecycle) {
 			existing.mu.Unlock()
 			c.mu.Unlock()
 			return fmt.Errorf("partition count mismatch (existing: %d, requested: %d)", current, partitionCount)
+		}
+		growing := current > 0 && partitionCount > current
+		if growing {
+			if err := c.validateGroupExpansionLocked(groupName, existing); err != nil {
+				existing.mu.Unlock()
+				c.mu.Unlock()
+				return err
+			}
 		}
 		if existing.Members == nil {
 			existing.Members = make(map[string]*MemberMetadata)
@@ -62,7 +74,7 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 		if existing.OffsetRevisions == nil {
 			existing.OffsetRevisions = make(map[string]uint64)
 		}
-		if existing.RegistrationEpoch != 0 && !existing.RegistrationInferred {
+		if existing.RegistrationEpoch != 0 && !existing.RegistrationInferred && !growing {
 			if existing.RegistrationEpoch > c.groupEpochs[groupName] {
 				c.groupEpochs[groupName] = existing.RegistrationEpoch
 			}
@@ -76,7 +88,7 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 			return nil
 		}
 
-		epoch := c.groupEpochs[groupName] + 1
+		epoch := max(c.groupEpochs[groupName], existing.RegistrationEpoch) + 1
 		if epoch == 0 {
 			existing.mu.Unlock()
 			c.mu.Unlock()
@@ -100,11 +112,19 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 		err := mode.write(func() error { return c.writeGroupRegistration(groupName, topicName, partitionCount, epoch, initial) })
 
 		c.mu.Lock()
-		delete(c.lifecyclePending, groupName)
 		if err != nil {
+			if growing {
+				// The registration may have committed before the acknowledgement
+				// failed. Fence old-epoch commits until authoritative recovery.
+				generation := c.BeginConsumerRestore()
+				c.FinishConsumerRestore(generation, nil)
+			} else {
+				delete(c.lifecyclePending, groupName)
+			}
 			c.mu.Unlock()
 			return fmt.Errorf("persist group registration: %w", err)
 		}
+		delete(c.lifecyclePending, groupName)
 		if c.stateImportGeneration != importGeneration || c.groups[groupName] != existing {
 			c.mu.Unlock()
 			return fmt.Errorf("group %q changed during durable registration", groupName)
@@ -117,7 +137,14 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 		existing.TopicPattern = ""
 		existing.TopicPartitions = nil
 		existing.LastActivity = now
-		if len(existing.Partitions) == 0 {
+		if growing {
+			existing.Generation = 0
+			existing.LastRebalance = time.Time{}
+			existing.offsetWriteRevisions = nil
+			existing.ReservationRevision = 0
+			existing.ReservationDecisions = nil
+		}
+		if current == 0 || growing {
 			existing.Partitions = makePartitions(partitionCount)
 		}
 		existing.mu.Unlock()
@@ -166,6 +193,30 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 		c.updateOffsetPartitionCount()
 	}
 	util.Info("🆕 Group '%s' registered for topic '%s' (%d partitions)", groupName, topicName, partitionCount)
+	return nil
+}
+
+// validateGroupExpansionLocked requires c.mu and group.mu. A new registration
+// epoch may only supersede a fully materialized committed position.
+func (c *Coordinator) validateGroupExpansionLocked(groupName string, group *GroupMetadata) error {
+	if len(group.Topics) > 0 || group.TopicPattern != "" {
+		return fmt.Errorf("cannot expand subscription group %q through single-topic registration", groupName)
+	}
+	if len(group.Members) > 0 || len(group.OffsetReservations) > 0 {
+		return fmt.Errorf("cannot expand group %q with active members or pending transaction offset reservations", groupName)
+	}
+	if !c.authoritativeOffsetWritesEnabled() {
+		return fmt.Errorf("cannot expand group %q without a durable consumer metadata writer", groupName)
+	}
+	if c.transactionalOffsets != nil {
+		for _, partition := range group.Partitions {
+			committed, visible := c.transactionalOffsets.CommittedOffset(groupName, group.TopicName, partition, group.RegistrationEpoch)
+			current, stored := group.getOffsetSafe(group.TopicName, partition)
+			if visible && (!stored || committed > current) {
+				return fmt.Errorf("cannot expand group %q with committed offsets awaiting materialization", groupName)
+			}
+		}
+	}
 	return nil
 }
 

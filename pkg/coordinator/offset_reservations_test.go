@@ -67,6 +67,55 @@ func TestCommitRequiresReservationOrMatchingDurableDecision(t *testing.T) {
 	require.ErrorContains(t, c.ResolveOffsetReservation("workers", epoch, "tx", "producer", 0, true), "missing for commit")
 }
 
+func TestExpandGroupRequiresSettledOffsetsAndNoMembers(t *testing.T) {
+	c, reservation, epoch := newReservationCoordinator(t)
+	require.ErrorContains(t, c.RegisterGroup("orders", "workers", 4), "active members")
+	require.NoError(t, c.PrepareOffsetReservation("workers", epoch, reservation))
+	require.NoError(t, c.RemoveConsumerForGeneration("workers", "worker", reservation.Generation))
+	require.ErrorContains(t, c.RegisterGroup("orders", "workers", 4), "pending transaction")
+	require.NoError(t, c.ResolveOffsetReservation("workers", epoch, "tx", "producer", 0, true))
+
+	require.NoError(t, c.RegisterGroup("orders", "workers", 4))
+	require.Equal(t, epoch+1, c.GetRegistrationEpoch("workers"))
+	require.ErrorContains(t, c.PrepareOffsetReservation("workers", epoch, reservation), "group_epoch_mismatch")
+	offset, found, err := c.GetStableOffset("workers", "orders", 0)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(10), offset)
+}
+
+func TestExpandGroupFencesOldEpochAfterLostAcknowledgement(t *testing.T) {
+	c, reservation, epoch := newReservationCoordinator(t)
+	require.NoError(t, c.RemoveConsumerForGeneration("workers", "worker", reservation.Generation))
+	c.SetOffsetRecordWriter(func(record ConsumerMetadataRecord) error {
+		require.Equal(t, ConsumerMetadataRecordRegistration, record.Type)
+		require.Equal(t, epoch+1, record.Epoch)
+		require.Equal(t, 4, record.PartitionCount)
+		return fmt.Errorf("append acknowledgement lost")
+	})
+	require.ErrorContains(t, c.RegisterGroup("orders", "workers", 4), "acknowledgement lost")
+	require.True(t, c.ConsumerRecoveryRequirement().Pending())
+	require.ErrorIs(t, c.CommitOffset("workers", "orders", 0, 11), ErrConsumerMetadataRecovering)
+}
+
+type committedExpansionOffset struct{}
+
+func (committedExpansionOffset) CommittedOffset(_, _ string, partition int, _ uint64) (uint64, bool) {
+	return 7, partition == 0
+}
+
+func TestExpandGroupRequiresCommittedOffsetMaterialization(t *testing.T) {
+	c, reservation, epoch := newReservationCoordinator(t)
+	require.NoError(t, c.RemoveConsumerForGeneration("workers", "worker", reservation.Generation))
+	c.SetTransactionalOffsetResolver(committedExpansionOffset{})
+	require.ErrorContains(t, c.RegisterGroup("orders", "workers", 4), "awaiting materialization")
+	require.NoError(t, c.MaterializeCommittedTransactionOffsets("workers", epoch, map[string][]OffsetItem{
+		"orders": {{Partition: 0, Offset: 7}},
+	}))
+	require.NoError(t, c.RegisterGroup("orders", "workers", 4))
+	require.Equal(t, uint64(7), c.groups["workers"].Offsets["orders"][0])
+}
+
 func TestOffsetReservationSurvivesMemberDepartureUntilDecision(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "abort", true: "commit"}[committed], func(t *testing.T) {
