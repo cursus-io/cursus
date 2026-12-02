@@ -24,3 +24,36 @@ func TestMergeDefinitionPatchTreatsNilAndEmptyACLAsEquivalent(t *testing.T) {
 	require.Equal(t, current.Revision, merged.Revision)
 	require.Empty(t, merged.Policy.ReadACL)
 }
+
+func TestFixedHashRoutingPreservesExistingPartitionMapping(t *testing.T) {
+	hash, fixed, round := PartitionerHashKey, PartitionerFixedHashKey, PartitionerRoundRobin
+	current := DefaultDefinition("orders", nil)
+	current.Policy.Partitioner = hash
+	larger := current.Partitions + 1
+	converted, err := MergeDefinitionPatch(current, DefinitionPatch{Partitioner: &fixed}, true)
+	require.NoError(t, err)
+	require.Equal(t, current.Revision+1, converted.Revision)
+	require.Equal(t, current.Partitions, converted.Partitions)
+	repeated, err := MergeDefinitionPatch(converted, DefinitionPatch{Partitioner: &fixed}, true)
+	require.NoError(t, err)
+	require.Equal(t, converted, repeated)
+	for _, test := range []struct {
+		name  string
+		base  Definition
+		patch DefinitionPatch
+	}{
+		{"resize during conversion", current, DefinitionPatch{Partitioner: &fixed, Partitions: &larger}},
+		{"resize after conversion", converted, DefinitionPatch{Partitions: &larger}},
+		{"remove routing lock", converted, DefinitionPatch{Partitioner: &hash}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := MergeDefinitionPatch(test.base, test.patch, true)
+			require.ErrorContains(t, err, "fixed hash routing")
+			require.Equal(t, test.base, result)
+		})
+	}
+	current.Policy.Partitioner = round
+	result, err := MergeDefinitionPatch(current, DefinitionPatch{Partitioner: &fixed}, true)
+	require.ErrorContains(t, err, "unchanged hash routing")
+	require.Equal(t, current, result)
+}

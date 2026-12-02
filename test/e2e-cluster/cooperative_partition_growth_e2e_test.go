@@ -31,6 +31,10 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 	cfg.EnableAutoCommit = true
 	addrs := cfg.BrokerAddrs
 	sendClusterTopicCommand(t, addrs, "CREATE topic="+cfg.Topic+" partitions=1 replication_factor=3 idempotent=true")
+	// CREATE may return before the group coordinator applies the topic locally.
+	for node := 1; node <= len(addrs); node++ {
+		require.NoError(t, fixture.WhenCluster().WaitForLocalTopicDefinition(node, LocalTopicDefinition{Topic: cfg.Topic, Partitions: 1, CleanupPolicy: "delete"}, true))
+	}
 	require.Eventually(t, func() bool {
 		for _, addr := range addrs {
 			admin, err := sdk.NewAdminClient(&sdk.AdminConfig{BrokerAddrs: []string{addr}, RequestTimeoutMS: 1000})
@@ -62,9 +66,15 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 			return err == nil, "", err
 		}))
 	}
+	done := make(chan error, 2)
 	waitOffsets := func(expected ...uint64) {
 		t.Helper()
 		require.NoError(t, eventually(t, "consumer offsets", 40*time.Second, func() (bool, string, error) {
+			select {
+			case runErr := <-done:
+				t.Fatalf("consumer exited while waiting for offsets %v: %v", expected, runErr)
+			default:
+			}
 			var offsets []sdk.GroupOffset
 			var err error
 			for _, admin := range admins {
@@ -89,7 +99,6 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 	require.NoError(t, err)
 	b, err := sdk.NewCooperativeConsumer(cfg)
 	require.NoError(t, err)
-	done := make(chan error, 2)
 	handler := func(context.Context, sdk.CooperativeMessage) error { return nil }
 	go func() { done <- a.Run(ctx, handler) }()
 	publish(0, 1)

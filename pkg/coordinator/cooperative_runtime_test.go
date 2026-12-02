@@ -335,3 +335,40 @@ func TestCooperativeRuntimeRecoversAmbiguousPartitionGrowth(t *testing.T) {
 		})
 	}
 }
+
+func TestCooperativeSubscriptionDuringRecovery(t *testing.T) {
+	c := newAuthorityTestCoordinator(t)
+	require.NoError(t, c.RegisterGroup("orders", "workers", 2))
+	_, err := c.CooperativeSubscription("missing", "orders")
+	require.ErrorContains(t, err, "group_not_found")
+	_, err = c.CooperativeSubscription("workers", "other")
+	require.ErrorContains(t, err, "invalid_cooperative_payload")
+	release := acquireReplay(t, c)
+	_, err = c.CooperativeSubscription("workers", "orders")
+	require.ErrorIs(t, err, ErrConsumerMetadataRecovering)
+	release()
+	count, err := c.CooperativeSubscription("workers", "orders")
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+}
+
+func TestCooperativeRecoveryRejectsInvalidGrowth(t *testing.T) {
+	group := &GroupMetadata{TopicName: "orders", Partitions: []int{0, 1}}
+	for _, tc := range []struct {
+		name        string
+		parts       []int
+		cooperative bool
+	}{
+		{"missing intermediate partition", []int{0, 1, 3}, true},
+		{"shrunk partition set", []int{0}, true},
+		{"growth without cooperative ownership", []int{0, 1, 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := &GroupLifecycleSnapshot{Partitions: tc.parts}
+			if tc.cooperative {
+				snapshot.Cooperative = &CooperativeAssignment{}
+			}
+			require.False(t, matchesRegisteredPartitions(group, snapshot))
+		})
+	}
+}

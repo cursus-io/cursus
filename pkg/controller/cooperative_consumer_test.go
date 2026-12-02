@@ -1,12 +1,19 @@
 package controller
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
+	"testing"
+
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
+	"github.com/cursus-io/cursus/pkg/config"
+	"github.com/cursus-io/cursus/pkg/coordinator"
 	"github.com/cursus-io/cursus/pkg/protocol"
+	"github.com/cursus-io/cursus/pkg/topic"
 	"github.com/hashicorp/raft"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestCooperativeFetchUnavailableCoordinatorIsRetryable(t *testing.T) {
@@ -68,4 +75,52 @@ func TestCooperativeTokenlessFetchToleratesMissingFSMBeforeActivation(t *testing
 	ch := newCoordinatorRoutingHandler("local", nil, nil)
 	t.Cleanup(func() { require.NoError(t, ch.Close()) })
 	require.NoError(t, ch.validateCooperativeFetch(CommonArgs{TopicName: "orders", GroupName: "workers"}))
+}
+
+func TestCooperativeHeartbeatWaitsForLocalPartitionGrowth(t *testing.T) {
+	cfg := config.DefaultConfig()
+	c := coordinator.NewCoordinator(context.Background(), cfg, &coordinatorRoutingTopicHandler{})
+	t.Cleanup(c.Stop)
+	state := fsm.NewBrokerFSM(nil, c)
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(fmt.Sprintf(`REGISTER:{"id":"node-1","addr":"127.0.0.1:7000","status":"active","incarnation_id":"current","lifecycle_protocol":%d,"recovery_protocol":2}`, fsm.CooperativePartitionGrowthProtocolVersion))}))
+	installRoutingOffsetsTopology(t, state, "node-1")
+	installRoutingTopic(t, state, "orders", "node-1")
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`COOPERATIVE_CONSUMER_ACTIVATE:{"voters":["node-1"]}`)}))
+	ch := newCoordinatorRoutingHandler("node-1", state, c)
+	t.Cleanup(func() { require.NoError(t, ch.Close()) })
+	markCoordinatorRecovered(t, ch, "workers")
+	c.SetOffsetRecordWriter(func(coordinator.ConsumerMetadataRecord) error { return nil })
+	tm := topic.NewTopicManager(cfg, &testMockHandlerProvider{}, nil)
+	ch.TopicManager = tm
+	definition, ok := state.GetTopicDefinition("orders")
+	require.True(t, ok)
+	require.NoError(t, tm.ApplyDefinition(definition))
+	args := map[string]string{"topic": "orders", "group": "workers", "member": "a"}
+	membership := func(action string) protocol.CooperativeMembership {
+		response := ch.handleCooperativeMembership(args, action)
+		encoded, found := strings.CutPrefix(response, "OK cooperative=")
+		require.True(t, found, response)
+		var m protocol.CooperativeMembership
+		require.NoError(t, protocol.DecodeCooperative(encoded, &m))
+		return m
+	}
+	first := membership("join")
+	require.Len(t, first.Grants, 1)
+	args["session"] = fmt.Sprint(first.Session)
+	args["registration_epoch"] = fmt.Sprint(first.RegistrationEpoch)
+	definition.Partitions = 4
+	definition.Revision++
+	payload, err := json.Marshal(fsm.TopicCommand{Definition: &definition, Patch: &topic.DefinitionPatch{Partitions: &definition.Partitions}, LeaderID: "node-1"})
+	require.NoError(t, err)
+	require.Nil(t, state.Apply(&raft.Log{Data: append([]byte("TOPIC:"), payload...)}))
+	require.Equal(t, first.Grants, membership("heartbeat").Grants)
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`COOPERATIVE_PARTITION_GROWTH_ACTIVATE:{"voters":["node-1"]}`)}))
+	require.Equal(t, first.Grants, membership("heartbeat").Grants)
+	require.NoError(t, tm.ApplyDefinition(definition))
+	grown := membership("heartbeat")
+	require.Len(t, grown.Grants, 4)
+	require.Contains(t, grown.Grants, first.Grants[0])
+	installRoutingTopic(t, state, "unrelated", "node-1")
+	args["topic"] = "unrelated"
+	require.Contains(t, ch.handleCooperativeMembership(args, "heartbeat"), "invalid_cooperative_payload")
 }
