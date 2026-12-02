@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cursus-io/cursus/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,9 +38,12 @@ func TestBrokerSagaRuntimeAgainstBroker(t *testing.T) {
 	client, err := NewConsumerClient(config)
 	require.NoError(t, err)
 
-	for _, topic := range []string{topics.Inbox, topics.Commands, topics.History} {
-		require.NoError(t, createSagaIntegrationTopic(client, topic, false))
+	const outputPartitions = 4
+	for _, topic := range []string{topics.Commands, topics.History} {
+		_, err := integrationOKCommand(client, fmt.Sprintf("CREATE topic=%s partitions=%d partitioner=hash_key idempotent=true", topic, outputPartitions))
+		require.NoError(t, err)
 	}
+	require.NoError(t, createSagaIntegrationTopic(client, topics.Inbox, false))
 	require.NoError(t, createSagaIntegrationTopic(client, topics.State, true))
 	t.Cleanup(func() {
 		for _, topic := range []string{topics.Inbox, topics.State, topics.Commands, topics.History} {
@@ -60,21 +64,24 @@ func TestBrokerSagaRuntimeAgainstBroker(t *testing.T) {
 	require.NoError(t, err)
 
 	runID := "b9ce0d32-8b83-4bd4-9d61-9e163b1b19d8"
+	runKey := runtime.StreamKey("order-42", runID)
+	partition := int(util.GenerateID(runKey) % outputPartitions)
 	first := BrokerSagaInput{
 		SagaID: "order-42", RunID: runID, Topic: topics.Inbox, Partition: 0, Offset: 0, Group: group, Member: member, Generation: generation,
 		Event: EventEnvelope{EventID: "source-1", EventType: "OrderCreated", AggregateType: "order", AggregateID: "order-42", AggregateVersion: 1, CorrelationID: "order-42", OccurredAt: time.Now().UTC()},
 	}
 	require.NoError(t, runtime.Handle(context.Background(), first, func(_ context.Context, state *SagaState, _ EventEnvelope) ([]Command, []BrokerSagaHistoryDraft, error) {
 		state.Status = SagaWaiting
-		return []Command{{Type: "ReserveInventory", Payload: `{"order_id":"order-42"}`}}, []BrokerSagaHistoryDraft{{EventType: SagaHistoryStepCompleted, StepID: "reserve"}, {EventType: SagaHistoryRunWaiting}}, nil
+		return []Command{
+			{Type: "ReserveInventory", Payload: `{"order_id":"order-42"}`},
+			{Type: "ReserveDelivery", Payload: `{"order_id":"order-42"}`},
+		}, []BrokerSagaHistoryDraft{{EventType: SagaHistoryStepCompleted, StepID: "reserve"}, {EventType: SagaHistoryRunWaiting}}, nil
 	}))
 
 	state := readSagaIntegrationState(t, store, runtime.StreamKey(first.SagaID, runID))
 	require.Equal(t, uint64(1), state.State.Version)
 	require.Equal(t, []string{"source-1"}, state.ProcessedEventIDs)
 	assertSagaIntegrationOffset(t, client, topics.Inbox, group, 1)
-	assertSagaIntegrationPublished(t, client, addrs, topics.Commands, "command")
-	assertSagaIntegrationPublished(t, client, addrs, topics.History, "history")
 
 	// Redelivery must only re-commit the same source offset; it cannot append a
 	// second state transition or duplicate immutable history/command records.
@@ -96,6 +103,24 @@ func TestBrokerSagaRuntimeAgainstBroker(t *testing.T) {
 	require.Equal(t, []string{"source-1", "source-2"}, state.ProcessedEventIDs)
 	require.Equal(t, SagaOutcomeSucceeded, state.State.Outcome)
 	assertSagaIntegrationOffset(t, client, topics.Inbox, group, 2)
+
+	commands := readSagaIntegrationOutput(t, client, addrs, topics.Commands, partition)
+	require.Len(t, commands, 2)
+	for _, message := range commands {
+		require.Equal(t, runKey, message.Key)
+		var command BrokerSagaCommandEnvelope
+		require.NoError(t, json.Unmarshal([]byte(message.Payload), &command))
+		require.NotEmpty(t, command.CommandID)
+	}
+	history := readSagaIntegrationOutput(t, client, addrs, topics.History, partition)
+	require.Len(t, history, 7)
+	for index, message := range history {
+		require.Equal(t, runKey, message.Key)
+		var event SagaHistoryEvent
+		require.NoError(t, json.Unmarshal([]byte(message.Payload), &event))
+		require.Equal(t, uint64(index+1), event.Sequence)
+		require.NotEmpty(t, event.HistoryEventID)
+	}
 }
 
 func createSagaIntegrationTopic(client *ConsumerClient, topic string, eventSourcing bool) error {
@@ -108,7 +133,7 @@ func createSagaIntegrationTopic(client *ConsumerClient, topic string, eventSourc
 }
 
 func publishSagaIntegrationInput(client *ConsumerClient, topic, eventType, payload string, sequence uint64) error {
-	_, err := integrationOKCommand(client, fmt.Sprintf("PUBLISH topic=%s partition=0 producerId=sdk-saga-input seqNum=%d event_type=%s schema_version=1 message=%s", topic, sequence, eventType, payload))
+	_, err := integrationOKCommand(client, fmt.Sprintf("PUBLISH topic=%s partition=0 acks=all producerId=sdk-saga-input seqNum=%d event_type=%s schema_version=1 message=%s", topic, sequence, eventType, payload))
 	return err
 }
 
@@ -131,10 +156,9 @@ func assertSagaIntegrationOffset(t *testing.T, client *ConsumerClient, topic, gr
 	require.Equal(t, strconv.FormatUint(want, 10), fields["offset"])
 }
 
-func assertSagaIntegrationPublished(t *testing.T, client *ConsumerClient, addrs []string, topic, name string) {
+func readSagaIntegrationOutput(t *testing.T, client *ConsumerClient, addrs []string, topic string, partition int) []Message {
 	t.Helper()
-	group := "sdk-saga-verify-" + name + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	group := "sdk-saga-verify-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	generation, member := integrationJoinGroup(t, client, topic, group)
-	messages := integrationConsumePartition(t, client, addrs, topic, group, member, generation)
-	require.NotEmpty(t, messages, "expected broker saga %s publication", name)
+	return integrationConsumePartition(t, client, addrs, topic, group, member, generation, partition)
 }
