@@ -69,7 +69,7 @@ func TestTransactionalProducerAgainstBroker(t *testing.T) {
 	if open.Mode != "exactly_once" || open.State != "open" || open.Messages != 0 || open.Participants != 1 || open.Offsets != 1 {
 		t.Fatalf("unexpected open transaction: %+v", open)
 	}
-	if messages := integrationConsumePartition(t, client, addrs, topic, visibilityGroup, visibilityMember, visibilityGeneration); len(messages) != 0 {
+	if messages := integrationConsumePartition(t, client, addrs, topic, visibilityGroup, visibilityMember, visibilityGeneration, 0); len(messages) != 0 {
 		t.Fatalf("open transaction became visible: %+v", messages)
 	}
 
@@ -88,7 +88,7 @@ func TestTransactionalProducerAgainstBroker(t *testing.T) {
 	}
 
 	visibilityGeneration, visibilityMember = integrationJoinGroup(t, client, topic, visibilityGroup)
-	messages := integrationConsumePartition(t, client, addrs, topic, visibilityGroup, visibilityMember, visibilityGeneration)
+	messages := integrationConsumePartition(t, client, addrs, topic, visibilityGroup, visibilityMember, visibilityGeneration, 0)
 	if len(messages) != 1 || messages[0].Payload != "sdk-transaction-record" {
 		t.Fatalf("unexpected committed records: %+v", messages)
 	}
@@ -183,9 +183,10 @@ func netJoinCoordinator(client *ConsumerClient, host, port string) string {
 	return net.JoinHostPort(host, port)
 }
 
-func integrationConsumePartition(t *testing.T, client *ConsumerClient, addrs []string, topic, group, member string, generation int) []Message {
+func integrationConsumePartition(t *testing.T, client *ConsumerClient, addrs []string, topic, group, member string, generation, partition int) []Message {
 	t.Helper()
-	command := fmt.Sprintf("CONSUME topic=%s partition=0 offset=0 group=%s generation=%d member=%s autoOffsetReset=earliest batch=10", topic, group, generation, member)
+	command := fmt.Sprintf("CONSUME topic=%s partition=%d offset=0 group=%s generation=%d member=%s autoOffsetReset=earliest batch=10",
+		topic, partition, group, generation, member)
 	var lastErr error
 	for _, addr := range addrs {
 		conn, err := client.ConnectToAddr(addr)

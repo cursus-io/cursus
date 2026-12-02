@@ -13,7 +13,8 @@ import (
 
 // BrokerSagaTopics contains the public broker topics used by the broker-native
 // Saga runtime. None of these names are reserved Cursus topics; applications
-// may configure them per environment.
+// may configure them per environment. Command and history topics with multiple
+// partitions must use hash-key partitioning to keep each run ordered.
 type BrokerSagaTopics struct {
 	Inbox    string
 	State    string
@@ -350,17 +351,20 @@ func (r *BrokerSagaRuntime) commit(input BrokerSagaInput, record BrokerSagaState
 	// transaction can atomically touch state, command, and history topics, so
 	// one global counter would make the first write to a later topic start at
 	// sequence 2 and be rejected by its partition.
+	// All outputs for this run share a routing key so they cannot straddle
+	// different partitions of the same hash-key topic.
+	runKey := r.StreamKey(record.SagaID, record.RunID)
 	sequences := make(map[string]uint64)
-	nextMessage := func(topic, payload, key, eventType string) Message {
+	nextMessage := func(topic, payload, eventType string) Message {
 		sequences[topic]++
-		return Message{SeqNum: sequences[topic], Payload: payload, Key: key, EventType: eventType, SchemaVersion: 1}
+		return Message{SeqNum: sequences[topic], Payload: payload, Key: runKey, EventType: eventType, SchemaVersion: 1}
 	}
 	if appendState {
 		payload, marshalErr := json.Marshal(record)
 		if marshalErr != nil {
 			return fmt.Errorf("marshal broker saga state: %w", marshalErr)
 		}
-		if err := producer.AppendStream(r.config.Topics.State, r.StreamKey(record.SagaID, record.RunID), expectedVersion, nextMessage(r.config.Topics.State, string(payload), r.StreamKey(record.SagaID, record.RunID), "saga.state.transitioned")); err != nil {
+		if err := producer.AppendStream(r.config.Topics.State, runKey, expectedVersion, nextMessage(r.config.Topics.State, string(payload), "saga.state.transitioned")); err != nil {
 			return fmt.Errorf("append broker saga state: %w", err)
 		}
 	}
@@ -369,7 +373,7 @@ func (r *BrokerSagaRuntime) commit(input BrokerSagaInput, record BrokerSagaState
 		if marshalErr != nil {
 			return fmt.Errorf("marshal broker saga command: %w", marshalErr)
 		}
-		if err := producer.Publish(r.config.Topics.Commands, -1, nextMessage(r.config.Topics.Commands, string(payload), command.ID, "saga.command.enqueued")); err != nil {
+		if err := producer.Publish(r.config.Topics.Commands, -1, nextMessage(r.config.Topics.Commands, string(payload), "saga.command.enqueued")); err != nil {
 			return fmt.Errorf("publish broker saga command: %w", err)
 		}
 	}
@@ -378,7 +382,7 @@ func (r *BrokerSagaRuntime) commit(input BrokerSagaInput, record BrokerSagaState
 		if marshalErr != nil {
 			return fmt.Errorf("marshal broker saga history: %w", marshalErr)
 		}
-		if err := producer.Publish(r.config.Topics.History, -1, nextMessage(r.config.Topics.History, string(payload), event.HistoryEventID, event.EventType)); err != nil {
+		if err := producer.Publish(r.config.Topics.History, -1, nextMessage(r.config.Topics.History, string(payload), event.EventType)); err != nil {
 			return fmt.Errorf("publish broker saga history: %w", err)
 		}
 	}
@@ -430,7 +434,8 @@ func (r *BrokerSagaRuntime) commitStateOnly(input BrokerSagaInput, record Broker
 	if err != nil {
 		return err
 	}
-	if err := producer.AppendStream(r.config.Topics.State, r.StreamKey(record.SagaID, record.RunID), expectedVersion, Message{SeqNum: 1, Payload: string(payload), Key: r.StreamKey(record.SagaID, record.RunID), EventType: "saga.state.failed", SchemaVersion: 1}); err != nil {
+	runKey := r.StreamKey(record.SagaID, record.RunID)
+	if err := producer.AppendStream(r.config.Topics.State, runKey, expectedVersion, Message{SeqNum: 1, Payload: string(payload), Key: runKey, EventType: "saga.state.failed", SchemaVersion: 1}); err != nil {
 		return err
 	}
 	for index, event := range history {
@@ -438,7 +443,7 @@ func (r *BrokerSagaRuntime) commitStateOnly(input BrokerSagaInput, record Broker
 		if marshalErr != nil {
 			return marshalErr
 		}
-		if err := producer.Publish(r.config.Topics.History, -1, Message{SeqNum: uint64(index + 1), Payload: string(payload), Key: event.HistoryEventID, EventType: event.EventType, SchemaVersion: 1}); err != nil {
+		if err := producer.Publish(r.config.Topics.History, -1, Message{SeqNum: uint64(index + 1), Payload: string(payload), Key: runKey, EventType: event.EventType, SchemaVersion: 1}); err != nil {
 			return err
 		}
 	}
