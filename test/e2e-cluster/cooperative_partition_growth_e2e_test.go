@@ -2,6 +2,7 @@ package e2e_cluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -18,6 +19,8 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 		t.Skip("set RUN_E2E_COOPERATIVE=1 for isolated broker/Go fault validation")
 	}
 	t.Setenv("CURSUS_CLEANUP_PORT_OFFSET", "24100")
+	// Only the first broker bootstraps the static voter configuration.
+	t.Setenv("CURSUS_COOPERATIVE_FOLLOWER_BOOTSTRAP", "false")
 	fixture := givenCleanupCluster(t, composeFile, "docker-compose.consumer-cleanup.yml", "docker-compose.cooperative.yml")
 	defer fixture.Cleanup()
 	cfg := cooperativeE2EConfig(fixture.GetBrokerAddrs())
@@ -92,6 +95,22 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 	publish(0, 1)
 	waitOffsets(1)
 	go func() { done <- b.Run(ctx, handler) }()
+	require.Eventually(t, func() bool {
+		for node := 1; node <= 3; node++ {
+			value, err := sendDirectBrokerCommand(node, "GROUP_STATUS group="+cfg.GroupID)
+			if err != nil {
+				continue
+			}
+			var status struct {
+				Members    int `json:"member_count"`
+				Partitions int `json:"partition_count"`
+			}
+			if json.Unmarshal([]byte(value), &status) == nil {
+				return status.Members == 2 && status.Partitions == 1
+			}
+		}
+		return false
+	}, 15*time.Second, 100*time.Millisecond)
 
 	sendClusterTopicCommand(t, addrs, "CREATE topic="+cfg.Topic+" partitions=4")
 	for p := range 4 {
@@ -104,6 +123,7 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 	waitOffsets(2, 1, 1, 1)
 	require.Eventually(t, func() bool { return a.Stats().WorkerStarts+b.Stats().WorkerStarts >= 4 }, 10*time.Second, 50*time.Millisecond)
 	require.Zero(t, a.Stats().WorkerStops, "the original grant must remain active through expansion")
+	t.Log("both consumers stayed active and committed all four partitions")
 
 	originalCoordinator := coordinatorNode(t, findGroupCoordinator(t, 1, cfg.GroupID))
 	cleanupBrokerCommand(t, "stop", originalCoordinator)
@@ -113,6 +133,7 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 	waitOffsets(2, 1, 1, 1)
 	publish(3, 2)
 	waitOffsets(2, 1, 1, 2)
+	t.Log("replacement coordinator recovered all offsets and committed new work")
 
 	cancel()
 	for range 2 {

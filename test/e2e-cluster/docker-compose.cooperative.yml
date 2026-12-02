@@ -11,6 +11,7 @@ services:
     build:
       dockerfile: test/e2e-cluster/Dockerfile.cooperative
     environment:
+      BOOTSTRAP_CLUSTER: "${CURSUS_COOPERATIVE_FOLLOWER_BOOTSTRAP:-true}"
       ADVERTISED_CLIENT_HOST: "127.0.0.1"
       CONSUMER_COOPERATIVE_ENABLED: "true"
       CONSUMER_SESSION_TIMEOUT: "12000"
@@ -19,6 +20,7 @@ services:
     build:
       dockerfile: test/e2e-cluster/Dockerfile.cooperative
     environment:
+      BOOTSTRAP_CLUSTER: "${CURSUS_COOPERATIVE_FOLLOWER_BOOTSTRAP:-true}"
       ADVERTISED_CLIENT_HOST: "127.0.0.1"
       CONSUMER_COOPERATIVE_ENABLED: "true"
       CONSUMER_SESSION_TIMEOUT: "12000"
