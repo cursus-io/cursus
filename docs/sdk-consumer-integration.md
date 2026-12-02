@@ -20,6 +20,7 @@ func NewMetrics(
 func (m *Metrics) Handler() http.Handler
 
 type ConsumerMembership struct {
+    Joined               bool
     Ready                bool
     Generation           int64
     AssignmentGeneration uint64
@@ -95,6 +96,12 @@ Compatibility behavior is unchanged when `Metrics` is nil:
 
 `Membership` returns a concurrency-safe snapshot. Its `Partitions` slice is a
 copy and may be inspected or modified by the caller without racing the SDK.
+
+`Joined` becomes true after a successful `SYNC_GROUP` and installation of the
+resulting assignment, including an empty assignment. It is cleared alongside
+`Ready` when membership is invalidated. Use `Joined` for a worker health check
+that should accept members waiting for a partition. Use `Ready` to require that
+the member currently owns a partition.
 
 `Ready` has a narrower meaning than `Consumer.State() == ConsumerStateRunning`:
 

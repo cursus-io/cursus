@@ -188,6 +188,7 @@ func TestConsumerBatchLateBrokerFailurePreservesReplacementMembership(t *testing
 	err := consumer.classifyBatchCommitError(batch, &BrokerError{Code: "GEN_MISMATCH"})
 	require.ErrorIs(t, err, ErrConsumerStaleGeneration)
 	require.Equal(t, ConsumerMembership{
+		Joined:               true,
 		Ready:                true,
 		Generation:           8,
 		AssignmentGeneration: nextAssignment,

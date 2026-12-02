@@ -892,6 +892,13 @@ func TestLegacyOffsetOnlyGroupPersistsRegistrationBeforeLifecycle(t *testing.T) 
 	t.Cleanup(snapshotCopy.Stop)
 	require.NoError(t, snapshotCopy.ImportState(c.ExportState()))
 	require.True(t, snapshotCopy.GetGroup("workers").RegistrationInferred)
+	c.SetOffsetRecordWriter(func(ConsumerMetadataRecord) error {
+		return errors.New("metadata writer unavailable")
+	})
+	require.ErrorContains(t, c.RegisterGroup("orders", "workers", 1), "metadata writer unavailable")
+	require.True(t, c.GetGroup("workers").RegistrationInferred)
+	require.Equal(t, uint64(12), mustOffset(t, c, "workers", "orders", 0))
+
 	c.SetOffsetRecordWriter(func(record ConsumerMetadataRecord) error {
 		handler.messages[0] = append(handler.messages[0], encodedMetadataMessage(t, record, uint64(len(handler.messages[0]))))
 		return nil

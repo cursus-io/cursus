@@ -3,9 +3,10 @@ package sdk
 import "sort"
 
 // ConsumerMembership is an immutable snapshot of the consumer's active group
-// ownership. Ready is true only while at least one partition is assigned by a
-// completed JOIN_GROUP/SYNC_GROUP cycle.
+// ownership. Joined includes a completed assignment with zero partitions.
+// Ready additionally requires at least one assigned partition.
 type ConsumerMembership struct {
+	Joined               bool
 	Ready                bool
 	Generation           int64
 	AssignmentGeneration uint64
@@ -38,12 +39,13 @@ func (c *Consumer) publishMembership(generation int64, memberID string, assignme
 	if c.State() != ConsumerStateRunning || c.assignmentGeneration.Load() != assignmentGeneration {
 		return
 	}
-	if generation <= 0 || memberID == "" || assignmentGeneration == 0 || len(assigned) == 0 {
+	if generation <= 0 || memberID == "" || assignmentGeneration == 0 {
 		c.membership = ConsumerMembership{}
 		return
 	}
 	c.membership = ConsumerMembership{
-		Ready:                true,
+		Joined:               true,
+		Ready:                len(assigned) > 0,
 		Generation:           generation,
 		AssignmentGeneration: assignmentGeneration,
 		MemberID:             memberID,
