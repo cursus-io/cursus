@@ -18,6 +18,7 @@ func TestConsumerMembershipTransitionsAndCopiesAssignment(t *testing.T) {
 	consumer.publishMembership(7, "member-7", 1, []int{2, 0, 1})
 
 	ready := consumer.Membership()
+	require.True(t, ready.Joined)
 	require.True(t, ready.Ready)
 	require.Equal(t, int64(7), ready.Generation)
 	require.Equal(t, uint64(1), ready.AssignmentGeneration)
@@ -38,11 +39,23 @@ func TestConsumerMembershipTransitionsAndCopiesAssignment(t *testing.T) {
 	require.Equal(t, ConsumerMembership{}, consumer.Membership())
 }
 
-func TestConsumerMembershipRequiresAssignedPartition(t *testing.T) {
+func TestConsumerMembershipDistinguishesJoinedIdleFromUnavailable(t *testing.T) {
 	consumer := newTestConsumer(t)
 	t.Cleanup(func() { _ = consumer.Close() })
 	consumer.publishMembership(7, "member-7", 1, nil)
-	require.False(t, consumer.Membership().Ready)
+	require.Equal(t, ConsumerMembership{
+		Joined: true, Generation: 7, AssignmentGeneration: 1, MemberID: "member-7",
+	}, consumer.Membership())
+	next, ok := consumer.beginRebalance()
+	require.True(t, ok)
+	require.Equal(t, ConsumerMembership{}, consumer.Membership())
+
+	consumer.finishRebalance()
+	consumer.publishMembership(8, "member-8", next, []int{0})
+	require.True(t, consumer.Membership().Joined)
+	require.True(t, consumer.Membership().Ready)
+	require.NoError(t, consumer.Close())
+	require.Equal(t, ConsumerMembership{}, consumer.Membership())
 }
 
 func TestConsumerMembershipRejectsStaleAndClosedPublications(t *testing.T) {
