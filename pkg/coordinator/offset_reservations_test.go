@@ -96,6 +96,67 @@ func TestExpandGroupFencesOldEpochAfterLostAcknowledgement(t *testing.T) {
 	require.ErrorContains(t, c.RegisterGroup("orders", "workers", 4), "acknowledgement lost")
 	require.True(t, c.ConsumerRecoveryRequirement().Pending())
 	require.ErrorIs(t, c.CommitOffset("workers", "orders", 0, 11), ErrConsumerMetadataRecovering)
+	require.ErrorContains(t, c.RegisterGroupFromFSM("orders", "workers", 2), "lifecycle update in progress")
+}
+
+func TestExpandGroupFencesMaterializationUntilRegistrationIsDurable(t *testing.T) {
+	c, reservation, epoch := newReservationCoordinator(t)
+	require.NoError(t, c.CommitOffset("workers", "orders", 0, 10))
+	require.NoError(t, c.RemoveConsumerForGeneration("workers", "worker", reservation.Generation))
+
+	lateOffsets := map[string][]OffsetItem{"orders": {{Partition: 0, Offset: 11}}}
+	var writes []ConsumerMetadataRecord
+	c.SetOffsetRecordWriter(func(record ConsumerMetadataRecord) error {
+		writes = append(writes, record)
+		if record.Type == ConsumerMetadataRecordRegistration {
+			require.ErrorContains(t, c.MaterializeCommittedTransactionOffsets("workers", epoch, lateOffsets), "lifecycle update in progress")
+		}
+		return nil
+	})
+
+	require.NoError(t, c.RegisterGroup("orders", "workers", 4))
+	require.Len(t, writes, 1, "the old epoch must not write a snapshot during registration")
+	require.Equal(t, epoch+1, writes[0].Epoch)
+	require.Len(t, writes[0].InitialOffsets, 1)
+	require.Equal(t, []OffsetItem{{Partition: 0, Offset: 10}}, writes[0].InitialOffsets[0].Offsets)
+	require.ErrorContains(t, c.MaterializeCommittedTransactionOffsets("workers", epoch, lateOffsets), "group_epoch_mismatch")
+
+	require.NoError(t, c.MaterializeCommittedTransactionOffsets("workers", epoch+1, lateOffsets))
+	require.Len(t, writes, 2)
+	require.Equal(t, epoch+1, writes[1].Epoch)
+	offset, found := c.GetOffset("workers", "orders", 0)
+	require.True(t, found)
+	require.EqualValues(t, 11, offset)
+}
+
+func TestExpandGroupRequiresDurableRegistration(t *testing.T) {
+	c, reservation, epoch := newReservationCoordinator(t)
+	require.NoError(t, c.RemoveConsumerForGeneration("workers", "worker", reservation.Generation))
+	require.NoError(t, c.CommitOffset("workers", "orders", 0, 10))
+
+	require.ErrorContains(t, c.RegisterGroupFromFSM("orders", "workers", 4), "partition count mismatch")
+	c.SetOffsetRecordWriter(nil)
+	require.ErrorContains(t, c.RegisterGroup("orders", "workers", 4), "without a durable consumer metadata writer")
+
+	status, err := c.GetGroupStatus("workers")
+	require.NoError(t, err)
+	require.Equal(t, 2, status.PartitionCount)
+	require.Equal(t, epoch, c.GetRegistrationEpoch("workers"))
+	offset, found := c.GetOffset("workers", "orders", 0)
+	require.True(t, found)
+	require.EqualValues(t, 10, offset)
+}
+
+func TestExpandGroupCannotRewriteSingleTopicSubscription(t *testing.T) {
+	c, _, _ := newReservationCoordinator(t)
+	require.NoError(t, c.RegisterGroupSubscription("subscribers", []string{"orders"}, "", map[string]int{"orders": 2}))
+	require.NoError(t, c.CommitOffset("subscribers", "orders", 0, 10))
+	before := c.ExportState()["subscribers"]
+
+	require.ErrorContains(t, c.RegisterGroup("orders", "subscribers", 4), "subscription group")
+	after := c.ExportState()
+	require.Equal(t, before, after["subscribers"])
+	require.NoError(t, ValidateImportState(after))
 }
 
 type committedExpansionOffset struct{}

@@ -46,6 +46,11 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 			c.mu.Unlock()
 			return errCooperativeProtocolRequired
 		}
+		if len(existing.Topics) > 0 || existing.TopicPattern != "" {
+			existing.mu.Unlock()
+			c.mu.Unlock()
+			return fmt.Errorf("cannot register subscription group %q through single-topic registration", groupName)
+		}
 		if existing.TopicName != "" && existing.TopicName != topicName {
 			existing.mu.Unlock()
 			c.mu.Unlock()
@@ -199,9 +204,6 @@ func (c *Coordinator) registerGroup(topicName, groupName string, partitionCount 
 // validateGroupExpansionLocked requires c.mu and group.mu. A new registration
 // epoch may only supersede a fully materialized committed position.
 func (c *Coordinator) validateGroupExpansionLocked(groupName string, group *GroupMetadata) error {
-	if len(group.Topics) > 0 || group.TopicPattern != "" {
-		return fmt.Errorf("cannot expand subscription group %q through single-topic registration", groupName)
-	}
 	if len(group.Members) > 0 || len(group.OffsetReservations) > 0 {
 		return fmt.Errorf("cannot expand group %q with active members or pending transaction offset reservations", groupName)
 	}
