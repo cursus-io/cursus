@@ -21,10 +21,10 @@ func TestAppendMessageSyncRejectsShutdownBeforeFlushCompletes(t *testing.T) {
 				FlushedOffset:  7,
 				done:           make(chan struct{}),
 				writeCh:        make(chan types.DiskMessage),
-				flushSignal:    make(chan chan struct{}, 1),
+				flushSignal:    make(chan flushRequest, 1),
 			}
 			if !inFlight {
-				d.flushSignal = make(chan chan struct{})
+				d.flushSignal = make(chan flushRequest)
 			}
 			var stopOnce sync.Once
 			stop := func() { stopOnce.Do(func() { close(d.done) }) }
@@ -46,7 +46,7 @@ func TestAppendMessageSyncRejectsShutdownBeforeFlushCompletes(t *testing.T) {
 			if inFlight {
 				select {
 				case flushed := <-d.flushSignal:
-					t.Cleanup(func() { close(flushed) })
+					t.Cleanup(func() { close(flushed.done) })
 				case <-time.After(time.Second):
 					t.Fatal("append did not request a flush")
 				}

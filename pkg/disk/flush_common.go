@@ -17,6 +17,17 @@ import (
 	"github.com/cursus-io/cursus/util"
 )
 
+type flushRequest struct {
+	done            chan struct{}
+	committedOffset uint64
+}
+
+type committedDataSync struct {
+	file     *os.File
+	revision uint64
+	end      uint64
+}
+
 // flushLoop continuously processes write batches and handles segment rotation.
 func (d *DiskHandler) flushLoop() {
 	batch := make([]types.DiskMessage, 0, d.batchSize)
@@ -45,7 +56,7 @@ func (d *DiskHandler) flushLoop() {
 				}
 				batch = batch[:0]
 			}
-		case done := <-d.flushSignal:
+		case request := <-d.flushSignal:
 			draining := true
 			for draining {
 				select {
@@ -65,13 +76,27 @@ func (d *DiskHandler) flushLoop() {
 				}
 				batch = batch[:0]
 			}
-			d.ioMu.Lock()
+			// Check the proof after draining queued writes. A newer dirty
+			// suffix still needs the ordinary flush.
+			alreadySynced := false
+			if request.committedOffset != 0 {
+				d.mu.Lock()
+				d.ioMu.Lock()
+				proof := d.syncedBatch
+				alreadySynced = proof.file != nil && proof.file == d.file &&
+					proof.revision == d.contentRevision && proof.end == d.writtenTail &&
+					proof.end >= request.committedOffset && d.writeAvailabilityError() == nil
+				d.mu.Unlock()
+			} else {
+				d.ioMu.Lock()
+			}
 			if d.writer != nil {
 				if err := d.writer.Flush(); err != nil {
 					_ = d.markWriteUnavailable(fmt.Errorf("flush on request: %w", err))
+					alreadySynced = false
 				}
 			}
-			if d.file != nil {
+			if d.file != nil && !alreadySynced {
 				var syncErr error
 				if end := atomic.LoadUint64(&d.FlushedOffset); end > 0 {
 					syncErr = faultpoint.FailOffset("disk-sync", d.topicName, d.partitionID, end-1, syscall.EIO)
@@ -84,7 +109,7 @@ func (d *DiskHandler) flushLoop() {
 				}
 			}
 			d.ioMu.Unlock()
-			close(done)
+			close(request.done)
 		case <-ticker.C:
 			if len(batch) > 0 {
 				util.Debug("Flushing %d messages on timer", len(batch))
@@ -215,6 +240,7 @@ func (d *DiskHandler) writeBatch(batch []types.DiskMessage, syncData bool) error
 	d.ioMu.Lock()
 	defer d.ioMu.Unlock()
 
+	d.syncedBatch = committedDataSync{}
 	for _, msg := range batch {
 		if msg.Offset < d.writtenTail {
 			if err := d.advanceContentGenerationLocked(); err != nil {
@@ -323,6 +349,9 @@ func (d *DiskHandler) writeBatch(batch []types.DiskMessage, syncData bool) error
 			d.writtenTail = msg.Offset + 1
 		}
 	}
+	if syncData && newAbsOffset == d.writtenTail {
+		d.syncedBatch = committedDataSync{file: d.file, revision: d.contentRevision, end: newAbsOffset}
+	}
 	if d.lineage != nil && batch[0].Offset < d.lineage.tail.EndOffset {
 		d.lineage = nil
 	}
@@ -395,6 +424,7 @@ func (d *DiskHandler) WriteDirect(topic string, partition int, msg types.Message
 	if err := d.ensureWriteHeadroom(totalLen + uint64(types.IndexEntrySize)); err != nil {
 		return err
 	}
+	d.syncedBatch = committedDataSync{}
 	if msg.Offset < d.writtenTail {
 		if err := d.advanceContentGenerationLocked(); err != nil {
 			return err
@@ -593,9 +623,19 @@ func (d *DiskHandler) openSegment() error {
 // It signals the flushLoop to drain the write channel, avoiding a race condition
 // where both Flush and flushLoop read from writeCh concurrently.
 func (d *DiskHandler) Flush() {
+	d.flush(0)
+}
+
+// FlushCommittedData drains pending writes and synchronizes the data file
+// unless a synchronous batch already covered the current log and committed offset.
+func (d *DiskHandler) FlushCommittedData(hwm uint64) {
+	d.flush(hwm)
+}
+
+func (d *DiskHandler) flush(hwm uint64) {
 	done := make(chan struct{})
 	select {
-	case d.flushSignal <- done:
+	case d.flushSignal <- flushRequest{done: done, committedOffset: hwm}:
 		select {
 		case <-done:
 		case <-d.done:

@@ -676,7 +676,7 @@ func (f *BrokerFSM) applyPartitionCommitCommand(jsonData string) interface{} {
 		util.Warn("FSM: Replica has not caught up to committed HWM for %s: %v", key, err)
 		return nil
 	}
-	p.FlushDisk()
+	p.FlushCommittedData(cmd.HWM)
 	return nil
 }
 
