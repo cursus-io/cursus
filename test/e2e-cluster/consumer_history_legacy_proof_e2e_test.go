@@ -73,16 +73,32 @@ func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
 		return true, "all replicas compacted", nil
 	}))
 
-	leader := waitForSingleRaftLeader(t, []int{1, 2, 3}, 0)
-	cleanupBrokerCommand(t, "stop", leader)
-	survivors := survivorNodes(leader)
-	waitForSingleRaftLeader(t, survivors, leader)
+	oldCoordinator := findGroupCoordinator(t, 1, group)
+	stopped := coordinatorNode(t, oldCoordinator)
+	cleanupBrokerCommand(t, "stop", stopped)
+	survivors := survivorNodes(stopped)
+	waitForSingleRaftLeader(t, survivors, stopped)
 	waitForAllBrokerReadiness(t, survivors)
-	peer := e2e.NewBrokerClient(clusterBrokerAddrsForNodes(survivors))
-	defer peer.Close()
-	require.Equal(t, uint64(100), fetchHistoryOffset(t, peer, topic, group))
+	require.NoError(t, eventually(t, "new owner and committed offset after coordinator failover", clusterReadyTimeout, func() (bool, string, error) {
+		newCoordinator := ""
+		for _, node := range survivors {
+			id, err := findGroupCoordinatorFrom(node, group)
+			if err != nil || id == "" || id == oldCoordinator || newCoordinator != "" && id != newCoordinator {
+				return false, fmt.Sprintf("broker %d coordinator=%s, previous=%s, peer=%s", node, id, oldCoordinator, newCoordinator), err
+			}
+			newCoordinator = id
+		}
+		peer := e2e.NewBrokerClient(clusterBrokerAddrsForNodes(survivors))
+		defer peer.Close()
+		offset, err := peer.FetchCommittedOffset(topic, 0, group)
+		if err != nil {
+			return false, "committed offset unavailable during coordinator recovery", err
+		}
+		require.Equal(t, uint64(100), offset)
+		return true, fmt.Sprintf("coordinator=%s offset=%d", newCoordinator, offset), nil
+	}))
 
-	cleanupBrokerCommand(t, "start", leader)
+	cleanupBrokerCommand(t, "start", stopped)
 	waitForAllBrokerReadiness(t, []int{1, 2, 3})
 	waitForStableFullISRAndZeroUnderReplicated(t, ctx, "staged consumer proof after failover")
 	restarted := e2e.NewBrokerClient(addrs)
