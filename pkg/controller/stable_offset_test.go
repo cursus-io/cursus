@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +24,11 @@ import (
 
 func TestReservationFencesFetchConsumeCacheAndStream(t *testing.T) {
 	ch, tm, cd := newStreamReservationHandler(t)
-	generation := prepareTransactionGroup(t, tm, cd, "inputs", "workers", "worker")
+	require.NoError(t, tm.CreateTopic("inputs", 2, false, false))
+	require.NoError(t, cd.RegisterGroup("inputs", "workers", 2))
+	_, err := cd.AddConsumer("workers", "worker")
+	require.NoError(t, err)
+	generation := cd.GetGeneration("workers")
 	require.NoError(t, cd.CommitOffset("workers", "inputs", 0, 3))
 	reservation := coordinator.TransactionOffsetReservation{TransactionalID: "tx", ProducerID: "producer", MemberID: "worker", Generation: generation,
 		Offsets: []coordinator.ReservedTransactionOffset{{Topic: "inputs", Partition: 0, Offset: 5}}}
@@ -31,13 +36,17 @@ func TestReservationFencesFetchConsumeCacheAndStream(t *testing.T) {
 	require.NoError(t, cd.PrepareOffsetReservation("workers", epoch, reservation))
 	response := ch.handleFetchOffset("FETCH_OFFSET group=workers topic=inputs partition=0")
 	require.Contains(t, response, "unstable_offset_commit")
+	batch := "FETCH_OFFSET group=workers topic=inputs partitions=1,0"
+	response = ch.HandleCommand(batch, NewClientContext("workers", 0))
+	require.Contains(t, response, "unstable_offset_commit")
+	require.NotContains(t, response, "OK offsets=")
 	classification := protocol.ClassifyErrorCode("unstable_offset_commit")
 	require.True(t, classification.Retryable)
 	require.Equal(t, protocol.ErrorClassAvailability, classification.Class)
 	args := CommonArgs{GroupName: "workers", MemberID: "worker", Generation: generation, PartitionID: 0, HasOffset: true, Offset: 9}
 	ctx := NewClientContext("workers", 0)
 	ctx.OffsetCache[consumerOffsetCacheKey("inputs", args)] = 12
-	_, err := ch.readFromTopic("inputs", args, ctx, 1)
+	_, err = ch.readFromTopic("inputs", args, ctx, 1)
 	require.ErrorContains(t, err, "unstable_offset_commit", "a cached or explicitly requested position cannot bypass the reservation")
 	err = ch.HandleStreamCommand(nil, "STREAM topic=inputs partition=0 group=workers offset=9", ctx)
 	require.ErrorContains(t, err, "unstable_offset_commit")
@@ -45,6 +54,19 @@ func TestReservationFencesFetchConsumeCacheAndStream(t *testing.T) {
 	require.NoError(t, cd.ResolveOffsetReservation("workers", epoch, "tx", "producer", 0, true))
 	require.Equal(t, "OK offset=5", ch.handleFetchOffset("FETCH_OFFSET group=workers topic=inputs partition=0"))
 	require.Equal(t, "OK offset=5 found=true", ch.handleFetchOffset("FETCH_OFFSET group=workers topic=inputs partition=0 include_found=true"))
+	require.Equal(t, "OK offsets=P0:5,P1:0", ch.HandleCommand(batch, NewClientContext("workers", 0)))
+}
+
+func TestFetchOffsetBatchRejectsInvalidPartitions(t *testing.T) {
+	ch, _ := newTestHandler(t)
+	for _, field := range []string{
+		"partitions=", "partitions=0,0", "partitions=0,-1", "partitions=0,",
+		"partitions=0,1 partition=0", "partitions=0,1 include_found=",
+		"partitions=" + strings.Repeat("0,", wire.MaxOffsetPairs) + "1",
+	} {
+		response := ch.HandleCommand("FETCH_OFFSET group=workers topic=inputs "+field, NewClientContext("workers", 0))
+		require.Contains(t, response, "invalid_partition", field)
+	}
 }
 
 func TestConsumeCacheIsScopedToGroupMemberAndGeneration(t *testing.T) {

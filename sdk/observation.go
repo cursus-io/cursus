@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -259,26 +260,78 @@ func (c *AdminClient) GroupOffsets(ctx context.Context, group, topic string) ([]
 		return nil, err
 	}
 	result := make([]GroupOffset, 0, len(ranges))
-	for _, item := range ranges {
-		response, err := c.execute(ctx, fmt.Sprintf("FETCH_OFFSET topic=%s partition=%d group=%s", topic, item.Partition, group), true)
-		if err != nil {
-			return nil, err
+	legacy := false
+	for chunk := range slices.Chunk(ranges, wire.MaxOffsetPairs) {
+		var offsets map[int]uint64
+		if !legacy && len(chunk) > 1 {
+			offsets, err = c.fetchGroupOffsetBatch(ctx, group, topic, chunk)
+			if err != nil {
+				var brokerErr *BrokerError
+				if !errors.As(err, &brokerErr) || brokerErr.Code != "missing_partition" ||
+					brokerErr.Fields["command"] != "FETCH_OFFSET" {
+					return nil, err
+				}
+				legacy = true
+			}
 		}
-		fields, err := parseOKResponse(response)
-		if err != nil {
-			return nil, err
+		for _, item := range chunk {
+			offset, found := offsets[item.Partition]
+			if offsets == nil {
+				offset, err = c.fetchGroupOffset(ctx, group, topic, item.Partition)
+				if err != nil {
+					return nil, err
+				}
+			} else if !found {
+				return nil, fmt.Errorf("missing group offset for partition %d", item.Partition)
+			}
+			lag := item.HWM - min(item.HWM, offset)
+			result = append(result, GroupOffset{Partition: item.Partition, Offset: offset, Earliest: item.Earliest, Latest: item.HWM, Lag: lag})
 		}
-		offset, err := strconv.ParseUint(fields["offset"], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid group offset")
-		}
-		lag := uint64(0)
-		if item.HWM > offset {
-			lag = item.HWM - offset
-		}
-		result = append(result, GroupOffset{Partition: item.Partition, Offset: offset, Earliest: item.Earliest, Latest: item.HWM, Lag: lag})
 	}
 	return result, nil
+}
+
+func (c *AdminClient) fetchGroupOffsetBatch(ctx context.Context, group, topic string, ranges []PartitionOffsetRange) (map[int]uint64, error) {
+	partitions := make([]string, len(ranges))
+	for i, item := range ranges {
+		partitions[i] = strconv.Itoa(item.Partition)
+	}
+	response, err := c.execute(ctx, fmt.Sprintf("FETCH_OFFSET topic=%s partitions=%s group=%s", topic, strings.Join(partitions, ","), group), true)
+	if err != nil {
+		return nil, err
+	}
+	fields, err := parseOKResponse(response)
+	if err != nil {
+		return nil, err
+	}
+	pairs, err := wire.DecodeOffsetPairs(fields["offsets"])
+	if err != nil {
+		return nil, fmt.Errorf("invalid group offsets: %w", err)
+	}
+	if len(pairs) != len(ranges) {
+		return nil, fmt.Errorf("expected %d group offsets, got %d", len(ranges), len(pairs))
+	}
+	offsets := make(map[int]uint64, len(pairs))
+	for _, pair := range pairs {
+		offsets[pair.Partition] = pair.Offset
+	}
+	return offsets, nil
+}
+
+func (c *AdminClient) fetchGroupOffset(ctx context.Context, group, topic string, partition int) (uint64, error) {
+	response, err := c.execute(ctx, fmt.Sprintf("FETCH_OFFSET topic=%s partition=%d group=%s", topic, partition, group), true)
+	if err != nil {
+		return 0, err
+	}
+	fields, err := parseOKResponse(response)
+	if err != nil {
+		return 0, err
+	}
+	offset, err := strconv.ParseUint(fields["offset"], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid group offset")
+	}
+	return offset, nil
 }
 
 func (c *AdminClient) BrowseMessages(ctx context.Context, request BrowseRequest) (*BrowseResult, error) {
