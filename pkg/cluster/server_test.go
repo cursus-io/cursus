@@ -56,7 +56,7 @@ func TestClusterJoinPreservesProcessRegistration(t *testing.T) {
 	info := fsm.BrokerInfo{ID: "new", Addr: "new:7000", IncarnationID: "current-process", RecoveryProtocol: 2, LifecycleProtocol: 6, TransactionCoordinatorShards: 7}
 	data, err := json.Marshal(info)
 	require.NoError(t, err)
-	for _, change := range []string{"none", "identity", "shards", "trailing", "unknown"} {
+	for _, change := range []string{"none", "failure-domain", "invalid-domain", "conflicting-domain", "identity", "shards", "trailing", "unknown"} {
 		t.Run(change, func(t *testing.T) {
 			msd := new(MockServiceDiscovery)
 			server := NewClusterServer(msd)
@@ -64,6 +64,20 @@ func TestClusterJoinPreservesProcessRegistration(t *testing.T) {
 			switch change {
 			case "none":
 				msd.On("AddNodeWithRegistration", "new", "new:7000", 7, &info).Return("leader", nil).Once()
+			case "failure-domain":
+				fields["failure_domain"] = "rack-2"
+				expected := info
+				expected.FailureDomain = "rack-2"
+				msd.On("AddNodeWithRegistration", "new", "new:7000", 7, &expected).Return("leader", nil).Once()
+			case "invalid-domain":
+				fields["failure_domain"] = "invalid label"
+			case "conflicting-domain":
+				fields["failure_domain"] = "rack-2"
+				conflicting := info
+				conflicting.FailureDomain = "rack-1"
+				encoded, err := json.Marshal(conflicting)
+				require.NoError(t, err)
+				fields["registration"] = string(encoded)
 			case "identity":
 				fields["node_id"] = "other"
 			case "shards":
@@ -74,7 +88,7 @@ func TestClusterJoinPreservesProcessRegistration(t *testing.T) {
 				fields["registration"] = `{"unknown":true}`
 			}
 			_, responseErr := server.handleJoinCluster(wire.CommandPayload{Fields: fields})
-			if change == "none" {
+			if change == "none" || change == "failure-domain" {
 				require.Nil(t, responseErr)
 			} else {
 				require.NotNil(t, responseErr)

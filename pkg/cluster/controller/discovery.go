@@ -39,6 +39,7 @@ type serviceDiscovery struct {
 	brokerID         string
 	addr             string
 	clientAddr       string
+	failureDomain    string
 	incarnationID    string
 	heartbeatTimeout time.Duration
 
@@ -78,6 +79,13 @@ func NewServiceDiscovery(rm RaftManager, brokerID, addr, clientAddr string) Serv
 	return NewServiceDiscoveryImpl(rm, brokerID, addr, clientAddr)
 }
 
+// NewServiceDiscoveryWithFailureDomain binds the process's deployment label.
+func NewServiceDiscoveryWithFailureDomain(rm RaftManager, brokerID, addr, clientAddr, failureDomain string) ServiceDiscovery {
+	sd := NewServiceDiscoveryImpl(rm, brokerID, addr, clientAddr)
+	sd.failureDomain = failureDomain
+	return sd
+}
+
 // LocalRegistrationPayload is the sole owner of local advertised capabilities.
 // Capability remains zero until the installed runtime is explicitly activated.
 func (sd *serviceDiscovery) LocalRegistrationPayload() ([]byte, error) {
@@ -93,6 +101,7 @@ func (sd *serviceDiscovery) LocalRegistrationPayload() ([]byte, error) {
 		ID:                           sd.brokerID,
 		Addr:                         sd.addr,
 		ClientAddr:                   sd.clientAddr,
+		FailureDomain:                sd.failureDomain,
 		Status:                       "active",
 		LastSeen:                     time.Now(),
 		IncarnationID:                sd.incarnationID,

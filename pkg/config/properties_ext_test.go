@@ -67,6 +67,7 @@ func TestLoadConfig_EnvOverrides(t *testing.T) {
 	}
 	t.Setenv("CONFIG_PATH", configPath)
 	t.Setenv("BROKER_PORT", "9999")
+	t.Setenv("BROKER_FAILURE_DOMAIN", "region-az.1")
 	t.Setenv("LOG_RETENTION_HOURS", "24")
 	t.Setenv("RAFT_SNAPSHOT_INTERVAL_MS", "250")
 	t.Setenv("RAFT_SNAPSHOT_THRESHOLD", "16")
@@ -101,6 +102,9 @@ func TestLoadConfig_EnvOverrides(t *testing.T) {
 
 	if cfg.BrokerPort != 9999 {
 		t.Errorf("Expected BrokerPort 9999 from env, got %d", cfg.BrokerPort)
+	}
+	if cfg.BrokerFailureDomain != "region-az.1" {
+		t.Errorf("expected broker failure domain from environment, got %q", cfg.BrokerFailureDomain)
 	}
 	if cfg.RetentionHours != 24 {
 		t.Errorf("Expected RetentionHours 24 from env, got %d", cfg.RetentionHours)

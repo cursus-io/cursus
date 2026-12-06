@@ -283,7 +283,28 @@ func (c *TCPClusterClient) joinClusterWithContextAndShards(ctx context.Context, 
 func (c *TCPClusterClient) sendJoinCommand(ctx context.Context, addr, nodeID, localAddr string, shardCount int, registration ...string) error {
 	fields := map[string]string{"node_id": nodeID, "address": localAddr}
 	if len(registration) > 0 && registration[0] != "" {
+		// Older JOIN servers decode this JSON strictly but accept additional
+		// Wire command fields. Send the optional label outside the legacy JSON.
+		var report map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(registration[0]), &report); err != nil {
+			return fmt.Errorf("decode join registration: %w", err)
+		}
 		fields["registration"] = registration[0]
+		if raw, ok := report["failure_domain"]; ok {
+			var domain string
+			if err := json.Unmarshal(raw, &domain); err != nil {
+				return fmt.Errorf("decode join failure domain: %w", err)
+			}
+			delete(report, "failure_domain")
+			legacy, err := json.Marshal(report)
+			if err != nil {
+				return fmt.Errorf("encode compatible join registration: %w", err)
+			}
+			fields["registration"] = string(legacy)
+			if domain != "" {
+				fields["failure_domain"] = domain
+			}
+		}
 	}
 	if shardCount > 0 {
 		fields["transaction_coordinator_shards"] = strconv.Itoa(shardCount)

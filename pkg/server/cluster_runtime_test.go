@@ -128,3 +128,42 @@ func TestRegistrationWorkerRepublishesChangesAfterInflightSuccess(t *testing.T) 
 	require.Equal(t, "current", actual.IncarnationID)
 	require.Zero(t, actual.TransactionCoordinatorShards, "registration-only shard count is stored separately in the FSM")
 }
+
+type failureDomainReportApplier struct {
+	clusterController.RaftManager
+	member *fsm.BrokerFSM
+}
+
+func (*failureDomainReportApplier) IsLeader() bool { return true }
+
+func (m *failureDomainReportApplier) ApplyCommand(command string, data []byte) error {
+	if result := m.member.Apply(&raft.Log{Data: append([]byte(command+":"), data...)}); result != nil {
+		return result.(error)
+	}
+	return nil
+}
+
+func TestLocalFailureDomainReportReachesMemberWithMissingLabel(t *testing.T) {
+	local := fsm.NewBrokerFSM(nil, nil)
+	follower := fsm.NewBrokerFSM(nil, nil)
+	wanted := fsm.BrokerInfo{
+		ID: "local", Addr: "raft:1", Status: "active",
+		IncarnationID: "current", FailureDomain: "rack-a",
+	}
+	sd := &runtimeRegistrationDiscovery{wanted: wanted}
+	payload, err := sd.LocalRegistrationPayload()
+	require.NoError(t, err)
+	require.Nil(t, local.Apply(&raft.Log{Data: append([]byte("REGISTER:"), payload...)}))
+	require.True(t, localRegistrationCurrent(sd, local))
+
+	// Reproduce the registration left on a peer by a legacy snapshot.
+	wanted.FailureDomain = ""
+	payload, err = json.Marshal(wanted)
+	require.NoError(t, err)
+	require.Nil(t, follower.Apply(&raft.Log{Data: append([]byte("REGISTER:"), payload...)}))
+	require.Empty(t, follower.GetBroker("local").FailureDomain)
+
+	cc := &clusterController.ClusterController{RaftManager: &failureDomainReportApplier{member: follower}}
+	require.NoError(t, refreshLocalFailureDomain(context.Background(), sd, cc, config.DefaultConfig()))
+	require.Equal(t, local.GetBroker("local"), follower.GetBroker("local"))
+}

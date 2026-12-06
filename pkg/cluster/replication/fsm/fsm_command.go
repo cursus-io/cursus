@@ -793,6 +793,9 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 		return err
 	}
 	shardCount := info.TransactionCoordinatorShards
+	if err := config.ValidateBrokerFailureDomain(info.FailureDomain); err != nil {
+		return err
+	}
 	if shardCount == 0 {
 		shardCount = f.configuredTransactionCoordinatorShardCount
 	}
