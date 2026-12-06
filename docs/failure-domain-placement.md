@@ -9,11 +9,22 @@ disproportionate share of replicas.
 Cursus takes the deployment label from `broker_failure_domain` or
 `BROKER_FAILURE_DOMAIN` and records it in broker registration metadata.
 Choose one stable label per rack or availability zone. An empty label keeps a
-legacy broker unclassified. During mixed-version registration, an old process
-can leave the field empty. The legacy snapshot format excludes labels because
-its decoder rejects unknown fields. After a legacy restore each upgraded
-process reports its label again in its normal registration loop. This requires
-no replica movement or log-data transfer.
+legacy broker unclassified. Kafka 4.1 writes the rack with its process
+incarnation in a versioned
+[broker registration record](https://github.com/apache/kafka/blob/4.1.0/metadata/src/main/java/org/apache/kafka/controller/ClusterControlManager.java).
+Cursus carries the JOIN label in an optional Wire field so legacy listeners
+can decode the existing registration JSON during an upgrade. An upgraded
+listener attaches the label to the registered incarnation.
+
+The legacy snapshot format excludes labels because its decoder rejects
+unknown fields. An active labeled process republishes its label through
+Raft once per minute, even when its own local registration is current.
+This lets a peer that restores a legacy snapshot recover remote labels
+without requiring those processes to restart. A refresh only updates an
+active matching incarnation. The periodic cost is one metadata entry per
+labeled broker per minute during the legacy phase. Each entry carries the
+broker ID, incarnation ID and a label of at most 128 bytes. This requires
+no replica movement, replica hashing or log-data transfer.
 
 The placement regression checks should cover unlabeled and uneven domains,
 explicit leaders, unchanged existing assignments, and repeated application of

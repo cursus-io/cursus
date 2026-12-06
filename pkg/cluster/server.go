@@ -15,6 +15,7 @@ import (
 
 	"github.com/cursus-io/cursus/pkg/cluster/controller"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/recovery"
 	"github.com/cursus-io/cursus/pkg/wire"
 	"github.com/cursus-io/cursus/util"
@@ -385,6 +386,15 @@ func (h *ClusterServer) handleJoinCluster(payload wire.CommandPayload) (any, *wi
 		}
 		if info.ID != req.NodeID || info.Addr != req.Address || info.TransactionCoordinatorShards != req.TransactionCoordinatorShards {
 			return nil, validationError("registration does not match JOIN identity or shard count")
+		}
+		if domain := payload.Fields["failure_domain"]; domain != "" {
+			if err := config.ValidateBrokerFailureDomain(domain); err != nil {
+				return nil, validationError(err.Error())
+			}
+			if info.FailureDomain != "" && info.FailureDomain != domain {
+				return nil, validationError("JOIN failure domain does not match registration")
+			}
+			info.FailureDomain = domain
 		}
 		extended, ok := h.sd.(interface {
 			AddNodeWithRegistration(string, string, int, *fsm.BrokerInfo) (string, error)

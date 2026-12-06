@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,30 @@ import (
 )
 
 func TestJoinTransmitsOriginalProcessRegistration(t *testing.T) {
+	registration := `{"id":"new","incarnation_id":"process-now","recovery_protocol":2}`
+	payload := receiveJoinRegistration(t, registration)
+	require.Equal(t, registration, payload.Fields["registration"])
+	require.Empty(t, payload.Fields["failure_domain"])
+}
+
+func TestJoinCarriesLabelOutsideLegacyRegistration(t *testing.T) {
+	payload := receiveJoinRegistration(t, `{"id":"new","incarnation_id":"process-now","recovery_protocol":2,"failure_domain":"rack-2"}`)
+	var legacy struct {
+		ID               string `json:"id"`
+		IncarnationID    string `json:"incarnation_id"`
+		RecoveryProtocol int    `json:"recovery_protocol"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(payload.Fields["registration"]))
+	decoder.DisallowUnknownFields()
+	require.NoError(t, decoder.Decode(&legacy))
+	require.Equal(t, "new", legacy.ID)
+	require.Equal(t, "process-now", legacy.IncarnationID)
+	require.Equal(t, 2, legacy.RecoveryProtocol)
+	require.Equal(t, "rack-2", payload.Fields["failure_domain"])
+}
+
+func receiveJoinRegistration(t *testing.T, registration string) wire.CommandPayload {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer func() { _ = listener.Close() }()
@@ -46,16 +72,16 @@ func TestJoinTransmitsOriginalProcessRegistration(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	registration := []byte(`{"id":"new","incarnation_id":"process-now","recovery_protocol":2}`)
-	err = NewTCPClusterClient().JoinClusterRegistrationContext(ctx, []string{listener.Addr().String()}, "new", "127.0.0.2:7000", port, 7, registration)
+	err = NewTCPClusterClient().JoinClusterRegistrationContext(ctx, []string{listener.Addr().String()}, "new", "127.0.0.2:7000", port, 7, []byte(registration))
 	require.NoError(t, err)
 	<-done
 	select {
 	case payload := <-received:
-		require.Equal(t, string(registration), payload.Fields["registration"])
 		require.Equal(t, "7", payload.Fields["transaction_coordinator_shards"])
 		require.Equal(t, "new", payload.Fields["node_id"])
+		return payload
 	default:
 		t.Fatal("JOIN did not arrive")
+		return wire.CommandPayload{}
 	}
 }

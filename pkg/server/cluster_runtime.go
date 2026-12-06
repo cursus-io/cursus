@@ -13,6 +13,8 @@ import (
 	"github.com/cursus-io/cursus/pkg/transaction"
 )
 
+const legacyFailureDomainRefreshInterval = time.Minute
+
 // startServerWorker returns an idempotent cancel-and-join closure. Callers stop
 // workers before closing the handlers or Raft state those workers may access.
 func startServerWorker(parent context.Context, work func(context.Context)) func() {
@@ -64,13 +66,22 @@ func localRegistrationCurrent(sd clusterController.ServiceDiscovery, state *fsm.
 func runLocalRegistration(ctx context.Context, sd clusterController.ServiceDiscovery, cc *clusterController.ClusterController, cfg *config.Config) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	nextDomainRefresh := time.Now().Add(legacyFailureDomainRefreshInterval)
 	var failures registrationFailureLog
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if localRegistrationCurrent(sd, cc.RaftManager.GetFSM()) {
-			failures.recovered(time.Now())
+		now := time.Now()
+		state := cc.RaftManager.GetFSM()
+		if localRegistrationCurrent(sd, state) {
+			failures.recovered(now)
+			if cfg.BrokerFailureDomain != "" && !now.Before(nextDomainRefresh) {
+				nextDomainRefresh = now.Add(legacyFailureDomainRefreshInterval)
+				if err := refreshLocalFailureDomain(ctx, sd, cc, cfg); err != nil && ctx.Err() == nil {
+					failures.failed(time.Now(), err)
+				}
+			}
 		} else {
 			if err := registerLocalProcess(ctx, sd, cc, cfg); err != nil && ctx.Err() == nil {
 				failures.failed(time.Now(), err)
@@ -82,6 +93,43 @@ func runLocalRegistration(ctx context.Context, sd clusterController.ServiceDisco
 		case <-ticker.C:
 		}
 	}
+}
+
+func refreshLocalFailureDomain(ctx context.Context, sd clusterController.ServiceDiscovery, cc *clusterController.ClusterController, cfg *config.Config) error {
+	provider, ok := sd.(clusterController.LocalRegistrationProvider)
+	if !ok {
+		return fmt.Errorf("local registration payload unavailable")
+	}
+	data, err := provider.LocalRegistrationPayload()
+	if err != nil {
+		return err
+	}
+	var local fsm.BrokerInfo
+	if err := json.Unmarshal(data, &local); err != nil {
+		return err
+	}
+	report := fsm.BrokerFailureDomainReport{BrokerID: local.ID, IncarnationID: local.IncarnationID, FailureDomain: local.FailureDomain}
+	payload, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	const operation = "BROKER_FAILURE_DOMAIN"
+	if cc.RaftManager.IsLeader() {
+		return cc.RaftManager.ApplyCommand(operation, payload)
+	}
+	leader := cc.RaftManager.GetLeaderAddress()
+	if leader == "" {
+		return fmt.Errorf("raft leader unavailable")
+	}
+	command := fmt.Sprintf("RAFT_APPLY %stype=%s payload=%s", internalAuthPrefix(cfg), operation, payload)
+	response, err := cc.ForwardCommandToBrokerContext(ctx, leader, command)
+	if err != nil {
+		return err
+	}
+	if protocol.IsErrorResponse(response) {
+		return fmt.Errorf("failure domain refresh rejected: %s", response)
+	}
+	return nil
 }
 
 // registerLocalProcess tries local Raft application and then leader forwarding,

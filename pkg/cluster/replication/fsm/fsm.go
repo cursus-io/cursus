@@ -335,6 +335,8 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyConsumerRoutingActivation(strings.TrimPrefix(data, "CONSUMER_ROUTING_ACTIVATE:"))
 	case strings.HasPrefix(data, "REGISTER:"):
 		res = f.applyRegisterCommand(strings.TrimPrefix(data, "REGISTER:"))
+	case strings.HasPrefix(data, "BROKER_FAILURE_DOMAIN:"):
+		res = f.applyBrokerFailureDomainReport(strings.TrimPrefix(data, "BROKER_FAILURE_DOMAIN:"))
 	case strings.HasPrefix(data, "DEREGISTER:"):
 		res = f.applyDeregisterCommand(strings.TrimPrefix(data, "DEREGISTER:"))
 	case strings.HasPrefix(data, "MESSAGE:"):
