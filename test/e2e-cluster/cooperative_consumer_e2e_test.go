@@ -59,12 +59,19 @@ func TestCooperativeCrashClientProcess(t *testing.T) {
 	require.NoError(t, consumer.Run(context.Background(), func(context.Context, sdk.CooperativeMessage) error { return nil }))
 }
 
+// Separate the published ports of the two Compose fixtures and keep them below
+// the default Linux ephemeral range to avoid races with outgoing connections.
+const (
+	cooperativeFaultPortOffset  = "12000"
+	cooperativeGrowthPortOffset = "12500"
+)
+
 func TestCooperativeBrokerGoFaultRecovery(t *testing.T) {
 	if os.Getenv("RUN_E2E_COOPERATIVE") != "1" {
 		t.Skip("set RUN_E2E_COOPERATIVE=1 for isolated broker/Go fault validation")
 	}
 	// Reuse the tested isolated compose generator; never touch a developer cluster.
-	t.Setenv("CURSUS_CLEANUP_PORT_OFFSET", "24000")
+	t.Setenv("CURSUS_CLEANUP_PORT_OFFSET", cooperativeFaultPortOffset)
 	fixture := givenCleanupCluster(t, composeFile, "docker-compose.consumer-cleanup.yml", "docker-compose.cooperative.yml")
 	defer fixture.Cleanup()
 	addrs := fixture.GetBrokerAddrs()

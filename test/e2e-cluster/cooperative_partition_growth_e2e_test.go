@@ -18,7 +18,7 @@ func TestCooperativeBrokerGoOnlinePartitionGrowth(t *testing.T) {
 	if os.Getenv("RUN_E2E_COOPERATIVE") != "1" {
 		t.Skip("set RUN_E2E_COOPERATIVE=1 for isolated broker/Go fault validation")
 	}
-	t.Setenv("CURSUS_CLEANUP_PORT_OFFSET", "24100")
+	t.Setenv("CURSUS_CLEANUP_PORT_OFFSET", cooperativeGrowthPortOffset)
 	// Only the first broker bootstraps the static voter configuration.
 	t.Setenv("CURSUS_COOPERATIVE_FOLLOWER_BOOTSTRAP", "false")
 	fixture := givenCleanupCluster(t, composeFile, "docker-compose.consumer-cleanup.yml", "docker-compose.cooperative.yml")
