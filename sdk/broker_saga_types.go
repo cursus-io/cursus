@@ -16,21 +16,23 @@ const (
 // SagaState is the broker-native state payload reconstructed from the Saga
 // state topic. It deliberately has no database adapter or local outbox API.
 type SagaState struct {
-	ID             string
-	Type           string
-	AssociationKey string
-	CorrelationID  string
-	Status         string
-	Step           string
-	Data           string
-	RetryCount     int
-	LastError      string
-	RunID          string
-	NextSequence   uint64
-	Outcome        string
-	UpdatedAt      time.Time
-	Version        uint64
-	Effects        map[string]EffectState
+	ID             string                  `json:"saga_id"`
+	Type           string                  `json:"saga_type"`
+	AssociationKey string                  `json:"association_key"`
+	CorrelationID  string                  `json:"correlation_id"`
+	Status         string                  `json:"status"`
+	Step           string                  `json:"step_id"`
+	Data           string                  `json:"-"`
+	RetryCount     int                     `json:"retry_count"`
+	LastError      string                  `json:"last_error"`
+	RunID          string                  `json:"run_id"`
+	NextSequence   uint64                  `json:"next_sequence"`
+	Outcome        string                  `json:"outcome"`
+	UpdatedAt      time.Time               `json:"updated_at"`
+	Version        uint64                  `json:"version,omitempty"`
+	Effects        map[string]EffectState  `json:"effects"`
+	Deadlines      map[string]SagaDeadline `json:"deadlines,omitempty"`
+	Compensation   *SagaCompensationState  `json:"compensation,omitempty"`
 }
 
 const (
@@ -40,14 +42,23 @@ const (
 )
 
 type EffectState struct {
-	ID        string
-	Step      string
-	Status    string
-	CommandID string
-	Published bool
-	Attempts  int
-	LastError string
-	UpdatedAt time.Time
+	ID        string    `json:"effect_id"`
+	Step      string    `json:"step_id"`
+	Status    string    `json:"status"`
+	CommandID string    `json:"command_id"`
+	Published bool      `json:"published"`
+	Attempts  int       `json:"attempts"`
+	LastError string    `json:"last_error"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SagaCompensationState preserves the explicit compensation progress of a run.
+type SagaCompensationState struct {
+	Step      string    `json:"step_id"`
+	Status    string    `json:"status"`
+	Attempts  int       `json:"attempts"`
+	LastError string    `json:"last_error"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Command is an application command emitted in the broker transaction with

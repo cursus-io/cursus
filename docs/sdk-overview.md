@@ -82,6 +82,9 @@ flowchart TB
 | Framework Integration | — | Spring Boot | FastAPI |
 | Iterator Pattern | — | — | ✅ for/async for |
 
+See [SDK release compatibility](core/sdk-release-compatibility.md) for the
+cross-language event-store, transaction, and saga checkpoint contracts.
+
 ## Go Producer Initialization
 
 `NewProducerWithContext` applies its context throughout connection establishment, authentication, optional topic creation, metadata discovery, and partition connections. Cancellation closes initialization sockets and returns a context error; sender workers start only after initialization succeeds. After success, canceling the context closes the producer.
