@@ -1,0 +1,148 @@
+package e2e_cluster
+
+import (
+	"encoding/json"
+	"fmt"
+	"hash/crc64"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cursus-io/cursus/pkg/cluster/replication"
+	"github.com/cursus-io/cursus/test/e2e"
+	"github.com/hashicorp/raft"
+	"github.com/stretchr/testify/require"
+)
+
+func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
+	if os.Getenv("RUN_E2E_CONSUMER_HISTORY_LEGACY_PROOF") != "1" {
+		t.Skip("set RUN_E2E_CONSUMER_HISTORY_LEGACY_PROOF=1 with CURSUS_CLEANUP_PORT_OFFSET")
+	}
+	require.NotZero(t, cleanupPortOffset(), "an isolated port/project offset is mandatory")
+	t.Setenv("CURSUS_LEGACY_PROOF_COMPACTION", "false")
+	files := []string{composeFile, "docker-compose.consumer-history.yml", "docker-compose.consumer-history-proof.yml"}
+	ctx := givenCleanupCluster(t, files...).WithClusterSize(3).WithTopic("proof-events").WithPartitions(1).WithAcks("all")
+	defer ctx.Cleanup()
+	actions := ctx.WhenCluster().StartCluster()
+	addrs := ctx.GetBrokerAddrs()
+	defer historyFailureDiagnostics(t, addrs)
+	const topic, group = "proof-events", "proof-workers"
+	sendClusterTopicCommand(t, addrs, "CREATE topic=proof-events partitions=1 replication_factor=3")
+	client, generation, member := joinRecoveryGroup(t, addrs, topic, group)
+	defer client.Close()
+	for revision := 1; revision <= 100; revision++ {
+		consumerHistoryCommand(t, client, fmt.Sprintf("COMMIT_OFFSET topic=%s partition=0 group=%s offset=%d generation=%d member=%s", topic, group, revision, generation, member))
+		if revision%5 == 0 {
+			consumerHistoryCommand(t, client, fmt.Sprintf("HEARTBEAT topic=%s group=%s member=%s generation=%d", topic, group, member, generation))
+		}
+		if revision%20 == 0 {
+			time.Sleep(1100 * time.Millisecond)
+		}
+	}
+	consumerHistoryCommand(t, client, fmt.Sprintf("LEAVE_GROUP topic=%s group=%s member=%s generation=%d", topic, group, member, generation))
+	require.Equal(t, uint64(100), fetchHistoryOffset(t, client, topic, group))
+	for node := 1; node <= 3; node++ {
+		cut, err := actions.LocalClusterStatus(node)
+		require.NoError(t, err)
+		_, err = actions.WaitForLocalSnapshot(node, cut.RaftAppliedIndex)
+		require.NoError(t, err, "snapshot after seeding broker %d", node)
+	}
+
+	cleanupBrokerCommand(t, "stop", 1, 2, 3)
+	for node := 1; node <= 3; node++ {
+		stageProofFixture(t, node)
+	}
+	project, isolatedFiles := isolateCleanupCompose(t, "cursus-cleanup-e2e", files)
+	t.Setenv("CURSUS_LEGACY_PROOF_COMPACTION", "true")
+	output, err := e2e.RunCompose(composeCommandArgs(project, isolatedFiles, "up", "-d", "--force-recreate", "--no-build")...).CombinedOutput()
+	require.NoError(t, err, string(output))
+	waitForAllBrokerReadiness(t, []int{1, 2, 3})
+	waitForStableFullISRAndZeroUnderReplicated(t, ctx, "staged consumer proof")
+	require.NoError(t, eventually(t, "compaction on all replicas after proof staging", 2*time.Minute, func() (bool, string, error) {
+		for node := 1; node <= 3; node++ {
+			removed, err := consumerHistoryRemoved(node)
+			if err != nil || removed == 0 {
+				return false, fmt.Sprintf("broker=%d removed=%v", node, removed), err
+			}
+		}
+		return true, "all replicas compacted", nil
+	}))
+
+	leader := waitForSingleRaftLeader(t, []int{1, 2, 3}, 0)
+	cleanupBrokerCommand(t, "stop", leader)
+	survivors := survivorNodes(leader)
+	waitForSingleRaftLeader(t, survivors, leader)
+	waitForAllBrokerReadiness(t, survivors)
+	peer := e2e.NewBrokerClient(clusterBrokerAddrsForNodes(survivors))
+	defer peer.Close()
+	require.Equal(t, uint64(100), fetchHistoryOffset(t, peer, topic, group))
+
+	cleanupBrokerCommand(t, "start", leader)
+	waitForAllBrokerReadiness(t, []int{1, 2, 3})
+	waitForStableFullISRAndZeroUnderReplicated(t, ctx, "staged consumer proof after failover")
+	restarted := e2e.NewBrokerClient(addrs)
+	defer restarted.Close()
+	require.Equal(t, uint64(100), fetchHistoryOffset(t, restarted, topic, group))
+	_, err = restarted.GetConsumerGroupStatus(group)
+	require.NoError(t, err)
+}
+
+func stageProofFixture(t *testing.T, node int) {
+	t.Helper()
+	const snapshots = "/app/cluster-logs/raft/snapshots/"
+	name := cleanupContainerName(node)
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	require.NoError(t, os.Mkdir(source, 0o700))
+	// The containers are stopped and their volumes belong to this explicitly
+	// isolated compose project. Convert a disposable snapshot copy to legacy
+	// state; retain the exact original independently verified donor.
+	out, err := exec.CommandContext(t.Context(), "docker", "cp", name+":"+strings.TrimSuffix(snapshots, "/"), source).CombinedOutput()
+	require.NoError(t, err, string(out))
+	store, err := raft.NewFileSnapshotStore(source, 3, io.Discard)
+	require.NoError(t, err)
+	list, err := store.List()
+	require.NoError(t, err)
+	require.NotEmpty(t, list)
+	id := list[0].ID
+	donor := filepath.Join(source, "snapshots", id)
+	legacy := filepath.Join(root, "legacy", "snapshots", id)
+	require.NoError(t, os.MkdirAll(legacy, 0o700))
+	raw, err := os.ReadFile(filepath.Join(donor, "state.bin"))
+	require.NoError(t, err)
+	var state map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &state))
+	require.Contains(t, state, "consumerRecovery")
+	delete(state, "consumerRecovery")
+	raw, err = json.Marshal(state)
+	require.NoError(t, err)
+	metaBytes, err := os.ReadFile(filepath.Join(donor, "meta.json"))
+	require.NoError(t, err)
+	var meta struct {
+		raft.SnapshotMeta
+		CRC []byte
+	}
+	require.NoError(t, json.Unmarshal(metaBytes, &meta))
+	digest := crc64.New(crc64.MakeTable(crc64.ECMA))
+	_, _ = digest.Write(raw)
+	meta.CRC, meta.Size = digest.Sum(nil), int64(len(raw))
+	metaBytes, err = json.Marshal(meta)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(legacy, "state.bin"), raw, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(legacy, "meta.json"), metaBytes, 0o600))
+
+	output := filepath.Join(root, "staged")
+	_, err = replication.StageConsumerProofSnapshot(legacy, legacy, output)
+	require.ErrorContains(t, err, "lacks complete consumer recovery evidence")
+	require.NoDirExists(t, output)
+	staged, err := replication.StageConsumerProofSnapshot(legacy, donor, output)
+	require.NoError(t, err)
+	for _, file := range []string{"state.bin", "meta.json"} {
+		out, err := exec.CommandContext(t.Context(), "docker", "cp", filepath.Join(staged.Snapshot, file), name+":"+snapshots+id+"/"+file).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+}

@@ -54,6 +54,7 @@ func TestLegacyRecoveryAcrossRoutingActivation(t *testing.T) {
 	require.Equal(t, before, c.ExportState(), "ownership recovery must preserve offsets and group state")
 	require.ErrorIs(t, c.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown)
 	require.False(t, h.ConsumerRoutingRecoveryReady(), "legacy replay cannot certify new strict activation")
+	require.Equal(t, "unknown_recovery_authority", h.consumerHistoryActivationBlock(state))
 	for range 2 {
 		snapshot, err := state.Snapshot()
 		require.NoError(t, err)
