@@ -751,13 +751,27 @@ Error responses:
 
 **READ_STREAM**
 ```
-READ_STREAM topic=<name> key=<aggregate_key> [from_version=<N>]
+READ_STREAM topic=<name> key=<aggregate_key> [from_version=<N>] [max_events=<N>] [max_bytes=<N>] [through_version=<N>] [replay_identity=<identity>]
 ```
+
+For a consistent paginated replay, use the first page's `stream_version`
+as the inclusive `through_version` and send its `replay_identity` on each
+continuation along with `next_version` as `from_version`. A continuation with
+`through_version` returns events only. The broker rejects a continuation if the
+topic instance, lifecycle epoch or routing partition changed or the committed
+version has fallen behind the requested end. Clients must verify that all
+versions between the selected snapshot (or requested start) and the replay end
+are contiguous.
+
 | Param | Required | Default | Description |
 |-------|----------|---------|-------------|
 | topic | Yes | - | Portable topic name: 1-249 ASCII bytes using letters, digits, `.`, `_`, `-`, or `=` |
 | key | Yes | - | Aggregate ID |
 | from_version | No | 1 | Positive starting version; a usable snapshot advances the event batch to snapshot version + 1 |
+| max_events | No | 256 for paginated reads | Maximum events in one page, from 1 to 4096 |
+| max_bytes | No | 8388608 for paginated reads | Estimated event bytes in one page, from 1024 to 33554432 |
+| through_version | No | Current committed version | Inclusive end for a snapshot-free continuation |
+| replay_identity | No | Current replay identity | Topic instance, lifecycle epoch and partition returned by the first page |
 
 Response: Two correlated Wire stream frames sent sequentially.
 

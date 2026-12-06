@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cursus-io/cursus/sdk/internal/transport"
+	"github.com/google/uuid"
 )
 
 // Event represents a domain event to be appended to a stream.
@@ -63,6 +64,18 @@ type EventStore struct {
 	mu             sync.Mutex
 	conn           net.Conn
 	requestTimeout time.Duration
+	client         *ConsumerClient
+
+	batchMu      sync.Mutex
+	batchID      string
+	batchClient  *ConsumerClient
+	pendingBatch *eventBatchDecision
+}
+
+// eventBatchDecision retains the original session while its outcome is unknown.
+type eventBatchDecision struct {
+	producer *TransactionalProducer
+	commit   bool
 }
 
 // NewEventStore creates an EventStore for the given topic.
@@ -88,6 +101,29 @@ func NewEventStoreWithTimeout(addr, topic, producerID string, requestTimeout tim
 	return es, nil
 }
 
+// NewEventStoreWithClient uses the configured Wire transport, including TLS
+// and authentication, for event-store requests and batch transactions.
+func NewEventStoreWithClient(addr, topic, producerID string, client *ConsumerClient, timeout time.Duration) (*EventStore, error) {
+	if client == nil {
+		return nil, fmt.Errorf("event store client is required")
+	}
+	store, err := NewEventStoreWithTimeout(addr, topic, producerID, timeout)
+	if err != nil {
+		return nil, err
+	}
+	store.client = client
+	return store, nil
+}
+
+func (es *EventStore) dial(ctx context.Context, addr string) (net.Conn, error) {
+	if es.client != nil {
+		return es.client.ConnectContext(ctx, addr)
+	}
+	return transport.Dial(ctx, addr, transport.DialConfig{
+		DialTimeout: 5 * time.Second, HandshakeTimeout: 5 * time.Second, Compression: "none",
+	})
+}
+
 // getConn returns an existing or new TCP connection.
 func (es *EventStore) getConn(ctx context.Context) (net.Conn, error) {
 	if err := validateSDKTopicName(es.topic); err != nil {
@@ -103,13 +139,9 @@ func (es *EventStore) getConn(ctx context.Context) (net.Conn, error) {
 	es.mu.Unlock()
 
 	addr := es.addr
-	conn, err := transport.Dial(ctx, addr, transport.DialConfig{
-		DialTimeout: 5 * time.Second, HandshakeTimeout: 5 * time.Second, Compression: "none",
-	})
+	conn, err := es.dial(ctx, addr)
 	if err != nil && addr != es.bootstrapAddr && ctx.Err() == nil {
-		conn, err = transport.Dial(ctx, es.bootstrapAddr, transport.DialConfig{
-			DialTimeout: 5 * time.Second, HandshakeTimeout: 5 * time.Second, Compression: "none",
-		})
+		conn, err = es.dial(ctx, es.bootstrapAddr)
 		if err == nil {
 			es.addr = es.bootstrapAddr
 			addr = es.bootstrapAddr
@@ -338,6 +370,100 @@ func (es *EventStore) ReadStream(key string) (*StreamData, error) {
 	return es.ReadStreamContext(context.Background(), key)
 }
 
+// AppendBatch adds consecutive events to one aggregate and exposes them with
+// a single commit. expectedVersion is the version before the first event.
+// Batches on one store share a transaction ID and execute serially. An
+// unconfirmed decision must be resolved on its original session before the
+// store can initialize the next batch. After an unknown commit, callers can
+// reconcile the error's session and read the stream before retrying the write.
+func (es *EventStore) AppendBatch(key string, expectedVersion uint64, events []Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+	if uint64(len(events)) > ^uint64(0)-expectedVersion {
+		return fmt.Errorf("stream version exhausted")
+	}
+
+	es.batchMu.Lock()
+	defer es.batchMu.Unlock()
+
+	if pending := es.pendingBatch; pending != nil {
+		if err := es.finishBatch(*pending); err != nil && es.pendingBatch != nil {
+			return err
+		}
+	}
+	producer, err := es.initBatch()
+	if err != nil {
+		return err
+	}
+	if err := producer.Begin(); err != nil {
+		return errors.Join(err, es.finishBatch(eventBatchDecision{producer: producer}))
+	}
+	for i, event := range events {
+		sequence := uint64(i) + 1
+		err := producer.AppendStream(es.topic, key, expectedVersion+sequence, Message{
+			SeqNum: sequence, Payload: event.Payload, EventType: event.Type,
+			SchemaVersion: event.SchemaVersion, Metadata: event.Metadata,
+		})
+		if err != nil {
+			return errors.Join(err, es.finishBatch(eventBatchDecision{producer: producer}))
+		}
+	}
+	return es.finishBatch(eventBatchDecision{producer: producer, commit: true})
+}
+
+// initBatch runs with batchMu held. Cursus requires a new epoch for each
+// transaction, including the next transaction after a successful abort.
+func (es *EventStore) initBatch() (*TransactionalProducer, error) {
+	if es.batchClient == nil {
+		client := es.client
+		if client == nil {
+			config := NewDefaultConsumerConfig()
+			config.BrokerAddrs = []string{es.bootstrapAddr}
+			config.RequestTimeoutMS = int(es.requestTimeout / time.Millisecond)
+			var err error
+			client, err = NewConsumerClient(config)
+			if err != nil {
+				return nil, err
+			}
+		}
+		es.batchClient = client
+	}
+	if es.batchID == "" {
+		// Keep the identity even if the initial broker reply is lost.
+		es.batchID = "stream-batch-" + uuid.NewString()
+	}
+	return es.batchClient.NewTransactionalProducer(es.batchID)
+}
+
+// finishBatch runs with batchMu held. A commit attempt can only be retried
+// with the same decision and producer epoch.
+func (es *EventStore) finishBatch(decision eventBatchDecision) error {
+	var err error
+	if decision.commit {
+		err = decision.producer.commitWithRetry()
+	} else {
+		err = decision.producer.Abort()
+	}
+	if err == nil {
+		es.pendingBatch = nil
+		return nil
+	}
+	if decision.commit {
+		var brokerErr *BrokerError
+		if errors.As(err, &brokerErr) && strings.EqualFold(brokerErr.Code, "transaction_aborted") {
+			es.pendingBatch = nil
+			return brokerErr
+		}
+		var unknown *TransactionCommitUnknownError
+		if !errors.As(err, &unknown) {
+			err = &TransactionCommitUnknownError{Session: decision.producer.Session(), Cause: err}
+		}
+	}
+	es.pendingBatch = &decision
+	return err
+}
+
 func (es *EventStore) ReadStreamContext(ctx context.Context, key string) (*StreamData, error) {
 	return es.ReadStreamFromContext(ctx, key, 0)
 }
@@ -382,10 +508,18 @@ func (es *EventStore) readStreamFromOnce(ctx context.Context, key string, fromVe
 
 	result := &StreamData{}
 	nextFrom := fromVersion
+	var throughVersion *uint64
+	var replayIdentity string
 	for page := 0; page < 1_000_000; page++ {
 		cmd := fmt.Sprintf("READ_STREAM topic=%s key=%s max_events=256 max_bytes=%d", es.topic, key, 8<<20)
 		if nextFrom > 0 {
 			cmd += fmt.Sprintf(" from_version=%d", nextFrom)
+		}
+		if throughVersion != nil {
+			cmd += fmt.Sprintf(" through_version=%d", *throughVersion)
+		}
+		if replayIdentity != "" {
+			cmd += " replay_identity=" + replayIdentity
 		}
 		if err := WriteWithLength(conn, []byte(cmd)); err != nil {
 			es.resetConn()
@@ -404,12 +538,14 @@ func (es *EventStore) readStreamFromOnce(ctx context.Context, key string, fromVe
 			return nil, fmt.Errorf("broker: %s", strings.TrimSpace(string(envData)))
 		}
 		var envelope struct {
-			Status      string    `json:"status"`
-			Error       string    `json:"error"`
-			Snapshot    *Snapshot `json:"snapshot"`
-			Count       int       `json:"count"`
-			HasMore     bool      `json:"has_more"`
-			NextVersion uint64    `json:"next_version"`
+			Status         string    `json:"status"`
+			Error          string    `json:"error"`
+			Snapshot       *Snapshot `json:"snapshot"`
+			Count          int       `json:"count"`
+			StreamVersion  *uint64   `json:"stream_version"`
+			ReplayIdentity string    `json:"replay_identity"`
+			HasMore        bool      `json:"has_more"`
+			NextVersion    uint64    `json:"next_version"`
 		}
 		if err := json.Unmarshal(envData, &envelope); err != nil {
 			return nil, fmt.Errorf("unmarshal envelope: %w", err)
@@ -439,16 +575,33 @@ func (es *EventStore) readStreamFromOnce(ctx context.Context, key string, fromVe
 		if len(msgs) != envelope.Count {
 			return nil, fmt.Errorf("stream page count mismatch: envelope=%d batch=%d", envelope.Count, len(msgs))
 		}
-		if result.Snapshot == nil && envelope.Snapshot != nil {
+		lastVersion := max(nextFrom, 1) - 1
+		if page == 0 {
+			throughVersion = envelope.StreamVersion
+			replayIdentity = envelope.ReplayIdentity
 			result.Snapshot = envelope.Snapshot
+			if result.Snapshot != nil {
+				lastVersion = max(lastVersion, result.Snapshot.Version)
+			}
+		} else if envelope.Snapshot != nil || (replayIdentity != "" && replayIdentity != envelope.ReplayIdentity) ||
+			(throughVersion != nil && (envelope.StreamVersion == nil || *throughVersion != *envelope.StreamVersion)) {
+			return nil, fmt.Errorf("stream replay boundary changed at version %d", nextFrom)
 		}
 		for _, m := range msgs {
+			if m.AggregateVersion <= lastVersion || m.AggregateVersion-lastVersion != 1 ||
+				(throughVersion != nil && m.AggregateVersion > *throughVersion) {
+				return nil, fmt.Errorf("noncontiguous stream replay after version %d: got=%d", lastVersion, m.AggregateVersion)
+			}
+			lastVersion = m.AggregateVersion
 			result.Events = append(result.Events, StreamEvent{
 				Version: m.AggregateVersion, Offset: m.Offset, Type: m.EventType,
 				SchemaVersion: m.SchemaVersion, Payload: m.Payload, Metadata: m.Metadata,
 			})
 		}
 		if !envelope.HasMore {
+			if throughVersion != nil && lastVersion < *throughVersion {
+				return nil, fmt.Errorf("incomplete stream replay: missing versions %d through %d", lastVersion+1, *throughVersion)
+			}
 			return result, nil
 		}
 		if envelope.NextVersion == 0 || envelope.NextVersion <= nextFrom || len(msgs) == 0 || envelope.NextVersion != msgs[len(msgs)-1].AggregateVersion+1 {

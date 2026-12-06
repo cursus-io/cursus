@@ -654,7 +654,7 @@ func transactionRequestKey(topic string, requestedPartition int, clientSequence 
 	return fmt.Sprintf("%d:%s:%d:%d", len(topic), topic, requestedPartition, clientSequence)
 }
 
-// AddStream reserves one event-stream version for an open transaction.  The
+// AddStream reserves consecutive event-stream versions for an open transaction. The
 // reservation is reconstructed from durable transaction snapshots after a
 // restart, so a competing transaction cannot stage the same stream version.
 func (m *Manager) AddStream(id, producer string, epoch int64, op StreamOperation) error {
@@ -675,6 +675,7 @@ func (m *Manager) AddStream(id, producer string, epoch int64, op StreamOperation
 	if tx.Mode != ModeProcessingV1 {
 		return fmt.Errorf("transaction %s does not use transactional processing v1", id)
 	}
+	var stagedVersion uint64
 	for _, existing := range tx.Streams {
 		if existing.Topic != op.Topic || existing.Key != op.Key {
 			continue
@@ -682,7 +683,13 @@ func (m *Manager) AddStream(id, producer string, epoch int64, op StreamOperation
 		if existing.Partition == op.Partition && existing.ExpectedVersion == op.ExpectedVersion && reflect.DeepEqual(existing.Message, op.Message) {
 			return nil
 		}
-		return fmt.Errorf("transaction %s already stages stream topic=%s key=%s", id, op.Topic, op.Key)
+		if existing.Partition != op.Partition {
+			return fmt.Errorf("transaction %s changed stream partition topic=%s key=%s", id, op.Topic, op.Key)
+		}
+		stagedVersion = max(stagedVersion, existing.ExpectedVersion)
+	}
+	if stagedVersion != 0 && (op.ExpectedVersion <= stagedVersion || op.ExpectedVersion-stagedVersion != 1) {
+		return fmt.Errorf("transaction %s stream versions must be contiguous after %d", id, stagedVersion)
 	}
 	if transactionRecordCount(len(tx.Messages), len(tx.Streams)+1, len(tx.RequestAssignments)) > m.limits.MaxRecords {
 		return fmt.Errorf("transaction capacity exceeded: records=%d max_transaction_records=%d", transactionRecordCount(len(tx.Messages), len(tx.Streams)+1, len(tx.RequestAssignments)), m.limits.MaxRecords)

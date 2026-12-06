@@ -22,10 +22,17 @@ func TestTransactionalAppendStreamCommitsOnlyWithTransactionDecision(t *testing.
 	require.NoError(t, err)
 	require.Greater(t, partition.NextOffset(), uint64(0), "open stream record must be durable before commit")
 	require.Empty(t, readCommittedPayloads(t, tm, "saga-state"), "open stream record must remain invisible")
+	appendSecond := strings.NewReplacer("expected_version=1", "expected_version=2", "seqNum=1", "seqNum=2", "RUNNING", "DONE").Replace(appendCommand)
+	gap := strings.Replace(appendSecond, "expected_version=2", "expected_version=3", 1)
+	require.Contains(t, ch.HandleCommand(gap, ctx), "stream_version_conflict")
+	require.Contains(t, ch.HandleCommand(appendSecond, ctx), "version=2")
+	require.Contains(t, ch.HandleCommand(appendCommand, ctx), "version=1")
+	require.Contains(t, ch.HandleCommand(appendSecond, ctx), "version=2")
+	require.Empty(t, readCommittedPayloads(t, tm, "saga-state"))
 
 	require.True(t, strings.HasPrefix(ch.HandleCommand(fmt.Sprintf("END_TXN transactional_id=saga-state-1 producerId=%s epoch=%s result=commit", producerID, epoch), ctx), "OK "))
-	require.Equal(t, []string{"{\"status\":\"RUNNING\"}"}, readCommittedPayloads(t, tm, "saga-state"))
-	require.Equal(t, "OK version=1", ch.HandleCommand("STREAM_VERSION topic=saga-state key=order:1:run-1", ctx))
+	require.Equal(t, []string{"{\"status\":\"RUNNING\"}", "{\"status\":\"DONE\"}"}, readCommittedPayloads(t, tm, "saga-state"))
+	require.Equal(t, "OK version=2", ch.HandleCommand("STREAM_VERSION topic=saga-state key=order:1:run-1", ctx))
 }
 
 func TestTransactionalAppendStreamRetriesAcceptedRequest(t *testing.T) {
@@ -52,6 +59,8 @@ func TestTransactionalAppendStreamReservesVersionUntilAbort(t *testing.T) {
 	require.True(t, strings.HasPrefix(ch.HandleCommand(fmt.Sprintf("BEGIN_TXN transactional_id=saga-reservation-1 producerId=%s epoch=%s", firstProducer, firstEpoch), ctx), "OK "))
 	firstAppend := fmt.Sprintf("TXN_APPEND_STREAM transactional_id=saga-reservation-1 topic=saga-state-reservation key=order:2:run-1 expected_version=1 producerId=%s seqNum=1 epoch=%s message=first", firstProducer, firstEpoch)
 	require.True(t, strings.HasPrefix(ch.HandleCommand(firstAppend, ctx), "OK "))
+	firstSecond := strings.NewReplacer("expected_version=1", "expected_version=2", "seqNum=1", "seqNum=2", "message=first", "message=first-second").Replace(firstAppend)
+	require.Contains(t, ch.HandleCommand(firstSecond, ctx), "version=2")
 
 	secondProducer, secondEpoch := initTransactionSession(t, ch, ctx, "saga-reservation-2")
 	require.True(t, strings.HasPrefix(ch.HandleCommand(fmt.Sprintf("BEGIN_TXN transactional_id=saga-reservation-2 producerId=%s epoch=%s", secondProducer, secondEpoch), ctx), "OK "))
@@ -60,6 +69,7 @@ func TestTransactionalAppendStreamReservesVersionUntilAbort(t *testing.T) {
 	require.Contains(t, ch.HandleCommand("APPEND_STREAM topic=saga-state-reservation key=order:2:run-1 version=1 message=normal", ctx), "stream_version_reserved")
 
 	require.True(t, strings.HasPrefix(ch.HandleCommand(fmt.Sprintf("END_TXN transactional_id=saga-reservation-1 producerId=%s epoch=%s result=abort", firstProducer, firstEpoch), ctx), "OK "))
+	require.Empty(t, readCommittedPayloads(t, tm, "saga-state-reservation"))
 	require.True(t, strings.HasPrefix(ch.HandleCommand(secondAppend, ctx), "OK "), "abort must release the stream version reservation")
 	transaction, err := ch.TxnManager.Status("saga-reservation-2")
 	require.NoError(t, err)

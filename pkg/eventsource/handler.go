@@ -714,6 +714,15 @@ func (h *Handler) HandleReadStream(cmd string, conn net.Conn) {
 		}
 		fromVersion = v
 	}
+	var throughVersion *uint64
+	if raw := args["through_version"]; raw != "" {
+		version, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeError(conn, "invalid_through_version")
+			return
+		}
+		throughVersion = &version
+	}
 	paginated := args["max_events"] != "" || args["max_bytes"] != ""
 	maxEvents := 256
 	if raw := args["max_events"]; raw != "" {
@@ -754,40 +763,60 @@ func (h *Handler) HandleReadStream(cmd string, conn net.Conn) {
 	var snap *SnapshotData
 	var msgs []types.Message
 	var moreByCount, moreByBytes bool
-	err := h.withReadView(topicName, partitionID, func(view *topic.PartitionReadView) error {
+	var streamVersion uint64
+	definition := t.Definition()
+	replayIdentity := fmt.Sprintf("%s:%d:%d", definition.InstanceID, definition.LifecycleEpoch, partitionID)
+	if expected := args["replay_identity"]; expected != "" && expected != replayIdentity {
+		writeError(conn, "stream_replay_identity_changed")
+		return
+	}
+	partition, err := t.GetPartition(partitionID)
+	if err != nil {
+		writeError(conn, err.Error())
+		return
+	}
+	err = partition.WithReadView(func(view *topic.PartitionReadView) error {
 		idx, err := h.getIndexWithView(topicName, partitionID, view)
 		if err != nil {
 			return err
 		}
 
-		// Check snapshot: if one exists with version >= fromVersion, use it as base.
-		ss, err := h.getSnapshotWithView(topicName, partitionID, view)
-		if err != nil {
-			return err
-		}
-
-		snap, err = ss.Read(key)
-		if err != nil {
-			return fmt.Errorf("snapshot_read_failed reason=%q", err.Error())
-		}
-
 		actualFromVersion := fromVersion
-		if snap != nil && snap.Version >= fromVersion {
-			// Start reading from the version after the snapshot.
-			actualFromVersion = snap.Version + 1
+		if throughVersion == nil {
+			ss, err := h.getSnapshotWithView(topicName, partitionID, view)
+			if err != nil {
+				return err
+			}
+			snap, err = ss.Read(key)
+			if err != nil {
+				return fmt.Errorf("snapshot_read_failed reason=%q", err.Error())
+			}
+			if snap != nil && snap.Version >= fromVersion {
+				actualFromVersion = snap.Version + 1
+			}
 		}
 
 		currentVersion, err := idx.CheckedVersion(key)
 		if err != nil {
 			return err
 		}
+		streamVersion = currentVersion
+		if snap != nil {
+			streamVersion = max(streamVersion, snap.Version)
+		}
+		if throughVersion != nil {
+			if *throughVersion > streamVersion {
+				return fmt.Errorf("stream_replay_boundary_unavailable expected=%d current=%d", *throughVersion, streamVersion)
+			}
+			streamVersion = *throughVersion
+		}
 		var entries []StreamIndexEntry
 		if paginated {
-			entries, err = idx.LookupRange(key, actualFromVersion, currentVersion, maxEvents+1)
+			entries, err = idx.LookupRange(key, actualFromVersion, streamVersion, maxEvents+1)
 		} else {
 			maxBytes = util.MaxMessageSize
 			maxEvents = maxBytes / 256
-			entries, err = idx.LookupRange(key, actualFromVersion, currentVersion, maxEvents+1)
+			entries, err = idx.LookupRange(key, actualFromVersion, streamVersion, maxEvents+1)
 			if len(entries) > maxEvents {
 				return fmt.Errorf("stream_requires_pagination bytes>%d", maxBytes)
 			}
@@ -833,6 +862,12 @@ func (h *Handler) HandleReadStream(cmd string, conn net.Conn) {
 		writeError(conn, err.Error())
 		return
 	}
+	currentDefinition := t.Definition()
+	if h.tm.GetTopic(topicName) != t || currentDefinition.InstanceID != definition.InstanceID ||
+		currentDefinition.LifecycleEpoch != definition.LifecycleEpoch {
+		writeError(conn, "stream_replay_identity_changed")
+		return
+	}
 	batchData, err := util.EncodeBatchMessages(topicName, partitionID, "1", false, msgs)
 	if err != nil {
 		writeError(conn, fmt.Sprintf("encode_stream_page_failed reason=%q", err.Error()))
@@ -846,22 +881,26 @@ func (h *Handler) HandleReadStream(cmd string, conn net.Conn) {
 
 	// Build JSON envelope.
 	envelope := struct {
-		Status      string        `json:"status"`
-		Topic       string        `json:"topic"`
-		Key         string        `json:"key"`
-		Partition   int           `json:"partition"`
-		Count       int           `json:"count"`
-		Snapshot    *SnapshotData `json:"snapshot,omitempty"`
-		HasMore     bool          `json:"has_more"`
-		NextVersion uint64        `json:"next_version,omitempty"`
+		Status         string        `json:"status"`
+		Topic          string        `json:"topic"`
+		Key            string        `json:"key"`
+		Partition      int           `json:"partition"`
+		Count          int           `json:"count"`
+		StreamVersion  uint64        `json:"stream_version"`
+		ReplayIdentity string        `json:"replay_identity"`
+		Snapshot       *SnapshotData `json:"snapshot,omitempty"`
+		HasMore        bool          `json:"has_more"`
+		NextVersion    uint64        `json:"next_version,omitempty"`
 	}{
-		Status:      "OK",
-		Topic:       topicName,
-		Key:         key,
-		Partition:   partitionID,
-		Count:       len(msgs),
-		HasMore:     hasMore,
-		NextVersion: nextVersion,
+		Status:         "OK",
+		Topic:          topicName,
+		Key:            key,
+		Partition:      partitionID,
+		Count:          len(msgs),
+		StreamVersion:  streamVersion,
+		ReplayIdentity: replayIdentity,
+		HasMore:        hasMore,
+		NextVersion:    nextVersion,
 	}
 	if snap != nil && snap.Version >= fromVersion {
 		envelope.Snapshot = snap

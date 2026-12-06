@@ -54,6 +54,40 @@ func TestCleanupExplicitOffsetMatchesComposeAndClients(t *testing.T) {
 	require.NotContains(t, string(faults), "context: ../..")
 }
 
+func TestCooperativeComposeUsesDisjointNonEphemeralHostPorts(t *testing.T) {
+	const linuxDefaultEphemeralStart = 32768
+	published := make(map[int]string)
+	for _, offset := range []string{cooperativeFaultPortOffset, cooperativeGrowthPortOffset} {
+		t.Run(offset, func(t *testing.T) {
+			t.Setenv("CURSUS_CLEANUP_PORT_OFFSET", offset)
+			_, files := isolateCleanupCompose(t, "cursus-cleanup-e2e", []string{
+				composeFile, "docker-compose.consumer-cleanup.yml", "docker-compose.cooperative.yml",
+			})
+			data, err := os.ReadFile(filepath.Clean(files[0]))
+			require.NoError(t, err)
+			var compose struct {
+				Services map[string]struct {
+					Ports []string `yaml:"ports"`
+				} `yaml:"services"`
+			}
+			require.NoError(t, yaml.Unmarshal(data, &compose))
+			require.Len(t, compose.Services, 3)
+			for name, service := range compose.Services {
+				require.NotEmpty(t, service.Ports, name)
+				for _, binding := range service.Ports {
+					parts := strings.Split(binding, ":")
+					require.GreaterOrEqual(t, len(parts), 2, binding)
+					port, err := strconv.Atoi(parts[len(parts)-2])
+					require.NoError(t, err, binding)
+					require.Less(t, port, linuxDefaultEphemeralStart, binding)
+					require.NotContains(t, published, port, "host port %d is already used by %s", port, published[port])
+					published[port] = offset + "/" + name
+				}
+			}
+		})
+	}
+}
+
 func TestCleanupMetricReaderUsesIsolatedPort(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/metrics" {

@@ -390,11 +390,22 @@ func (ch *CommandHandler) handleTxnAppendStreamLocked(cmd string, contexts ...*C
 	if partition != currentPartition {
 		return "ERROR: stream_partition_changed"
 	}
-	if expectedVersion != currentVersion+1 {
-		return fmt.Sprintf("ERROR: stream_version_conflict expected=%d current=%d", expectedVersion, currentVersion)
-	}
 	rollbackGeneration := ch.TxnManager.ReplicatedApplyGeneration(txnID)
 	previousSnap, hadPrevious := ch.snapshotTransaction(txnID)
+	nextVersion := currentVersion + 1
+	for _, op := range previousSnap.Streams {
+		if op.Topic != topicName || op.Key != key {
+			continue
+		}
+		if found && op.Message.SeqNum == existing.Sequence {
+			nextVersion = op.ExpectedVersion
+			break
+		}
+		nextVersion = op.ExpectedVersion + 1
+	}
+	if nextVersion == 0 || expectedVersion != nextVersion {
+		return fmt.Sprintf("ERROR: stream_version_conflict expected=%d current=%d next=%d", expectedVersion, currentVersion, nextVersion)
+	}
 	assignment, _, err := ch.TxnManager.ResolveRequestAssignment(
 		txnID,
 		producerID,

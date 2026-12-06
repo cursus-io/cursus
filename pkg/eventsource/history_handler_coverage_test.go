@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cursus-io/cursus/pkg/types"
@@ -13,17 +14,26 @@ import (
 
 func readStreamHistoryForTest(t *testing.T, h *Handler, cmd string) (map[string]any, *types.Batch) {
 	t.Helper()
+	return readStreamForTest(t, h.HandleReadStreamHistory, cmd)
+}
+
+func readStreamForTest(t *testing.T, read func(string, net.Conn), cmd string) (map[string]any, *types.Batch) {
+	t.Helper()
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 	done := make(chan struct{})
 	go func() {
-		h.HandleReadStreamHistory(cmd, server)
+		read(cmd, server)
 		_ = server.Close()
 		close(done)
 	}()
 
 	envelopeData, err := util.ReadWithLength(client)
 	require.NoError(t, err)
+	if message, ok := strings.CutPrefix(string(envelopeData), "ERROR: "); ok {
+		<-done
+		return map[string]any{"status": "ERROR", "error": message}, nil
+	}
 	var envelope map[string]any
 	require.NoError(t, json.Unmarshal(envelopeData, &envelope))
 	if envelope["status"] != "OK" {
@@ -36,6 +46,35 @@ func readStreamHistoryForTest(t *testing.T, h *Handler, cmd string) (map[string]
 	require.NoError(t, err)
 	<-done
 	return envelope, batch
+}
+
+func TestHandleReadStreamPinsSnapshotAndCommittedEnd(t *testing.T) {
+	h, _ := newBootstrapHandler(t)
+	const key = " topic=orders key=order-replay"
+	appendVersion := func(version int) {
+		require.Contains(t, h.HandleAppendStream("APPEND_STREAM"+key+" version="+strconv.Itoa(version)+" message=event"), "OK ")
+	}
+	for version := 1; version <= 3; version++ {
+		appendVersion(version)
+	}
+	require.Contains(t, h.HandleSaveSnapshot("SAVE_SNAPSHOT"+key+" version=1 message=snapshot1"), "OK ")
+	first, batch := readStreamForTest(t, h.HandleReadStream, "READ_STREAM"+key+" max_events=1")
+	require.EqualValues(t, 3, first["stream_version"])
+	require.EqualValues(t, 3, first["next_version"])
+	require.EqualValues(t, 2, batch.Messages[0].AggregateVersion)
+
+	appendVersion(4)
+	require.Contains(t, h.HandleSaveSnapshot("SAVE_SNAPSHOT"+key+" version=4 message=snapshot4"), "OK ")
+	next := "READ_STREAM" + key + " max_events=1 from_version=3 through_version=3 replay_identity="
+	final, batch := readStreamForTest(t, h.HandleReadStream, next+first["replay_identity"].(string))
+	require.NotContains(t, final, "snapshot")
+	require.Equal(t, false, final["has_more"])
+	require.Len(t, batch.Messages, 1)
+	require.EqualValues(t, 3, batch.Messages[0].AggregateVersion)
+
+	invalid, batch := readStreamForTest(t, h.HandleReadStream, next+"previous-instance:1:0")
+	require.Nil(t, batch)
+	require.Equal(t, "stream_replay_identity_changed", invalid["error"])
 }
 
 func TestHandleReadStreamHistoryReturnsBoundedCommittedHistory(t *testing.T) {

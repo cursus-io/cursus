@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +23,60 @@ func writeEmptyStreamPage(conn *wire.Connection, request wire.Frame) error {
 		return err
 	}
 	return conn.WriteFrame(wire.Frame{Kind: wire.KindResponse, Command: request.Command, Status: wire.StatusOK, RequestID: request.RequestID, Payload: batch})
+}
+
+func TestEventStoreReplayPinsBoundaryAndRejectsGap(t *testing.T) {
+	for _, secondVersion := range []uint64{3, 6} {
+		t.Run(fmt.Sprint(secondVersion), func(t *testing.T) {
+			requests := make(chan string, 1)
+			addr := startObservationRoutingServer(t, func(conn *wire.Connection, request wire.Frame) error {
+				writePage := func(request wire.Frame, envelope string, version uint64) error {
+					batch, err := EncodeBatchMessages("state", 0, "all", false, []Message{{
+						AggregateVersion: version, Payload: "payload",
+					}})
+					if err != nil {
+						return err
+					}
+					if err := writeWireTestResponse(conn, request, envelope); err != nil {
+						return err
+					}
+					return conn.WriteFrame(wire.Frame{Kind: wire.KindResponse, Command: request.Command,
+						Status: wire.StatusOK, RequestID: request.RequestID, Payload: batch})
+				}
+				if err := writePage(request, `{"status":"OK","count":1,"stream_version":3,"has_more":true,"next_version":3,"snapshot":{"version":1,"payload":"snapshot"}}`, 2); err != nil {
+					return err
+				}
+				next, err := conn.ReadFrame()
+				if err != nil {
+					return err
+				}
+				command, err := decodeWireTestCommand(next)
+				if err != nil {
+					return err
+				}
+				requests <- command
+				return writePage(next, `{"status":"OK","count":1,"stream_version":3}`, secondVersion)
+			})
+			store := NewEventStore(addr, "state", "producer")
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			stream, err := store.ReadStream("order")
+			if secondVersion == 3 {
+				require.NoError(t, err)
+				require.Len(t, stream.Events, 2)
+				require.EqualValues(t, 3, stream.Events[1].Version)
+			} else {
+				require.ErrorContains(t, err, "noncontiguous stream replay")
+				require.Nil(t, stream)
+			}
+			select {
+			case request := <-requests:
+				require.True(t, strings.Contains(request, "from_version=3"))
+				require.True(t, strings.Contains(request, "through_version=3"))
+			default:
+				t.Fatal("missing continuation request")
+			}
+		})
+	}
 }
 
 func TestEventStoreReadStreamFollowsLeaderAndCachesConnection(t *testing.T) {
