@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, release-*]
     types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
     branches: [main, release-*]
@@ -30,6 +29,8 @@ jobs:
       unit: ${{ steps.plan.outputs.unit }}
       e2e: ${{ steps.plan.outputs.e2e }}
       deployment: ${{ steps.plan.outputs.deployment }}
+      dead-code-base: ${{ steps.plan.outputs.dead-code-base }}
+      dead-code-targets: ${{ steps.plan.outputs.dead-code-targets }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,3 +79,11 @@ jobs:
     uses: ./.github/workflows/deployment-validation.yml
     with:
       jobs: ${{ needs.plan.outputs.deployment }}
+
+  dead-code:
+    needs: plan
+    if: needs.plan.outputs.dead-code-targets != '[]'
+    uses: ./.github/workflows/dead-code.yml
+    with:
+      base: ${{ needs.plan.outputs.dead-code-base }}
+      targets: ${{ needs.plan.outputs.dead-code-targets }}

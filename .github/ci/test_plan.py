@@ -1,4 +1,5 @@
 import contextlib
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -44,9 +45,9 @@ class JobSelectionTest(unittest.TestCase):
         for path in ("go.mod", "pkg/wire/connection.go", "unclassified.txt"):
             self.assertEqual(plan.jobs_for_path(path), plan.ALL)
         for event in ("schedule", "workflow_dispatch"):
-            jobs, _ = plan.select_jobs(event, {})
+            jobs, _, _ = plan.select_jobs(event, {})
             self.assertEqual(jobs, plan.ALL | {"workflow-lint"})
-        jobs, _ = plan.select_jobs("push", {"before": "0" * 40, "after": "1" * 40})
+        jobs, _, _ = plan.select_jobs("push", {"before": "0" * 40, "after": "1" * 40})
         self.assertEqual(jobs, (plan.ALL - plan.DEPLOYMENT) | {"workflow-lint"})
 
     def test_job_inventory_matches_reusable_workflows(self):
@@ -102,12 +103,12 @@ class JobSelectionTest(unittest.TestCase):
             git("mv", str(storage), str(docs / "old-storage.md"))
             renamed = commit()
             event["pull_request"]["head"]["sha"] = renamed
-            jobs, _ = plan.select_jobs("pull_request", event)
+            jobs, _, _ = plan.select_jobs("pull_request", event)
             self.assertTrue(plan.DURABILITY <= jobs)
             self.assertIn("workflow-lint", jobs)
 
             push = {"before": head, "after": renamed}
-            jobs, _ = plan.select_jobs("push", push)
+            jobs, _, _ = plan.select_jobs("push", push)
             self.assertTrue(plan.DURABILITY <= jobs)
             self.assertNotIn("workflow-lint", jobs)
             self.assertFalse(jobs & plan.DEPLOYMENT)
@@ -117,6 +118,42 @@ class JobSelectionTest(unittest.TestCase):
             event = {"action": "edited", "changes": {"base": {}}}
             self.assertTrue(plan.DURABILITY <= plan.select_jobs("pull_request", event)[0])
             self.assertEqual(plan.select_jobs("pull_request", {"action": "edited"})[0], set())
+
+    def test_dead_code_reuses_shared_diff(self):
+        for event_name, paths, expected_targets in (
+            ("pull_request", ["docs/example.md"], []),
+            ("pull_request", ["go.mod"], ["linux", "linux-e2e-faults"]),
+            ("push", ["go.mod"], []),
+        ):
+            with self.subTest(event=event_name, paths=paths), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                event_path = directory / "event.json"
+                event_path.write_text("{}", encoding="utf-8")
+                output_path = directory / "output.txt"
+                env = {
+                    "GITHUB_EVENT_NAME": event_name,
+                    "GITHUB_EVENT_PATH": str(event_path),
+                    "GITHUB_OUTPUT": str(output_path),
+                    "GITHUB_STEP_SUMMARY": str(directory / "summary.md"),
+                }
+                with (
+                    patch.object(plan.os, "environ", env),
+                    patch.object(plan, "changed_paths", return_value=paths) as diff,
+                    patch.object(plan.subprocess, "check_output", return_value="base\n") as base,
+                ):
+                    plan.main()
+                diff.assert_called_once_with(event_name, {})
+                outputs = dict(
+                    line.split("=", 1) for line in output_path.read_text(encoding="utf-8").splitlines()
+                )
+                targets = json.loads(outputs["dead-code-targets"])
+                self.assertEqual([target["target"] for target in targets], expected_targets)
+                if expected_targets:
+                    base.assert_called_once_with(["git", "rev-parse", "HEAD^1"], text=True)
+                    self.assertEqual(outputs["dead-code-base"], "base")
+                else:
+                    base.assert_not_called()
+                    self.assertEqual(outputs["dead-code-base"], "")
 
 
 if __name__ == "__main__":

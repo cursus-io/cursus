@@ -1,6 +1,5 @@
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -18,10 +17,7 @@ PLATFORM_TARGETS = [
 ]
 
 
-def platform_file(path, source):
-    if OS_FILENAME.search(path):
-        return True
-
+def has_os_constraint(source):
     for raw_line in source.splitlines():
         line = raw_line.strip()
         if line.startswith("package "):
@@ -31,28 +27,31 @@ def platform_file(path, source):
     return False
 
 
-def select_targets(base):
-    diff = subprocess.check_output(
-        ["git", "diff", "--name-status", "--no-renames", "-z", base, "HEAD", "--"]
+def changes_go_inputs(paths):
+    if paths is None:
+        return True
+    return any(
+        path.endswith(".go") or path in ("go.mod", "go.sum", "go.work", "go.work.sum")
+        for path in paths
     )
-    fields = iter(os.fsdecode(diff).rstrip("\0").split("\0")) if diff else iter(())
-    changes = list(zip(fields, fields, strict=True))
-    go_changes = [
-        (status, path)
-        for status, path in changes
-        if path.endswith(".go") or path in ("go.mod", "go.sum", "go.work", "go.work.sum")
-    ]
-    if not go_changes:
+
+
+def select_targets(paths, base):
+    if paths is None:
+        return LINUX_TARGETS + PLATFORM_TARGETS
+
+    if not changes_go_inputs(paths):
         return []
 
-    for status, path in go_changes:
+    for path in paths:
         if not path.endswith(".go"):
             continue
+        if OS_FILENAME.search(path):
+            return LINUX_TARGETS + PLATFORM_TARGETS
         for revision in (base, "HEAD"):
-            if (revision == base and status == "A") or (revision == "HEAD" and status == "D"):
-                continue
-            source = subprocess.check_output(["git", "show", f"{revision}:{path}"])
-            if platform_file(path, source.decode("utf-8", errors="replace")):
+            # Added or removed files are absent from one of the two snapshots.
+            source = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output=True, check=False)
+            if source.returncode == 0 and has_os_constraint(source.stdout.decode("utf-8", errors="replace")):
                 return LINUX_TARGETS + PLATFORM_TARGETS
     return LINUX_TARGETS
 
@@ -78,17 +77,10 @@ def report(base_path, pr_path):
 
 def main():
     parser = argparse.ArgumentParser()
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("targets").add_argument("base")
-    report_args = commands.add_parser("report")
-    report_args.add_argument("base_path")
-    report_args.add_argument("pr_path")
+    parser.add_argument("base_path")
+    parser.add_argument("pr_path")
     args = parser.parse_args()
-
-    if args.command == "targets":
-        print(json.dumps(select_targets(args.base), separators=(",", ":")))
-    else:
-        report(args.base_path, args.pr_path)
+    report(args.base_path, args.pr_path)
 
 
 if __name__ == "__main__":

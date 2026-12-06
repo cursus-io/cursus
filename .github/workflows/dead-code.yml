@@ -1,41 +1,27 @@
 name: Dead Code
 
 on:
-  pull_request:
-    branches: [main, release-*]
+  workflow_call:
+    inputs:
+      base:
+        required: true
+        type: string
+      targets:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  changes:
-    name: Find Go changes for dead code analysis
-    runs-on: ubuntu-latest
-    outputs:
-      base: ${{ steps.changes.outputs.base }}
-      targets: ${{ steps.changes.outputs.targets }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Select analysis targets
-        id: changes
-        run: |
-          base="$(git rev-parse HEAD^1)"
-          targets="$(python3 .github/scripts/dead-code.py targets "$base")"
-          printf 'base=%s\ntargets=%s\n' "$base" "$targets" >> "$GITHUB_OUTPUT"
-
   dead-code:
     name: Dead code (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.targets != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.changes.outputs.targets) }}
+        include: ${{ fromJSON(inputs.targets) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,7 +37,7 @@ jobs:
         run: go install golang.org/x/tools/cmd/deadcode@v0.53.0
       - name: Report newly unreachable Go functions
         env:
-          BASE_SHA: ${{ needs.changes.outputs.base }}
+          BASE_SHA: ${{ inputs.base }}
           GOOS: ${{ matrix.goos }}
           GOARCH: amd64
           CGO_ENABLED: '0'
@@ -62,4 +48,4 @@ jobs:
           deadcode="$RUNNER_TEMP/deadcode-bin/deadcode"
           (cd "$RUNNER_TEMP/deadcode-base" && "$deadcode" -test "-tags=$BUILD_TAGS" -json ./...) > "$RUNNER_TEMP/deadcode-base.json"
           "$deadcode" -test "-tags=$BUILD_TAGS" -json ./... > "$RUNNER_TEMP/deadcode-pr.json"
-          python3 .github/scripts/dead-code.py report "$RUNNER_TEMP/deadcode-base.json" "$RUNNER_TEMP/deadcode-pr.json"
+          python3 .github/ci/dead_code.py "$RUNNER_TEMP/deadcode-base.json" "$RUNNER_TEMP/deadcode-pr.json"

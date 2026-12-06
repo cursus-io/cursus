@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 
+import dead_code
+
 
 DURABILITY = frozenset({
     "acknowledged-write-faults",
@@ -142,7 +144,7 @@ def select_jobs(event_name, event):
 
     # An edited PR normally changes only its title or description.
     if event_name == "pull_request" and event.get("action") == "edited" and "base" not in event.get("changes", {}):
-        return set(), "PR metadata edit without a base change"
+        return set(), "PR metadata edit without a base change", []
 
     # Deployment validation has always run on pull requests, rather than pushes.
     excluded = DEPLOYMENT if event_name == "push" else frozenset()
@@ -158,12 +160,12 @@ def select_jobs(event_name, event):
     details = "\n".join(
         describe_selection(job, by_job[job]) for job in sorted(by_job)
     )
-    return set(by_job), details or "No changed paths require these validation jobs"
+    return set(by_job), details or "No changed paths require these validation jobs", paths
 
 
 def full_validation(reason, jobs):
     jobs = jobs | {"workflow-lint"}
-    return jobs, f"{reason}\n\n" + "\n".join(f"- {job}" for job in sorted(jobs))
+    return jobs, f"{reason}\n\n" + "\n".join(f"- {job}" for job in sorted(jobs)), None
 
 
 def describe_selection(job, paths):
@@ -181,12 +183,22 @@ def as_markdown_code(path):
 
 def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    selected, reason = select_jobs(os.environ["GITHUB_EVENT_NAME"], event)
+    event_name = os.environ["GITHUB_EVENT_NAME"]
+    selected, reason, paths = select_jobs(event_name, event)
+    analysis_base = ""
+    analysis_targets = []
+    if event_name == "pull_request" and dead_code.changes_go_inputs(paths):
+        # checkout uses GitHub's test merge commit. Analyze both sides of that merge.
+        analysis_base = subprocess.check_output(["git", "rev-parse", "HEAD^1"], text=True).strip()
+        analysis_targets = dead_code.select_targets(paths, analysis_base)
+        reason += "\n- Dead code: " + ", ".join(target["target"] for target in analysis_targets)
     outputs = {
         "workflow-lint": json.dumps("workflow-lint" in selected),
         "unit": json.dumps(sorted(selected & (UNIT | {"operator-cli-tests", "storage-cli-tests"}))),
         "e2e": json.dumps(sorted(selected & E2E)),
         "deployment": json.dumps(sorted(selected & DEPLOYMENT)),
+        "dead-code-base": analysis_base,
+        "dead-code-targets": json.dumps(analysis_targets),
     }
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for key, value in outputs.items():
