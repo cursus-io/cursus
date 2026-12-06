@@ -1,48 +1,45 @@
 name: Dead Code
 
 on:
-  push:
-    branches: [main, release-*]
-    paths:
-      - '**/*.go'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/dead-code.yml'
   pull_request:
     branches: [main, release-*]
-    paths:
-      - '**/*.go'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/dead-code.yml'
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Find Go changes for dead code analysis
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.changes.outputs.base }}
+      targets: ${{ steps.changes.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select analysis targets
+        id: changes
+        run: |
+          base="$(git rev-parse HEAD^1)"
+          targets="$(python3 .github/scripts/dead-code.py targets "$base")"
+          printf 'base=%s\ntargets=%s\n' "$base" "$targets" >> "$GITHUB_OUTPUT"
+
   dead-code:
     name: Dead code (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.targets != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: linux
-            goos: linux
-            tags: ''
-          - target: linux-e2e-faults
-            goos: linux
-            tags: e2e_faults
-          - target: windows
-            goos: windows
-            tags: ''
-          - target: darwin
-            goos: darwin
-            tags: ''
+        include: ${{ fromJSON(needs.changes.outputs.targets) }}
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -52,12 +49,17 @@ jobs:
         env:
           GOBIN: ${{ runner.temp }}/deadcode-bin
         run: go install golang.org/x/tools/cmd/deadcode@v0.53.0
-      - name: Report unreachable Go functions
+      - name: Report newly unreachable Go functions
         env:
+          BASE_SHA: ${{ needs.changes.outputs.base }}
           GOOS: ${{ matrix.goos }}
           GOARCH: amd64
           CGO_ENABLED: '0'
           BUILD_TAGS: ${{ matrix.tags }}
-        # Findings are advisory because each run sees one build configuration
-        # and external callers of exported APIs are outside the call graph.
-        run: '"$RUNNER_TEMP/deadcode-bin/deadcode" -test "-tags=$BUILD_TAGS" ./...'
+        # A finding may still have external callers or be live in another configuration.
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/deadcode-base" "$BASE_SHA"
+          deadcode="$RUNNER_TEMP/deadcode-bin/deadcode"
+          (cd "$RUNNER_TEMP/deadcode-base" && "$deadcode" -test "-tags=$BUILD_TAGS" -json ./...) > "$RUNNER_TEMP/deadcode-base.json"
+          "$deadcode" -test "-tags=$BUILD_TAGS" -json ./... > "$RUNNER_TEMP/deadcode-pr.json"
+          python3 .github/scripts/dead-code.py report "$RUNNER_TEMP/deadcode-base.json" "$RUNNER_TEMP/deadcode-pr.json"
