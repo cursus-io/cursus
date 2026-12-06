@@ -640,6 +640,7 @@ func TestGroupCommandsFailClosedWhenCoordinatorDiscoveryFails(t *testing.T) {
 		"SYNC_GROUP topic=orders group=workers member=worker-1",
 		"LEAVE_GROUP topic=orders group=workers member=worker-1 generation=1",
 		"FETCH_OFFSET topic=orders partition=0 group=workers",
+		"FETCH_OFFSET topic=orders partitions=0,1 group=workers",
 		"GROUP_STATUS group=workers",
 		"HEARTBEAT topic=orders group=workers member=worker-1",
 		"COMMIT_OFFSET topic=orders partition=0 group=workers offset=1",

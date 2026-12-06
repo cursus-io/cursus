@@ -412,41 +412,76 @@ func reservedOffsetError(group *GroupMetadata, groupName, topic string, partitio
 // GetStableOffset refuses to expose a resume position while its transaction
 // has a durable reservation. Unrelated partitions remain available.
 func (c *Coordinator) GetStableOffset(groupName, topic string, partition int) (uint64, bool, error) {
+	var result [1]stableOffset
+	_, err := c.readStableOffsets(groupName, topic, []int{partition}, result[:])
+	return result[0].offset, result[0].found, err
+}
+
+// GetStableOffsets reads a group's stable next offsets in request order.
+// An unstable partition fails the request before any offsets are returned.
+func (c *Coordinator) GetStableOffsets(groupName, topic string, partitions []int) ([]uint64, error) {
+	results := make([]stableOffset, len(partitions))
+	groupFound, err := c.readStableOffsets(groupName, topic, partitions, results)
+	if err != nil {
+		return nil, err
+	}
+	if !groupFound {
+		return nil, fmt.Errorf("ERROR: group_not_found group=%s", groupName)
+	}
+	offsets := make([]uint64, len(results))
+	for i, result := range results {
+		offsets[i] = result.offset
+	}
+	return offsets, nil
+}
+
+type stableOffset struct {
+	offset uint64
+	found  bool
+}
+
+func (c *Coordinator) readStableOffsets(groupName, topic string, partitions []int, results []stableOffset) (bool, error) {
 	release, err := c.admitConsumerOperation()
 	if err != nil {
-		return 0, false, err
+		return false, err
 	}
 	defer release()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	group := c.groups[groupName]
 	if group == nil {
-		return 0, false, nil
+		return false, nil
 	}
 	w := &group.offsetReadWindow
 	w.mu.RLock()
 	if w.active && w.topic == topic {
 		defer w.mu.RUnlock()
-		offset, found := w.offsets[partition]
-		return c.resolveStableOffset(groupName, topic, partition, group.RegistrationEpoch, offset, found)
+		for i, partition := range partitions {
+			offset, found := w.offsets[partition]
+			results[i] = c.resolveStableOffset(groupName, topic, partition, group.RegistrationEpoch, offset, found)
+		}
+		return true, nil
 	}
 	w.mu.RUnlock() // Never acquire group.mu while holding the window lock.
 	group.mu.RLock()
 	defer group.mu.RUnlock()
-	if err := reservedOffsetError(group, groupName, topic, partition); err != nil {
-		return 0, false, err
+	for i, partition := range partitions {
+		if err := reservedOffsetError(group, groupName, topic, partition); err != nil {
+			return true, err
+		}
+		offset, found := group.getOffsetSafe(topic, partition)
+		results[i] = c.resolveStableOffset(groupName, topic, partition, group.RegistrationEpoch, offset, found)
 	}
-	offset, found := group.getOffsetSafe(topic, partition)
-	return c.resolveStableOffset(groupName, topic, partition, group.RegistrationEpoch, offset, found)
+	return true, nil
 }
 
 // Caller holds c.mu and either group.mu or an active offset read window, so a
 // transaction reservation cannot appear between its check and this lookup.
-func (c *Coordinator) resolveStableOffset(groupName, topic string, partition int, registration uint64, offset uint64, found bool) (uint64, bool, error) {
+func (c *Coordinator) resolveStableOffset(groupName, topic string, partition int, registration uint64, offset uint64, found bool) stableOffset {
 	if c.transactionalOffsets != nil {
 		if committed, ok := c.transactionalOffsets.CommittedOffset(groupName, topic, partition, registration); ok && (!found || committed > offset) {
 			offset, found = committed, true
 		}
 	}
-	return offset, found, nil
+	return stableOffset{offset: offset, found: found}
 }

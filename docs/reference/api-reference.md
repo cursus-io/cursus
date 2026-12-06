@@ -465,6 +465,12 @@ OK offset=<nextOffset>
 
 When no offset has been committed, the broker returns `OK offset=0`.
 
+Use `FETCH_OFFSET topic=<name> group=<group> partitions=0,2` to read multiple
+stable offsets from the same coordinator. The response is
+`OK offsets=P0:<nextOffset>,P2:<nextOffset>`. See the
+[protocol specification](../protocol-spec.md) for the batch limit and
+mixed-version fallback.
+
 ### COMMIT_OFFSET
 
 ```text

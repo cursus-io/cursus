@@ -904,7 +904,14 @@ func (ch *CommandHandler) handleListOffsets(cmd string, ctx *ClientContext) stri
 // handleFetchOffset processes FETCH_OFFSET command
 func (ch *CommandHandler) handleFetchOffset(cmd string) string {
 	args := parseKeyValueArgs(cmd[13:])
-	if args["cooperative_check"] == "true" {
+	partitionList, batch := args["partitions"]
+	if batch {
+		for _, option := range []string{"partition", "cooperative_check", "include_found", "include_epoch"} {
+			if _, present := args[option]; present {
+				return "ERROR: invalid_partition command=FETCH_OFFSET reason=\"partitions cannot be combined with single-partition options\""
+			}
+		}
+	} else if args["cooperative_check"] == "true" {
 		return ch.handleCooperativeReadCheck(args)
 	}
 
@@ -912,13 +919,24 @@ func (ch *CommandHandler) handleFetchOffset(cmd string) string {
 	if !ok || topicName == "" {
 		return "ERROR: missing_topic command=FETCH_OFFSET"
 	}
-	partitionStr, ok := args["partition"]
-	if !ok || partitionStr == "" {
-		return "ERROR: missing_partition command=FETCH_OFFSET"
-	}
-	partition, err := strconv.Atoi(partitionStr)
-	if err != nil {
-		return "ERROR: invalid_partition"
+	var partition int
+	var partitions []int
+	if batch {
+		var err error
+		partitions, err = parseFetchOffsetPartitions(partitionList)
+		if err != nil {
+			return fmt.Sprintf("ERROR: invalid_partition command=FETCH_OFFSET reason=%q", err.Error())
+		}
+	} else {
+		partitionStr := args["partition"]
+		if partitionStr == "" {
+			return "ERROR: missing_partition command=FETCH_OFFSET"
+		}
+		var err error
+		partition, err = strconv.Atoi(partitionStr)
+		if err != nil {
+			return "ERROR: invalid_partition"
+		}
 	}
 	groupName, ok := args["group"]
 	if !ok || groupName == "" {
@@ -965,6 +983,22 @@ func (ch *CommandHandler) handleFetchOffset(cmd string) string {
 		}
 	}
 
+	if batch {
+		offsets, err := ch.Coordinator.GetStableOffsets(groupName, offsetTopic, partitions)
+		if err != nil {
+			return formatCoordinatorError(err)
+		}
+		pairs := make([]wire.OffsetPair, len(partitions))
+		for i, partition := range partitions {
+			pairs[i] = wire.OffsetPair{Partition: partition, Offset: offsets[i]}
+		}
+		encoded, err := wire.EncodeOffsetPairs(pairs)
+		if err != nil {
+			return formatCoordinatorError(err)
+		}
+		return "OK offsets=" + encoded
+	}
+
 	offset, isFind, readErr := ch.Coordinator.GetStableOffset(groupName, offsetTopic, partition)
 	if readErr != nil {
 		return formatCoordinatorError(readErr)
@@ -977,6 +1011,28 @@ func (ch *CommandHandler) handleFetchOffset(cmd string) string {
 	}
 
 	return fmt.Sprintf("OK offset=%d", offset)
+}
+
+func parseFetchOffsetPartitions(value string) ([]int, error) {
+	// A signed 64-bit decimal partition ID and its separator fit in 21 bytes.
+	if len(value) > 21*wire.MaxOffsetPairs || strings.Count(value, ",") >= wire.MaxOffsetPairs {
+		return nil, fmt.Errorf("partition list exceeds the limit of %d entries", wire.MaxOffsetPairs)
+	}
+	entries := strings.Split(value, ",")
+	partitions := make([]int, 0, len(entries))
+	seen := make(map[int]struct{}, len(entries))
+	for _, entry := range entries {
+		partition, err := strconv.Atoi(entry)
+		if err != nil || partition < 0 {
+			return nil, fmt.Errorf("invalid partition %q", entry)
+		}
+		if _, duplicate := seen[partition]; duplicate {
+			return nil, fmt.Errorf("duplicate partition %d", partition)
+		}
+		seen[partition] = struct{}{}
+		partitions = append(partitions, partition)
+	}
+	return partitions, nil
 }
 
 // handleGroupStatus processes GROUP_STATUS command

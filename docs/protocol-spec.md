@@ -611,6 +611,22 @@ Response: `OK offset=<nextOffset>`. If no offset has been committed, the broker 
 The key is `(topic, group, partition)`. Offsets are independent for every group
 and every partition.
 
+For a batch of up to 1,024 distinct partitions in the same group and topic, use
+`partitions=<N>,<N>,...` in place of `partition`:
+
+```
+FETCH_OFFSET topic=orders group=workers partitions=0,2
+OK offsets=P0:10,P2:0
+```
+
+Each result uses the same stable next-offset rules as a single fetch, including
+zero for an uncommitted partition. An unstable offset fails the batch. The
+batch uses the existing command ID, group authorization, and coordinator
+routing. Older brokers return `missing_partition command=FETCH_OFFSET` for
+this form, which lets clients retry using separate single-partition requests.
+The single-partition options `include_found`, `include_epoch`, and
+`cooperative_check` are unavailable in the batch form.
+
 **COMMIT_OFFSET**
 ```
 COMMIT_OFFSET topic=<name> partition=<N> group=<name> offset=<N> member=<actual-id> generation=<N>

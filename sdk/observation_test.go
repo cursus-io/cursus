@@ -2,8 +2,10 @@ package sdk
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,6 +60,78 @@ func TestAdminClientGroupOffsetsUsesReadOnlyCommands(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []GroupOffset{{Partition: 0, Offset: 3, Earliest: 1, Latest: 8, Lag: 5}}, values)
 	require.Equal(t, []string{"LIST_OFFSETS topic=orders", "FETCH_OFFSET topic=orders partition=0 group=workers"}, receiveObservationCommands(t, commands))
+}
+
+func TestAdminClientGroupOffsetsBatchesPartitions(t *testing.T) {
+	for _, count := range []int{100, wire.MaxOffsetPairs + 2} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			ranges := make([]string, count)
+			offsets := make([]string, count)
+			partitions := make([]string, count)
+			for partition := range ranges {
+				ranges[partition] = fmt.Sprintf("P%d:earliest=1:latest=8:leo=9:hwm=8", partition)
+				offsets[partition] = fmt.Sprintf("P%d:3", partition)
+				partitions[partition] = strconv.Itoa(partition)
+			}
+			responses := []string{"OK offsets=" + strings.Join(ranges, ",")}
+			wantCommands := []string{"LIST_OFFSETS topic=orders"}
+			for start := 0; start < count; start += wire.MaxOffsetPairs {
+				end := min(start+wire.MaxOffsetPairs, count)
+				responses = append(responses, "OK offsets="+strings.Join(offsets[start:end], ","))
+				wantCommands = append(wantCommands, "FETCH_OFFSET topic=orders partitions="+strings.Join(partitions[start:end], ",")+" group=workers")
+			}
+			client, commands := observationAdminClient(t, responses)
+			values, err := client.GroupOffsets(context.Background(), "workers", "orders")
+			require.NoError(t, err)
+			require.Len(t, values, count)
+			for partition, value := range values {
+				require.Equal(t, GroupOffset{Partition: partition, Offset: 3, Earliest: 1, Latest: 8, Lag: 5}, value)
+			}
+			require.Equal(t, wantCommands, receiveObservationCommands(t, commands))
+		})
+	}
+}
+
+func TestAdminClientGroupOffsetBatchCompatibilityAndFailures(t *testing.T) {
+	const listed = "OK offsets=P2:earliest=1:latest=8:leo=9:hwm=8,P0:earliest=0:latest=5:leo=6:hwm=5"
+	const batch = "FETCH_OFFSET topic=orders partitions=2,0 group=workers"
+
+	t.Run("old broker falls back", func(t *testing.T) {
+		client, commands := observationAdminClient(t, []string{
+			listed, "ERROR: missing_partition command=FETCH_OFFSET", "OK offset=3", "OK offset=0",
+		})
+		values, err := client.GroupOffsets(context.Background(), "workers", "orders")
+		require.NoError(t, err)
+		require.Equal(t, []GroupOffset{{Partition: 2, Offset: 3, Earliest: 1, Latest: 8, Lag: 5}, {Partition: 0, Latest: 5, Lag: 5}}, values)
+		require.Equal(t, []string{"LIST_OFFSETS topic=orders", batch, "FETCH_OFFSET topic=orders partition=2 group=workers", "FETCH_OFFSET topic=orders partition=0 group=workers"}, receiveObservationCommands(t, commands))
+	})
+
+	t.Run("retries on another configured broker", func(t *testing.T) {
+		client, bootstrapCommands := observationAdminClient(t, []string{listed, "ERROR: NOT_COORDINATOR host=other port=9000"})
+		owner, ownerCommands := observationAdminClient(t, []string{"OK offsets=P0:0,P2:3"})
+		client.config.BrokerAddrs = append(client.config.BrokerAddrs, owner.config.BrokerAddrs...)
+		client.config.MaxRetries = 1
+		values, err := client.GroupOffsets(context.Background(), "workers", "orders")
+		require.NoError(t, err)
+		require.Equal(t, []GroupOffset{{Partition: 2, Offset: 3, Earliest: 1, Latest: 8, Lag: 5}, {Partition: 0, Latest: 5, Lag: 5}}, values)
+		require.Equal(t, []string{"LIST_OFFSETS topic=orders", batch}, receiveObservationCommands(t, bootstrapCommands))
+		require.Equal(t, []string{batch}, receiveObservationCommands(t, ownerCommands))
+	})
+
+	for response, want := range map[string]string{
+		"ERROR: not_authorized": "not_authorized",
+		"OK offsets=P0:0,P1:3":  "missing group offset for partition 2",
+		"OK offsets=P0:0,P0:3":  "duplicate partition 0",
+		"OK offsets=P0:0":       "expected 2 group offsets, got 1",
+	} {
+		t.Run(response, func(t *testing.T) {
+			client, commands := observationAdminClient(t, []string{listed, response})
+			values, err := client.GroupOffsets(context.Background(), "workers", "orders")
+			require.ErrorContains(t, err, want)
+			require.Nil(t, values)
+			require.Equal(t, []string{"LIST_OFFSETS topic=orders", batch}, receiveObservationCommands(t, commands))
+		})
+	}
 }
 
 func TestAdminClientClusterStatusMapsStandaloneError(t *testing.T) {
