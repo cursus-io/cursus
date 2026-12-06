@@ -23,7 +23,7 @@ func (d *DiskHandler) RetainedPrefixWorkSnapshot() RetainedPrefixWork {
 	return d.retainedPrefixWork
 }
 
-func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation ContentGeneration, start, end uint64) (retainedPrefixCheckpoint, uint64, error) {
+func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation ContentGeneration, start, end uint64, syncData bool) (retainedPrefixCheckpoint, uint64, error) {
 	unlock, err := d.lockRetainedPageStorage(ctx)
 	if err != nil {
 		return retainedPrefixCheckpoint{}, 0, err
@@ -39,9 +39,11 @@ func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation Con
 	if len(d.segments) == 0 || start != d.segments[0] || start > end || end > tail || d.file == nil {
 		return retainedPrefixCheckpoint{}, 0, fmt.Errorf("retained prefix outside durable retained anchor")
 	}
-	d.retainedPrefixWork.SyncCalls++
-	if err := d.syncFile(d.file); err != nil {
-		return retainedPrefixCheckpoint{}, 0, d.markWriteUnavailable(fmt.Errorf("sync retained prefix: %w", err))
+	if syncData {
+		d.retainedPrefixWork.SyncCalls++
+		if err := d.syncFile(d.file); err != nil {
+			return retainedPrefixCheckpoint{}, 0, d.markWriteUnavailable(fmt.Errorf("sync retained prefix: %w", err))
+		}
 	}
 	checkpoint := retainedPrefixCheckpoint{
 		cursor: rawFrameCursor{Generation: generation, Anchor: start, End: start, Segment: start},

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -71,6 +72,12 @@ func (ch *CommandHandler) HandleBrowseMessagesCommand(conn net.Conn, cmd string)
 	if err != nil {
 		writeBrowseError(conn, fmt.Sprintf("partition_not_found partition=%d", partition))
 		return
+	}
+	if ch.isDistributed() {
+		if err := ch.verifyPartitionCommitLeadership(context.Background(), topicName, p); err != nil {
+			writeBrowseError(conn, "partition_recovery_pending")
+			return
+		}
 	}
 	readableEnd := p.LastStableOffset()
 	if requested := args["to_offset"]; requested != "" {

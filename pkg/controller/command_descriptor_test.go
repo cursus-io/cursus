@@ -37,12 +37,13 @@ func TestCommandDescriptorPermissions(t *testing.T) {
 func TestInternalCommandDescriptors(t *testing.T) {
 	ch, _ := newTestHandler(t)
 	want := map[string]bool{
-		"REPLICATE_MESSAGE":  true,
-		"REPLICATE_SNAPSHOT": true,
-		"LIST_SNAPSHOTS":     true,
-		"FETCH_SNAPSHOT":     true,
-		"CATCHUP_SNAPSHOTS":  true,
-		"RAFT_APPLY":         true,
+		"REPLICATE_MESSAGE":         true,
+		"REPLICATE_COMMIT_EVIDENCE": true,
+		"REPLICATE_SNAPSHOT":        true,
+		"LIST_SNAPSHOTS":            true,
+		"FETCH_SNAPSHOT":            true,
+		"CATCHUP_SNAPSHOTS":         true,
+		"RAFT_APPLY":                true,
 	}
 	got := make(map[string]bool)
 	for _, entry := range ch.commands {

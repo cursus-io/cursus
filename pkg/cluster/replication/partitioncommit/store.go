@@ -152,6 +152,33 @@ func (s *Store) Record(partition Partition, evidence Evidence) error {
 	})
 }
 
+// InstallCommitted records the current Raft-backed boundary during the dual
+// write phase. The caller must obtain the topic and generation from current
+// committed metadata, and verify local storage before invoking this method.
+func (s *Store) InstallCommitted(partition Partition, next Evidence) error {
+	if !next.Generation.valid() || !next.Boundary.valid() {
+		return fmt.Errorf("invalid committed partition evidence")
+	}
+	return s.update(partition, func(current Evidence, exists bool) (Evidence, error) {
+		if !exists || current.Generation.LifecycleEpoch < next.Generation.LifecycleEpoch {
+			return next, nil
+		}
+		if current.Generation.LifecycleEpoch != next.Generation.LifecycleEpoch ||
+			current.Generation.LeaderEpoch > next.Generation.LeaderEpoch ||
+			current.Generation.ISRRevision > next.Generation.ISRRevision {
+			return Evidence{}, ErrFenced
+		}
+		if current.Boundary.End > next.Boundary.End || current.Boundary.Start > next.Boundary.Start {
+			return Evidence{}, ErrRegression
+		}
+		if current.Boundary != (Boundary{}) && current.Boundary.Start == next.Boundary.Start &&
+			current.Boundary.End == next.Boundary.End && current.Boundary.Digest != next.Boundary.Digest {
+			return Evidence{}, ErrConflict
+		}
+		return next, nil
+	})
+}
+
 func (p Partition) key() ([]byte, error) {
 	if p.TopicInstanceID == "" || p.ID < 0 {
 		return nil, fmt.Errorf("invalid partition commit identity")

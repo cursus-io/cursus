@@ -109,6 +109,7 @@ func (sd *serviceDiscovery) LocalRegistrationPayload() ([]byte, error) {
 		LifecycleProtocol:            fsm.BrokerProtocolVersionCurrent,
 		RecoveryProtocol:             version,
 		ConsumerRoutingReady:         ready,
+		PartitionCommitEvidence:      sd.fsm != nil && sd.fsm.HasPartitionCommitStore(),
 	}
 	return json.Marshal(broker)
 }

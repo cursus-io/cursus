@@ -442,6 +442,14 @@ func (ch *CommandHandler) checkPartitionLeaderOrRedirect(conn net.Conn, topicNam
 	}
 
 	if ch.Cluster.IsAuthorized(topicName, partitionID) {
+		if local := ch.TopicManager.GetTopic(topicName); local != nil {
+			if p, err := local.GetPartition(partitionID); err == nil {
+				if err := ch.verifyPartitionCommitLeadership(context.Background(), topicName, p); err != nil {
+					_ = util.WriteWithLength(conn, []byte("ERROR: partition_recovery_pending"))
+					return err
+				}
+			}
+		}
 		return nil
 	}
 

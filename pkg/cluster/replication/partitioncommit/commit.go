@@ -8,6 +8,7 @@ import (
 )
 
 var ErrCommitUncertain = errors.New("partition commit outcome is uncertain")
+var ErrAuthorityPending = errors.New("partition commit authority has not applied")
 
 // Replica identifies an ISR member's current process. A restarted process
 // cannot use receipts issued by the previous incarnation of the same broker.
@@ -26,6 +27,14 @@ type DataReceipt struct {
 type WitnessReceipt struct {
 	Partition Partition
 	Replica   Replica
+	Evidence  Evidence
+}
+
+type WitnessRequest struct {
+	Topic     string
+	Partition Partition
+	Leader    string
+	Target    Replica
 	Evidence  Evidence
 }
 

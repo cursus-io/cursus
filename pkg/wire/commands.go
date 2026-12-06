@@ -72,6 +72,7 @@ const (
 	CommandBootstrapChunk
 	CommandBootstrapRelease
 	CommandTruncateInstance
+	CommandReplicateCommitEvidence
 )
 
 var commandNames = [...]string{
@@ -114,6 +115,7 @@ var commandNames = [...]string{
 	CommandReadSnapshot:            "READ_SNAPSHOT",
 	CommandStreamVersion:           "STREAM_VERSION",
 	CommandReplicateMessage:        "REPLICATE_MESSAGE",
+	CommandReplicateCommitEvidence: "REPLICATE_COMMIT_EVIDENCE",
 	CommandReplicateSnapshot:       "REPLICATE_SNAPSHOT",
 	CommandListSnapshots:           "LIST_SNAPSHOTS",
 	CommandFetchSnapshot:           "FETCH_SNAPSHOT",

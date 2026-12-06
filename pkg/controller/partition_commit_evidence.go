@@ -1,0 +1,164 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	clusterController "github.com/cursus-io/cursus/pkg/cluster/controller"
+	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
+	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
+	"github.com/cursus-io/cursus/pkg/disk"
+	"github.com/cursus-io/cursus/pkg/topic"
+)
+
+func (e clusterPartitionReplicationExecutor) persistCommitEvidence(task partitionReplicationTask) error {
+	ch := e.handler
+	state := ch.Cluster.RaftManager.GetFSM()
+	if !state.HasPartitionCommitStore() {
+		return nil
+	}
+	meta, definition := state.GetLeaderElectionState(task.topic, task.partition)
+	if definition == nil || definition.InstanceID == "" {
+		return nil
+	}
+	if meta == nil || meta.Leader != task.snapshot.Leader || meta.LeaderEpoch != task.snapshot.LeaderEpoch ||
+		meta.LifecycleEpoch != task.snapshot.LifecycleEpoch || meta.ISRRevision != task.snapshot.ISRRevision {
+		return partitioncommit.ErrFenced
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultFSMApplyTimeout)
+	defer cancel()
+	start := task.partitionRef.GetFirstOffset()
+	boundary, _, err := partitioncommit.ReadAppendedBoundary(ctx, task.partitionRef, start, task.commitHWM)
+	if err != nil {
+		return err
+	}
+	request := partitioncommit.WitnessRequest{
+		Topic:     task.topic,
+		Partition: partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
+		Leader:    task.snapshot.Leader,
+		Evidence:  partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
+	}
+	return ch.replicateCommitEvidence(ctx, state, task, request)
+}
+
+func (ch *CommandHandler) replicateCommitEvidence(ctx context.Context, state *fsm.BrokerFSM, task partitionReplicationTask, request partitioncommit.WitnessRequest) error {
+	var peers []fsm.BrokerInfo
+	for _, member := range task.snapshot.ISR {
+		broker := state.GetBroker(member)
+		if broker == nil {
+			return partitioncommit.ErrFenced
+		}
+		if member == ch.Cluster.BrokerID() {
+			if broker.IncarnationID != ch.Cluster.BrokerIncarnationID() {
+				return partitioncommit.ErrFenced
+			}
+			request.Target = partitioncommit.Replica{ID: member, Incarnation: broker.IncarnationID}
+			if _, err := state.RecordCommitEvidence(ctx, task.topic, task.partitionRef, request); err != nil {
+				return err
+			}
+		} else if broker.PartitionCommitEvidence {
+			peers = append(peers, *broker)
+		}
+	}
+	var installs sync.WaitGroup
+	failures := make(chan error, len(peers))
+	for _, peer := range peers {
+		installs.Go(func() {
+			message := request
+			message.Target = partitioncommit.Replica{ID: peer.ID, Incarnation: peer.IncarnationID}
+			if err := ch.Cluster.ForwardCommitEvidence(ctx, peer.Addr, message); err != nil {
+				failures <- err
+			}
+		})
+	}
+	installs.Wait()
+	close(failures)
+	for err := range failures {
+		return errors.Join(partitioncommit.ErrCommitUncertain, err)
+	}
+	return ctx.Err()
+}
+
+func (ch *CommandHandler) handleReplicateCommitEvidence(command string, client *ClientContext) string {
+	var request partitioncommit.WitnessRequest
+	if err := json.Unmarshal([]byte(commandPayload(command)), &request); err != nil || request.Topic == "" ||
+		request.Partition.ID < 0 || request.Partition.TopicInstanceID == "" || request.Target.Incarnation == "" {
+		return "ERROR: invalid_commit_evidence"
+	}
+	if !ch.isDistributed() || ch.Cluster == nil || ch.Cluster.RaftManager == nil ||
+		request.Target.ID != ch.Cluster.BrokerID() || request.Target.Incarnation != ch.Cluster.BrokerIncarnationID() {
+		return "ERROR: commit_evidence_fenced"
+	}
+	state := ch.Cluster.RaftManager.GetFSM()
+	if state == nil || !state.HasPartitionCommitStore() {
+		return "ERROR: commit_evidence_unavailable"
+	}
+	local := ch.TopicManager.GetTopic(request.Topic)
+	if local == nil || local.InstanceID != request.Partition.TopicInstanceID {
+		return "ERROR: commit_evidence_fenced"
+	}
+	p, err := local.GetPartition(request.Partition.ID)
+	if err != nil {
+		return "ERROR: commit_evidence_fenced"
+	}
+
+	ctx, cancel := context.WithTimeout(client.RequestContext(), DefaultFSMApplyTimeout)
+	defer cancel()
+	release := p.BeginReplicationMutation()
+	defer release()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, err = state.RecordCommitEvidence(ctx, request.Topic, p, request)
+		if err == nil {
+			return "OK"
+		}
+		if !errors.Is(err, partitioncommit.ErrAuthorityPending) {
+			return fmt.Sprintf("ERROR: commit_evidence_failed reason=%q", err.Error())
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return "ERROR: commit_evidence_authority_pending"
+		}
+	}
+}
+
+type verifiedPartitionCommit struct {
+	partition  *topic.Partition
+	generation partitioncommit.Generation
+	content    disk.ContentGeneration
+}
+
+func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, name string, p *topic.Partition) error {
+	state := ch.Cluster.RaftManager.GetFSM()
+	if state == nil || !state.HasPartitionCommitStore() {
+		return nil
+	}
+	meta, _ := state.GetLeaderElectionState(name, p.ID())
+	if meta == nil || meta.Leader != ch.Cluster.BrokerID() {
+		return clusterController.ErrPartitionLeaderFenced
+	}
+	key := fmt.Sprintf("%s-%d", name, p.ID())
+	content, err := p.CaptureReplicaContentGeneration(ctx)
+	if err != nil {
+		return err
+	}
+	current := verifiedPartitionCommit{partition: p, generation: fsm.PartitionCommitGeneration(meta), content: content}
+	if verified, ok := ch.verifiedPartitionCommits.Load(key); ok && verified == current {
+		return nil
+	}
+	if err := state.VerifyLocalCommitEvidence(ctx, name, p); err != nil {
+		return err
+	}
+	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
+		return err
+	}
+	ch.verifiedPartitionCommits.Store(key, current)
+	return nil
+}

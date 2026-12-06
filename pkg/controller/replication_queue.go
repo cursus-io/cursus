@@ -204,6 +204,9 @@ func (e clusterPartitionReplicationExecutor) Commit(task partitionReplicationTas
 		return result, fmt.Errorf("apply local commit watermark: %w", err)
 	}
 	task.partitionRef.FlushOnAck()
+	if err := e.persistCommitEvidence(task); err != nil {
+		return result, fmt.Errorf("persist partition commit evidence: %w", err)
+	}
 	return result, nil
 }
 
@@ -436,6 +439,17 @@ func (l *partitionReplicationLane) process(task partitionReplicationTask) {
 			} else {
 				committedHWM := task.partitionRef.GetHWM()
 				if committedHWM >= task.commitHWM {
+					if evidence, ok := l.owner.executor.(interface {
+						persistCommitEvidence(partitionReplicationTask) error
+					}); ok {
+						currentCommit := task
+						currentCommit.snapshot = snapshot
+						currentCommit.commitHWM = committedHWM
+						if err := evidence.persistCommitEvidence(currentCommit); err != nil {
+							completeReplicationTaskAtHWM(task, err, committedHWM)
+							return
+						}
+					}
 					completeReplicationTask(task, nil)
 					if failures > 0 {
 						util.Info("partition replication recovered topic=%s partition=%d ack_mode=%s attempts=%d", task.topic, task.partition, task.ackMode, failures+1)
@@ -466,6 +480,7 @@ func (l *partitionReplicationLane) process(task partitionReplicationTask) {
 		uncertainCommitPending := false
 		uncertainCommitState := topic.PendingPartitionCommit{}
 		if err == nil {
+			task.snapshot = snapshot
 			commitResult, err = l.owner.executor.Commit(task)
 			if err != nil && !commitResult.accepted {
 				commitResult, uncertainCommitState, uncertainCommitPending, err = l.resolveUncertainCommit(task, err)

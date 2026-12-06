@@ -1,0 +1,166 @@
+package fsm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
+	"github.com/cursus-io/cursus/pkg/disk"
+	"github.com/cursus-io/cursus/pkg/topic"
+)
+
+// SetPartitionCommitStore is called before the Raft instance begins replay.
+func (f *BrokerFSM) SetPartitionCommitStore(store *partitioncommit.Store) {
+	f.partitionCommitStore = store
+}
+
+func (f *BrokerFSM) ReadLocalCommitEvidence(partition partitioncommit.Partition) (partitioncommit.Evidence, error) {
+	if f.partitionCommitStore == nil {
+		return partitioncommit.Evidence{}, partitioncommit.ErrUnknown
+	}
+	return f.partitionCommitStore.Read(partition)
+}
+
+func (f *BrokerFSM) HasPartitionCommitStore() bool {
+	return f.partitionCommitStore != nil
+}
+
+func PartitionCommitGeneration(meta *PartitionMetadata) partitioncommit.Generation {
+	return partitioncommit.Generation{
+		LifecycleEpoch: meta.LifecycleEpoch,
+		LeaderEpoch:    uint64(meta.LeaderEpoch),
+		ISRRevision:    max(1, meta.ISRRevision),
+	}
+}
+
+// RecordCommitEvidence persists a prefix already authorized by the committed
+// Raft boundary. No partition-local receipt can authorize a higher HWM here.
+func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *topic.Partition, request partitioncommit.WitnessRequest) (partitioncommit.Evidence, error) {
+	var empty partitioncommit.Evidence
+	if f.partitionCommitStore == nil {
+		return empty, partitioncommit.ErrUnknown
+	}
+	check := func() error {
+		meta, definition := f.GetLeaderElectionState(name, p.ID())
+		if meta == nil || definition == nil {
+			return partitioncommit.ErrAuthorityPending
+		}
+		generation := PartitionCommitGeneration(meta)
+		if definition.InstanceID == request.Partition.TopicInstanceID &&
+			(generation.LifecycleEpoch < request.Evidence.Generation.LifecycleEpoch ||
+				generation.LeaderEpoch < request.Evidence.Generation.LeaderEpoch ||
+				generation.ISRRevision < request.Evidence.Generation.ISRRevision) {
+			return partitioncommit.ErrAuthorityPending
+		}
+		if request.Partition.ID != p.ID() ||
+			definition.InstanceID == "" || definition.InstanceID != request.Partition.TopicInstanceID ||
+			meta.Leader != request.Leader || generation != request.Evidence.Generation ||
+			!meta.CommittedHWMKnown || !containsString(meta.ISR, request.Target.ID) ||
+			!containsString(meta.Replicas, request.Target.ID) {
+			return partitioncommit.ErrFenced
+		}
+		broker := f.GetBroker(request.Target.ID)
+		if broker == nil || broker.Status != "active" || broker.IncarnationID != request.Target.Incarnation {
+			return partitioncommit.ErrFenced
+		}
+		if meta.CommittedHWM < request.Evidence.Boundary.End {
+			return partitioncommit.ErrAuthorityPending
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return empty, err
+	}
+	start := p.GetFirstOffset()
+	cut, content, err := partitioncommit.ReadAppendedBoundary(ctx, p, start, request.Evidence.Boundary.End)
+	if err != nil {
+		return empty, err
+	}
+	if start == request.Evidence.Boundary.Start && request.Evidence.Boundary != (partitioncommit.Boundary{}) &&
+		cut.Digest != request.Evidence.Boundary.Digest {
+		return empty, partitioncommit.ErrConflict
+	}
+	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
+		return empty, err
+	}
+	if err := check(); err != nil {
+		return empty, err
+	}
+	evidence := partitioncommit.Evidence{Generation: request.Evidence.Generation, Boundary: cut}
+	if err := f.partitionCommitStore.InstallCommitted(request.Partition, evidence); err != nil {
+		// A retried receipt can arrive after the same authority advanced.
+		current, readErr := f.partitionCommitStore.Read(request.Partition)
+		if !errors.Is(err, partitioncommit.ErrRegression) || readErr != nil ||
+			current.Generation != evidence.Generation || current.Boundary.End <= evidence.Boundary.End {
+			return empty, err
+		}
+	}
+	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
+		return empty, err
+	}
+	if err := check(); err != nil {
+		return empty, err
+	}
+	return evidence, nil
+}
+
+type partitionRetainedLog struct{ *topic.Partition }
+
+func (p partitionRetainedLog) RetainedPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, error) {
+	return p.ReplicaRetainedPrefixContext(ctx, start, end)
+}
+
+// VerifyLocalCommitEvidence checks the retained portion of a stored boundary
+// before serving under a new leader epoch. Unbound legacy topics have no
+// separately identifiable journal entry and continue to use Raft recovery.
+func (f *BrokerFSM) VerifyLocalCommitEvidence(ctx context.Context, name string, p *topic.Partition) error {
+	if f.partitionCommitStore == nil {
+		return nil
+	}
+	meta, definition := f.GetLeaderElectionState(name, p.ID())
+	if meta == nil || definition == nil || definition.InstanceID == "" {
+		return nil
+	}
+	key := partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: p.ID()}
+	current, err := f.partitionCommitStore.Read(key)
+	if errors.Is(err, partitioncommit.ErrUnknown) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current.Generation.LifecycleEpoch < meta.LifecycleEpoch {
+		// The metadata quorum already authorized the lifecycle reset.
+		return nil
+	}
+	if current.Generation.LifecycleEpoch != meta.LifecycleEpoch || !meta.CommittedHWMKnown ||
+		current.Generation.LeaderEpoch > uint64(meta.LeaderEpoch) ||
+		current.Boundary.End > meta.CommittedHWM || p.NextOffset() < current.Boundary.End {
+		return fmt.Errorf("%w: %s-%d saved HWM %d exceeds recovery authority or local log", partitioncommit.ErrFenced, name, p.ID(), current.Boundary.End)
+	}
+	if p.GetFirstOffset() <= current.Boundary.Start {
+		cut, content, err := partitioncommit.ReadBoundary(ctx, partitionRetainedLog{p}, current.Boundary.Start, current.Boundary.End)
+		if err != nil {
+			return err
+		}
+		if current.Boundary != (partitioncommit.Boundary{}) && cut != current.Boundary {
+			return partitioncommit.ErrConflict
+		}
+		if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
+			return err
+		}
+	}
+	// A locally retired prefix cannot be hashed again. The committed offset
+	// checks still apply, and the successor preserves the durable floor.
+	next := PartitionCommitGeneration(meta)
+	latest, latestDefinition := f.GetLeaderElectionState(name, p.ID())
+	if latest == nil || latestDefinition == nil || latestDefinition.InstanceID != definition.InstanceID ||
+		latest.Leader != meta.Leader || PartitionCommitGeneration(latest) != next {
+		return partitioncommit.ErrFenced
+	}
+	if current.Generation == next {
+		return nil
+	}
+	return f.partitionCommitStore.Fence(key, current, next)
+}

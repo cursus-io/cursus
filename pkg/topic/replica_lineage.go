@@ -86,6 +86,17 @@ func (p *Partition) ReplicaRetainedPrefixContext(ctx context.Context, start, end
 	return storage.RetainedPrefixContext(ctx, start, end)
 }
 
+// CommitPrefixContext certifies flushed records without requiring an fsync.
+func (p *Partition) CommitPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, error) {
+	storage, ok := p.dh.(interface {
+		CommitPrefixContext(context.Context, uint64, uint64) (disk.RetainedPrefixResult, error)
+	})
+	if !ok {
+		return disk.RetainedPrefixResult{}, ErrReplicaSourceUnsupported
+	}
+	return storage.CommitPrefixContext(ctx, start, end)
+}
+
 // These optional accessors never hold p.mu across disk maintenance. Compaction
 // may call GetHWM while holding maintenanceMu, so reversing that order deadlocks.
 // The FSM caller fences partition replacement; disk tokens fence prefix rewrites.

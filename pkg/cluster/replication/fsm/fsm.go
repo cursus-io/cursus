@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/coordinator"
 	"github.com/cursus-io/cursus/pkg/metrics"
@@ -64,7 +66,8 @@ type BrokerInfo struct {
 	RecoveryProtocol  int       `json:"recovery_protocol,omitempty"`
 	// Process-owned readiness for new strict routing activation. Missing legacy
 	// registrations are false. This is not a consumer checkpoint or authority.
-	ConsumerRoutingReady bool `json:"consumer_routing_ready,omitempty"`
+	ConsumerRoutingReady    bool `json:"consumer_routing_ready,omitempty"`
+	PartitionCommitEvidence bool `json:"partition_commit_evidence,omitempty"`
 	// IncarnationID identifies one broker process lifetime. IncarnationEpoch is
 	// assigned durably when that lifetime is first registered, so an older
 	// process cannot keep a newer registration alive with heartbeats.
@@ -156,6 +159,7 @@ type BrokerFSM struct {
 	topicMaterialization                       map[string]TopicMaterializationIssue
 	topicMaterializationRuns                   map[string]TopicMaterializationAttempts
 	replicaMaterialization                     map[string]ReplicaMaterializationIssue
+	partitionCommitStore                       *partitioncommit.Store
 }
 
 func NewBrokerFSM(tm *topic.TopicManager, cd *coordinator.Coordinator) *BrokerFSM {
@@ -938,6 +942,9 @@ func (f *BrokerFSM) ValidateLocalLeaderLogs(brokerID string) error {
 		}
 		if partition.NextOffset() < meta.CommittedHWM {
 			return fmt.Errorf("local leader %s is missing committed data for %s: leo=%d hwm=%d", brokerID, key, partition.NextOffset(), meta.CommittedHWM)
+		}
+		if err := f.VerifyLocalCommitEvidence(context.Background(), key[:idx], partition); err != nil {
+			return fmt.Errorf("verify recovered leader partition %s: %w", key, err)
 		}
 	}
 	return nil

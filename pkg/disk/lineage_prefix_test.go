@@ -25,3 +25,16 @@ func TestLineagePrefixContextBoundsAndCancellation(t *testing.T) {
 	_, err = d.LineagePrefixContext(ctx, 1)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestCommitPrefixDoesNotSyncData(t *testing.T) {
+	d, _ := newLineageHandler(t)
+	require.NoError(t, d.WriteBatchSync([]types.DiskMessage{{Topic: "orders", Offset: 0, Payload: "replicated"}}))
+	before := d.RetainedPrefixWorkSnapshot()
+	appended, err := d.CommitPrefixContext(t.Context(), 0, 1)
+	require.NoError(t, err)
+	require.Equal(t, before.SyncCalls, d.RetainedPrefixWorkSnapshot().SyncCalls)
+	retained, err := d.RetainedPrefixContext(t.Context(), 0, 1)
+	require.NoError(t, err)
+	require.Equal(t, appended.Proof, retained.Proof)
+	require.Equal(t, before.SyncCalls+1, d.RetainedPrefixWorkSnapshot().SyncCalls)
+}

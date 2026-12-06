@@ -17,6 +17,18 @@ type RetainedLog interface {
 // storage generation to fence publication against a concurrent log rewrite.
 func ReadBoundary(ctx context.Context, log RetainedLog, start, end uint64) (Boundary, disk.ContentGeneration, error) {
 	proof, err := log.RetainedPrefixContext(ctx, start, end)
+	return decodeBoundary(start, end, proof, err)
+}
+
+// ReadAppendedBoundary obtains the same prefix identity without syncing data.
+func ReadAppendedBoundary(ctx context.Context, log interface {
+	CommitPrefixContext(context.Context, uint64, uint64) (disk.RetainedPrefixResult, error)
+}, start, end uint64) (Boundary, disk.ContentGeneration, error) {
+	proof, err := log.CommitPrefixContext(ctx, start, end)
+	return decodeBoundary(start, end, proof, err)
+}
+
+func decodeBoundary(start, end uint64, proof disk.RetainedPrefixResult, err error) (Boundary, disk.ContentGeneration, error) {
 	if err != nil {
 		return Boundary{}, disk.ContentGeneration{}, fmt.Errorf("verify partition commit prefix: %w", err)
 	}

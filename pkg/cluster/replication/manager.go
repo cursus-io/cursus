@@ -15,6 +15,7 @@ import (
 
 	"github.com/cursus-io/cursus/pkg/cluster/client"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
+	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/coordinator"
 	"github.com/cursus-io/cursus/pkg/topic"
@@ -120,12 +121,13 @@ type RaftReplicationManager struct {
 	fsm        *fsm.BrokerFSM
 	isrManager ISRManagerInterface
 
-	brokerID  string
-	localAddr string
-	peers     map[string]string // brokerID -> addr
-	mu        sync.RWMutex
-	raftStore *raftboltdb.BoltStore
-	snapshots raft.SnapshotStore
+	brokerID    string
+	localAddr   string
+	peers       map[string]string // brokerID -> addr
+	mu          sync.RWMutex
+	raftStore   *raftboltdb.BoltStore
+	commitStore *partitioncommit.Store
+	snapshots   raft.SnapshotStore
 
 	isLeader          atomic.Bool
 	leaderCh          chan bool
@@ -211,6 +213,19 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		return nil, fmt.Errorf("failed to create transport: %w", err)
 	}
 
+	commitStore, err := partitioncommit.Open(filepath.Join(dataDir, "partition-commits.db"))
+	if err != nil {
+		_ = raftStore.Close()
+		_ = transport.Close()
+		return nil, err
+	}
+	keepCommitStore := false
+	defer func() {
+		if !keepCommitStore {
+			_ = commitStore.Close()
+		}
+	}()
+	brokerFSM.SetPartitionCommitStore(commitStore)
 	r, err := raft.NewRaft(raftCfg, brokerFSM, raftStore, raftStore, snapshots, transport)
 	if err != nil {
 		_ = raftStore.Close()
@@ -270,14 +285,15 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 	}
 
 	rm := &RaftReplicationManager{
-		raft:      r,
-		fsm:       brokerFSM,
-		brokerID:  brokerID,
-		localAddr: localAddr,
-		peers:     make(map[string]string),
-		leaderCh:  make(chan bool, 10),
-		raftStore: raftStore,
-		snapshots: snapshots,
+		raft:        r,
+		fsm:         brokerFSM,
+		brokerID:    brokerID,
+		localAddr:   localAddr,
+		peers:       make(map[string]string),
+		leaderCh:    make(chan bool, 10),
+		raftStore:   raftStore,
+		commitStore: commitStore,
+		snapshots:   snapshots,
 	}
 
 	ctx, rm.backgroundCancel = context.WithCancel(ctx)
@@ -297,6 +313,7 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		rm.reconcileTopicMaterializations(ctx, 5*time.Second)
 	}()
 
+	keepCommitStore = true
 	return rm, nil
 }
 
@@ -810,9 +827,13 @@ func newDurableRaftStore(dataDir string) (*raftboltdb.BoltStore, error) {
 	return raftboltdb.NewBoltStore(filepath.Join(dataDir, "raft.db"))
 }
 
-func (rm *RaftReplicationManager) Shutdown() error {
+func (rm *RaftReplicationManager) Shutdown() (shutdownErr error) {
 	rm.StopBackgroundWork()
-	var shutdownErr error
+	if rm.commitStore != nil {
+		defer func() {
+			shutdownErr = errors.Join(shutdownErr, rm.commitStore.Close())
+		}()
+	}
 	if rm.raft != nil {
 		if err := rm.raft.Shutdown().Error(); err != nil {
 			shutdownErr = err
