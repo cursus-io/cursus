@@ -2,7 +2,7 @@ package controller
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"sort"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
@@ -21,7 +21,7 @@ func ActivateFailureDomainPlacement(rm RaftManager) error {
 	brokers := state.GetBrokers()
 	configuration := rm.GetConfiguration()
 	if configuration == nil {
-		return fmt.Errorf("Raft configuration unavailable")
+		return errors.New("cluster configuration unavailable")
 	}
 	if err := configuration.Error(); err != nil {
 		return err
