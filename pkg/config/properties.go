@@ -103,6 +103,7 @@ type Config struct {
 	AdvertisedHost           string `yaml:"advertised_host" json:"distribution.advertised_host"`
 	AdvertisedBrokerPort     int    `yaml:"advertised_broker_port" json:"distribution.advertised_broker_port"`
 	AdvertisedClientHost     string `yaml:"advertised_client_host" json:"distribution.advertised_client_host"`
+	BrokerFailureDomain      string `yaml:"broker_failure_domain" json:"distribution.broker_failure_domain,omitempty"`
 	MinInSyncReplicas        int    `yaml:"min_insync_replicas" json:"min.insync.replicas"`
 	DefaultReplicationFactor int    `yaml:"default_replication_factor" json:"default.replication.factor"`
 	MaxTopics                int    `yaml:"max_topics" json:"max.topics"`
@@ -536,6 +537,7 @@ func LoadConfig() (*Config, error) {
 	overrideEnvString(&cfg.AdvertisedHost, "ADVERTISED_HOST")
 	overrideEnvInt(&cfg.AdvertisedBrokerPort, "ADVERTISED_BROKER_PORT")
 	overrideEnvString(&cfg.AdvertisedClientHost, "ADVERTISED_CLIENT_HOST")
+	overrideEnvString(&cfg.BrokerFailureDomain, "BROKER_FAILURE_DOMAIN")
 	overrideEnvInt(&cfg.RaftPort, "RAFT_PORT")
 	overrideEnvInt(&cfg.RaftSnapshotIntervalMS, "RAFT_SNAPSHOT_INTERVAL_MS")
 	overrideEnvUint64(&cfg.RaftSnapshotThreshold, "RAFT_SNAPSHOT_THRESHOLD")
@@ -592,6 +594,9 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	cfg.Normalize()
+	if err := ValidateBrokerFailureDomain(cfg.BrokerFailureDomain); err != nil {
+		return nil, err
+	}
 	util.SetLevel(cfg.LogLevel)
 
 	if err := cfg.ValidateClusterTransport(); err != nil {

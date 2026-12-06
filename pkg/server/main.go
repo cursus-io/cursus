@@ -160,7 +160,7 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 		}
 		clientAddr := fmt.Sprintf("%s:%d", clientHost, clientPort)
 
-		sd = clusterController.NewServiceDiscovery(rm, brokerID, localAddr, clientAddr)
+		sd = clusterController.NewServiceDiscoveryWithFailureDomain(rm, brokerID, localAddr, clientAddr, cfg.BrokerFailureDomain)
 		discoveryAddr := fmt.Sprintf(":%d", cfg.DiscoveryPort)
 		cs = cluster.NewSecureClusterServerWithTokens(sd, cfg.InternalAuthToken, cfg.InternalAuthTokenNext, cfg.InternalServerTLSConfig())
 		cs.SetRecoveryBudget(recoveryBudget, recoverySettings.QuantumBytes)

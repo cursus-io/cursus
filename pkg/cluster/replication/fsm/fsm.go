@@ -56,6 +56,7 @@ type BrokerInfo struct {
 	ID                string    `json:"id"`
 	Addr              string    `json:"addr"`
 	ClientAddr        string    `json:"client_addr,omitempty"`
+	FailureDomain     string    `json:"failure_domain,omitempty"`
 	Status            string    `json:"status"`
 	LastSeen          time.Time `json:"last_seen"`
 	LifecycleProtocol int       `json:"lifecycle_protocol,omitempty"`
@@ -942,6 +943,10 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 	brokersCopy := make(map[string]*BrokerInfo, len(f.brokers))
 	for k, v := range f.brokers {
 		brokerCopy := *v
+		// Older brokers reject unknown fields in snapshots. Until placement
+		// activation advances the snapshot version, processes report labels
+		// again after a legacy restore.
+		brokerCopy.FailureDomain = ""
 		brokersCopy[k] = &brokerCopy
 	}
 	retiredBrokerIncarnationsCopy := exportRetiredBrokerIncarnations(f.retiredBrokerIncarnations)
