@@ -56,6 +56,13 @@ placement uses all available domains and fills the remaining slots on
 distinct brokers. This preserves the configured replication factor and
 allows creation when there are too few domains.
 
+Kafka rejects an assignment when its usable broker set cannot satisfy the
+requested replication factor. In Cursus the deterministic hash ring can
+yield fewer distinct candidates than the active membership count. If the
+candidate order and any explicit leader cannot fill the assignment, Cursus
+rejects the whole topic change before publishing partition metadata. The
+rejected assignment requires no replica copy or recovery work.
+
 `CLUSTER_STATUS` reports activation, broker labels, and each partition's
 known domain count and unlabeled replica count. Existing assignments stay in
 place. Use these counts and the current ISR to plan explicit partition

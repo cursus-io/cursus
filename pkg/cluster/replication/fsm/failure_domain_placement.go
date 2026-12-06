@@ -110,7 +110,7 @@ func (f *BrokerFSM) applyFailureDomainPlacementActivation(data string) interface
 
 // spreadReplicaDomains prefers the least represented domain, breaking ties
 // with the existing partition-specific hash order.
-func spreadReplicaDomains(order []string, brokers map[string]*BrokerInfo, leader string, count int) []string {
+func spreadReplicaDomains(order []string, brokers map[string]*BrokerInfo, leader string, count int) ([]string, error) {
 	replicas := make([]string, 0, count)
 	picked := make(map[string]bool, count)
 	domainCounts := make(map[string]int, count)
@@ -136,7 +136,10 @@ func spreadReplicaDomains(order []string, brokers map[string]*BrokerInfo, leader
 				}
 			}
 		}
+		if best == "" {
+			return nil, fmt.Errorf("replication factor %d exceeds available placement candidates %d", count, len(replicas))
+		}
 		appendReplica(best)
 	}
-	return replicas
+	return replicas, nil
 }

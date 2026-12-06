@@ -151,6 +151,22 @@ func TestSpreadReplicaDomainsBalancesWhenReplicationExceedsDomainCount(t *testin
 		"a1": {FailureDomain: "a"}, "a2": {FailureDomain: "a"}, "a3": {FailureDomain: "a"},
 		"b1": {FailureDomain: "b"}, "b2": {FailureDomain: "b"}, "c1": {FailureDomain: "c"},
 	}
-	got := spreadReplicaDomains([]string{"a1", "a2", "a3", "b1", "b2", "c1"}, brokers, "b2", 5)
+	got, err := spreadReplicaDomains([]string{"a1", "a2", "a3", "b1", "b2", "c1"}, brokers, "b2", 5)
+	require.NoError(t, err)
 	require.Equal(t, []string{"b2", "a1", "c1", "a2", "b1"}, got)
+}
+
+func TestSpreadReplicaDomainsRejectsAnIncompleteCandidateOrder(t *testing.T) {
+	brokers := map[string]*BrokerInfo{
+		"broker-a": {FailureDomain: "az-a"},
+		"broker-b": {FailureDomain: "az-b"},
+	}
+	order := []string{"broker-a"}
+	replicas, err := spreadReplicaDomains(order, brokers, "", 2)
+	require.ErrorContains(t, err, "replication factor 2 exceeds available placement candidates 1")
+	require.Nil(t, replicas)
+
+	replicas, err = spreadReplicaDomains(order, brokers, "broker-b", 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"broker-b", "broker-a"}, replicas)
 }

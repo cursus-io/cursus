@@ -276,7 +276,11 @@ func (f *BrokerFSM) applyTopicCommand(jsonData string) interface{} {
 			assignedLeader := topicCmd.LeaderID
 			var replicas []string
 			if f.failureDomainPlacementActivated {
-				replicas = spreadReplicaDomains(ring.GetN(key, len(brokers)), f.brokers, assignedLeader, replicationFactor)
+				var placementErr error
+				replicas, placementErr = spreadReplicaDomains(ring.GetN(key, len(brokers)), f.brokers, assignedLeader, replicationFactor)
+				if placementErr != nil {
+					return fmt.Errorf("assign replicas for partition %s: %w", key, placementErr)
+				}
 				assignedLeader = replicas[0]
 			} else if assignedLeader == "" {
 				replicas = ring.GetN(key, replicationFactor)
