@@ -13,6 +13,20 @@ counts can still have different CPU and response costs. Rejected requests
 consume no rate tokens and enter no quota queue. Known principals have
 independent buckets and anonymous traffic shares one bucket per broker.
 
+Enable limits with `principal_quota.requests_per_second`,
+`principal_quota.request_bytes_per_second`, and
+`principal_quota.max_inflight`. The corresponding environment variables are
+`PRINCIPAL_QUOTA_REQUESTS_PER_SECOND`,
+`PRINCIPAL_QUOTA_REQUEST_BYTES_PER_SECOND`, and
+`PRINCIPAL_QUOTA_MAX_INFLIGHT`. Zero disables the corresponding limit.
+Each rate bucket holds one second of traffic. A single decoded request larger
+than the configured byte capacity is rejected with `retryable=false`.
+
+The broker rejects quota-limited requests before dispatch with
+`principal_quota_exceeded`. Requests that suppress replies retain that contract.
+The request-admission rejection counter records quota rejections without
+identifying users. Limits apply per receiving broker.
+
 Regression checks should demonstrate that an overloaded principal cannot
 consume another principal's buckets, reconnecting cannot clear usage, and a
 rejection occurs before state mutation. The broker-wide memory and request

@@ -1016,7 +1016,18 @@ func initializeConnection(cfg *config.Config, tm *topic.TopicManager, cd *coordi
 }
 
 func processMessage(data []byte, cmdHandler *controller.CommandHandler, ctx *controller.ClientContext, conn net.Conn) (bool, error) {
-	if isBatchMessage(data) {
+	isBatch := isBatchMessage(data)
+	releaseQuota, rejection := cmdHandler.AcquireClientRequestQuota(data, isBatch, ctx)
+	if rejection != "" {
+		if !requestSuppressesResponse(data, ctx) {
+			writeResponse(conn, decorateServerResponse(rejection, ctx))
+		}
+		return false, nil
+	}
+	if releaseQuota != nil {
+		defer releaseQuota()
+	}
+	if isBatch {
 		if ctx != nil && ctx.Internal && cmdHandler.Config != nil && cmdHandler.Config.InternalAuthToken != "" && !cmdHandler.Config.InternalUseTLS {
 			writeResponse(conn, "ERROR: internal_batch_requires_token_wrapper")
 			return false, nil

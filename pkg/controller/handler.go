@@ -29,14 +29,15 @@ const STREAM_HISTORY_DATA_SIGNAL = "STREAM_HISTORY_DATA"
 const transactionStateLockStripes = 256
 
 type CommandHandler struct {
-	TopicManager  *topic.TopicManager
-	Config        *config.Config
-	Coordinator   *coordinator.Coordinator
-	StreamManager *stream.StreamManager
-	Cluster       *clusterController.ClusterController
-	ESHandler     *eventsource.Handler
-	TxnManager    *transaction.Manager
-	commands      []commandEntry
+	TopicManager    *topic.TopicManager
+	Config          *config.Config
+	Coordinator     *coordinator.Coordinator
+	StreamManager   *stream.StreamManager
+	Cluster         *clusterController.ClusterController
+	ESHandler       *eventsource.Handler
+	TxnManager      *transaction.Manager
+	commands        []commandEntry
+	principalQuotas *principalQuotas
 
 	coordCache                 map[string]coordCacheEntry
 	coordCacheMu               sync.RWMutex
@@ -195,6 +196,7 @@ func NewCommandHandler(
 		Cluster:            cc,
 		ESHandler:          eventsource.NewHandler(tm),
 		TxnManager:         transactions,
+		principalQuotas:    principalQuotasFromConfig(cfg),
 	}
 	if tm != nil {
 		tm.SetTransactionDecisionResolver(ch.TxnManager)
