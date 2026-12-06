@@ -62,6 +62,8 @@ def jobs_for_path(path):
 
     if path == "docs/operations/kubernetes-cluster.md":
         return {"helm"}
+    if path in {"scripts/verify-release-candidate.py", "scripts/test-verify-release-candidate.py"}:
+        return {"helm"}
     if path.startswith(("docs/", ".github/ISSUE_TEMPLATE/")) or path in {
         "README.md", ".github/pull_request_template.md", ".github/CONTRIBUTING.md",
         ".github/CODE_OF_CONDUCT.md", ".github/CODEOWNERS", ".github/dependabot.yml",

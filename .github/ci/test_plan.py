@@ -28,6 +28,10 @@ class JobSelectionTest(unittest.TestCase):
         self.assertEqual(plan.jobs_for_path("cmd/storage/main.go"), expected)
         self.assertEqual(plan.jobs_for_path("pkg/topic/storage_migration.go"), expected)
 
+    def test_release_bundle_verifier_uses_helm_validation(self):
+        for path in ("scripts/verify-release-candidate.py", "scripts/test-verify-release-candidate.py"):
+            self.assertEqual(plan.jobs_for_path(path), {"helm"})
+
     def test_storage_and_replication_keep_fault_coverage(self):
         required = {
             "acknowledged-write-faults", "recovery-boundary-faults",
