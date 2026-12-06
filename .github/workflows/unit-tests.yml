@@ -127,4 +127,4 @@ jobs:
           go-version: '1.26.2'
           cache: true
       - run: go build ./cmd/storage
-      - run: go test -race ./cmd/storage ./pkg/topic -run 'Backup|Storage'
+      - run: go test -race ./cmd/storage ./pkg/topic
