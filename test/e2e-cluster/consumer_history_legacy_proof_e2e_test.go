@@ -46,6 +46,10 @@ func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
 	}
 	consumerHistoryCommand(t, client, fmt.Sprintf("LEAVE_GROUP topic=%s group=%s member=%s generation=%d", topic, group, member, generation))
 	require.Equal(t, uint64(100), fetchHistoryOffset(t, client, topic, group))
+	expectedGroup, err := legacyProofGroupState(client, group)
+	require.NoError(t, err)
+	require.Positive(t, expectedGroup.Generation)
+	require.Zero(t, expectedGroup.MemberCount)
 	for node := 1; node <= 3; node++ {
 		cut, err := actions.LocalClusterStatus(node)
 		require.NoError(t, err)
@@ -73,6 +77,12 @@ func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
 		return true, "all replicas compacted", nil
 	}))
 
+	compacted := e2e.NewBrokerClient(addrs)
+	defer compacted.Close()
+	compactedGroup, err := legacyProofGroupState(compacted, group)
+	require.NoError(t, err)
+	require.Equal(t, expectedGroup, compactedGroup, "consumer group after compaction")
+
 	oldCoordinator := findGroupCoordinator(t, 1, group)
 	stopped := coordinatorNode(t, oldCoordinator)
 	cleanupBrokerCommand(t, "stop", stopped)
@@ -95,6 +105,11 @@ func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
 			return false, "committed offset unavailable during coordinator recovery", err
 		}
 		require.Equal(t, uint64(100), offset)
+		failedOverGroup, err := legacyProofGroupState(peer, group)
+		if err != nil {
+			return false, "group state unavailable during coordinator recovery", err
+		}
+		require.Equal(t, expectedGroup, failedOverGroup, "consumer group after coordinator failover")
 		return true, fmt.Sprintf("coordinator=%s offset=%d", newCoordinator, offset), nil
 	}))
 
@@ -104,8 +119,20 @@ func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
 	restarted := e2e.NewBrokerClient(addrs)
 	defer restarted.Close()
 	require.Equal(t, uint64(100), fetchHistoryOffset(t, restarted, topic, group))
-	_, err = restarted.GetConsumerGroupStatus(group)
+	restartedGroup, err := legacyProofGroupState(restarted, group)
 	require.NoError(t, err)
+	require.Equal(t, expectedGroup, restartedGroup, "consumer group after restart")
+}
+
+func legacyProofGroupState(client *e2e.BrokerClient, group string) (*e2e.ConsumerGroupStatus, error) {
+	status, err := client.GetConsumerGroupStatus(group)
+	if err != nil {
+		return nil, err
+	}
+	// The group is deliberately empty. Compare generation, state, membership
+	// and topic partitions, leaving the coordinator's rebalance clock out.
+	status.LastRebalance = time.Time{}
+	return status, nil
 }
 
 func stageProofFixture(t *testing.T, node int) {
