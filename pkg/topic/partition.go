@@ -1637,6 +1637,24 @@ func (p *Partition) FlushDisk() {
 		return
 	}
 	p.dh.Flush()
+	p.persistFlushCheckpoints()
+}
+
+// FlushCommittedData performs the FSM's data flush and checkpoint publication.
+// Disk storage can reuse a completed synchronous append for the data flush.
+func (p *Partition) FlushCommittedData(hwm uint64) {
+	if p.BootstrapPending() {
+		return
+	}
+	if storage, ok := p.dh.(interface{ FlushCommittedData(uint64) }); ok {
+		storage.FlushCommittedData(hwm)
+	} else {
+		p.dh.Flush()
+	}
+	p.persistFlushCheckpoints()
+}
+
+func (p *Partition) persistFlushCheckpoints() {
 	if err := p.persistHWMCheckpoint(); err != nil {
 		p.warnHWMCheckpoint(err)
 		p.signalHWMCheckpointLocked()

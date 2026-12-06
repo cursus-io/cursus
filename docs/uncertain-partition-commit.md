@@ -51,6 +51,33 @@ recovery with its original zero-error/progress checks and full post-heal identit
 checks, recording per-process transfer/read/write/hash/decode work. Large-replica
 recovery delay is a separate finding until evidence connects it to this path.
 
+## Avoiding a repeated data sync on partition commit
+
+Kafka 4.1.0 advances a partition's high watermark from verified replica offsets
+in [Partition.scala](https://github.com/apache/kafka/blob/4.1.0/core/src/main/scala/kafka/cluster/Partition.scala#L1034-L1085).
+Its [replication design](https://kafka.apache.org/41/design/design/#replication)
+separates replicated commit from per-write filesystem sync, and KIP-101 uses
+leader epochs to avoid truncating committed records on a stale local watermark.
+Cursus adopts the separation of commit bookkeeping from redundant storage work.
+It retains the existing Raft commit, epoch fences, synchronous append policy,
+and local checkpoint publication.
+
+The fast path must have proof that the current data file and content revision
+contain a successfully synced batch through the entire written tail, including
+the committed offset. Drain pending writes and preserve the normal flush when
+that proof is missing or stale. This includes asynchronous writes, reopened or
+replaced files, recovery, and sync errors. No recovery format changes are needed.
+The expected saving is one active log sync per eligible local FSM apply. Commit
+availability still depends on Raft and the configured replication policy.
+
+Regression checks must count the actual data sync calls, including a dirty tail
+and a rewritten range, and preserve checkpoint publication. A process-crash
+test must compare acknowledged offsets and record bytes after restart and a
+leader-epoch change. Check the bytes read during verification and whether the
+restarted replica needed any catch-up writes. A healthy restart from an already
+complete replica should not require transferring acknowledged records.
+
+
 ## Validation and measured recovery work
 
 The pre-fix deterministic regression fails: after the lost commit response, the

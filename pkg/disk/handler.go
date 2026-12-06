@@ -45,6 +45,9 @@ type DiskHandler struct {
 	// FlushedOffset, writtenTail remembers every successfully written offset.
 	writtenTail     uint64
 	contentRevision uint64
+	// Protected by mu and ioMu. Only a successful synchronous batch supplies
+	// this proof for skipping the FSM's repeat sync.
+	syncedBatch committedDataSync
 
 	indexFile         *os.File
 	indexWriter       *bufio.Writer
@@ -59,7 +62,7 @@ type DiskHandler struct {
 
 	writeCh     chan types.DiskMessage
 	done        chan struct{}
-	flushSignal chan chan struct{}
+	flushSignal chan flushRequest
 	onSyncMu    sync.RWMutex
 	onSync      func(uint64)
 
@@ -383,7 +386,7 @@ func newDiskHandler(cfg *config.Config, topicName string, partitionID int, clean
 
 		writeCh:        make(chan types.DiskMessage, cfg.ChannelBufferSize),
 		done:           make(chan struct{}),
-		flushSignal:    make(chan chan struct{}, 1),
+		flushSignal:    make(chan flushRequest, 1),
 		batchSize:      cfg.DiskFlushBatchSize,
 		linger:         time.Duration(cfg.LingerMS) * time.Millisecond,
 		writeTimeout:   time.Duration(cfg.DiskWriteTimeoutMS) * time.Millisecond,

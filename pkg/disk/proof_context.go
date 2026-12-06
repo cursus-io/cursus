@@ -56,7 +56,7 @@ func (d *DiskHandler) flushProofContext(ctx context.Context) error {
 		return ctx.Err()
 	case <-d.done:
 		return fmt.Errorf("disk handler is closed")
-	case d.flushSignal <- done:
+	case d.flushSignal <- flushRequest{done: done}:
 	}
 	select {
 	case <-ctx.Done():
