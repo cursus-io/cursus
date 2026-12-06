@@ -67,7 +67,7 @@ func (f *BrokerFSM) replicaRequestState(brokerID, name string, id int) (replicaR
 	var state replicaRequestState
 	f.mu.RLock()
 	meta := f.partitionMetadata[fmt.Sprintf("%s-%d", name, id)]
-	if meta == nil || !meta.CommittedHWMKnown || !containsString(meta.Replicas, brokerID) {
+	if meta == nil || meta.LocalCommit || !meta.CommittedHWMKnown || !containsString(meta.Replicas, brokerID) {
 		f.mu.RUnlock()
 		return state, false
 	}

@@ -68,6 +68,7 @@ type BrokerInfo struct {
 	// registrations are false. This is not a consumer checkpoint or authority.
 	ConsumerRoutingReady    bool `json:"consumer_routing_ready,omitempty"`
 	PartitionCommitEvidence bool `json:"partition_commit_evidence,omitempty"`
+	PartitionLocalCommit    bool `json:"partition_local_commit,omitempty"`
 	// IncarnationID identifies one broker process lifetime. IncarnationEpoch is
 	// assigned durably when that lifetime is first registered, so an older
 	// process cannot keep a newer registration alive with heartbeats.
@@ -160,6 +161,8 @@ type BrokerFSM struct {
 	topicMaterializationRuns                   map[string]TopicMaterializationAttempts
 	replicaMaterialization                     map[string]ReplicaMaterializationIssue
 	partitionCommitStore                       *partitioncommit.Store
+	partitionCommitBroker                      string
+	partitionLocalCommitReady                  atomic.Bool
 }
 
 func NewBrokerFSM(tm *topic.TopicManager, cd *coordinator.Coordinator) *BrokerFSM {
@@ -362,6 +365,8 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyTopicTruncateCommand(strings.TrimPrefix(data, "TOPIC_TRUNCATE:"))
 	case strings.HasPrefix(data, "PARTITION:"):
 		res = f.applyPartitionCommand(strings.TrimPrefix(data, "PARTITION:"))
+	case strings.HasPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"):
+		res = f.applyPartitionLocalCommitActivation(strings.TrimPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"))
 	case strings.HasPrefix(data, "PARTITION_COMMIT:"):
 		res = f.applyPartitionCommitCommand(strings.TrimPrefix(data, "PARTITION_COMMIT:"))
 	case strings.HasPrefix(data, "REPLICA_REASSIGN:"):
@@ -788,6 +793,12 @@ func (f *BrokerFSM) FinalizeRecoveredPartitions() error {
 	}
 	tm := f.tm
 	f.mu.RUnlock()
+	for key, meta := range metadata {
+		if meta.LocalCommit {
+			f.projectPartitionCommitHWM(key, &meta)
+			metadata[key] = meta
+		}
+	}
 	if tm == nil {
 		f.mu.Lock()
 		f.partitionRecoveryPending = false
@@ -940,6 +951,12 @@ func (f *BrokerFSM) ValidateLocalLeaderLogs(brokerID string) error {
 		if err != nil {
 			continue
 		}
+		if meta.LocalCommit {
+			f.projectPartitionCommitHWM(key, &meta)
+			if !meta.CommittedHWMKnown {
+				return fmt.Errorf("%w: local leader %s lacks commit evidence for %s", ErrRecoveredPartitionAuthorityPending, brokerID, key)
+			}
+		}
 		if partition.NextOffset() < meta.CommittedHWM {
 			return fmt.Errorf("local leader %s is missing committed data for %s: leo=%d hwm=%d", brokerID, key, partition.NextOffset(), meta.CommittedHWM)
 		}
@@ -1071,8 +1088,12 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 
 func (f *BrokerFSM) GetPartitionMetadata(key string) *PartitionMetadata {
 	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.getPartitionMetadataLocked(key)
+	metadata := f.getPartitionMetadataLocked(key)
+	f.mu.RUnlock()
+	if metadata != nil && metadata.LocalCommit {
+		f.projectPartitionCommitHWM(key, metadata)
+	}
+	return metadata
 }
 
 func (f *BrokerFSM) getPartitionMetadataLocked(key string) *PartitionMetadata {

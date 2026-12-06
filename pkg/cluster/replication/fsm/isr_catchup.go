@@ -249,6 +249,9 @@ func (f *BrokerFSM) applyISRCatchupCommand(jsonData string) interface{} {
 
 	key := proof.Topic + "-" + strconv.Itoa(proof.Partition)
 	metadata := f.partitionMetadata[key]
+	if metadata.LocalCommit {
+		return fmt.Errorf("%w for %s: local commit ISR expansion requires a fenced handoff", ErrPartitionCommitFenced, key)
+	}
 	members := make(map[string]struct{}, len(metadata.ISR)+1)
 	for _, brokerID := range metadata.ISR {
 		if !containsString(metadata.Replicas, brokerID) {

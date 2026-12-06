@@ -169,6 +169,9 @@ func (e clusterPartitionReplicationExecutor) RecoverReplicaDivergence(task parti
 }
 
 func (e clusterPartitionReplicationExecutor) Commit(task partitionReplicationTask) (partitionCommitResult, error) {
+	if e.usePartitionLocalCommit(task) {
+		return e.commitPartitionLocally(task)
+	}
 	result := partitionCommitResult{hwm: task.commitHWM}
 	if err := e.handler.commitPartitionHWMAtEpoch(
 		task.topic,

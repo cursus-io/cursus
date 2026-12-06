@@ -11,7 +11,8 @@ import (
 )
 
 // SetPartitionCommitStore is called before the Raft instance begins replay.
-func (f *BrokerFSM) SetPartitionCommitStore(store *partitioncommit.Store) {
+func (f *BrokerFSM) SetPartitionCommitStore(brokerID string, store *partitioncommit.Store) {
+	f.partitionCommitBroker = brokerID
 	f.partitionCommitStore = store
 }
 
@@ -34,8 +35,8 @@ func PartitionCommitGeneration(meta *PartitionMetadata) partitioncommit.Generati
 	}
 }
 
-// RecordCommitEvidence persists a prefix already authorized by the committed
-// Raft boundary. No partition-local receipt can authorize a higher HWM here.
+// RecordCommitEvidence verifies and persists a replica's receipt. On legacy
+// partitions, the receipt cannot exceed the HWM recorded by Raft.
 func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *topic.Partition, request partitioncommit.WitnessRequest) (partitioncommit.Evidence, error) {
 	var empty partitioncommit.Evidence
 	if f.partitionCommitStore == nil {
@@ -64,7 +65,13 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 		if broker == nil || broker.Status != "active" || broker.IncarnationID != request.Target.Incarnation {
 			return partitioncommit.ErrFenced
 		}
-		if meta.CommittedHWM < request.Evidence.Boundary.End {
+		if request.LocalCommit && !meta.LocalCommit {
+			return partitioncommit.ErrAuthorityPending
+		}
+		if meta.LocalCommit != request.LocalCommit {
+			return partitioncommit.ErrFenced
+		}
+		if !meta.LocalCommit && meta.CommittedHWM < request.Evidence.Boundary.End {
 			return partitioncommit.ErrAuthorityPending
 		}
 		return nil
@@ -124,19 +131,20 @@ func (f *BrokerFSM) VerifyLocalCommitEvidence(ctx context.Context, name string, 
 	}
 	key := partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: p.ID()}
 	current, err := f.partitionCommitStore.Read(key)
-	if errors.Is(err, partitioncommit.ErrUnknown) {
+	if errors.Is(err, partitioncommit.ErrUnknown) && !meta.LocalCommit {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if current.Generation.LifecycleEpoch < meta.LifecycleEpoch {
+	if current.Generation.LifecycleEpoch < meta.LifecycleEpoch && !meta.LocalCommit {
 		// The metadata quorum already authorized the lifecycle reset.
 		return nil
 	}
 	if current.Generation.LifecycleEpoch != meta.LifecycleEpoch || !meta.CommittedHWMKnown ||
 		current.Generation.LeaderEpoch > uint64(meta.LeaderEpoch) ||
-		current.Boundary.End > meta.CommittedHWM || p.NextOffset() < current.Boundary.End {
+		(!meta.LocalCommit && current.Boundary.End > meta.CommittedHWM) ||
+		(meta.LocalCommit && current.Boundary.End < meta.CommittedHWM) || p.NextOffset() < current.Boundary.End {
 		return fmt.Errorf("%w: %s-%d saved HWM %d exceeds recovery authority or local log", partitioncommit.ErrFenced, name, p.ID(), current.Boundary.End)
 	}
 	if p.GetFirstOffset() <= current.Boundary.Start {
@@ -159,8 +167,10 @@ func (f *BrokerFSM) VerifyLocalCommitEvidence(ctx context.Context, name string, 
 		latest.Leader != meta.Leader || PartitionCommitGeneration(latest) != next {
 		return partitioncommit.ErrFenced
 	}
-	if current.Generation == next {
-		return nil
+	if current.Generation != next {
+		if err := f.partitionCommitStore.Fence(key, current, next); err != nil {
+			return err
+		}
 	}
-	return f.partitionCommitStore.Fence(key, current, next)
+	return nil
 }

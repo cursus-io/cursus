@@ -38,10 +38,11 @@ func (e clusterPartitionReplicationExecutor) persistCommitEvidence(task partitio
 		return err
 	}
 	request := partitioncommit.WitnessRequest{
-		Topic:     task.topic,
-		Partition: partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
-		Leader:    task.snapshot.Leader,
-		Evidence:  partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
+		Topic:       task.topic,
+		Partition:   partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
+		Leader:      task.snapshot.Leader,
+		LocalCommit: meta.LocalCommit,
+		Evidence:    partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
 	}
 	return ch.replicateCommitEvidence(ctx, state, task, request)
 }
@@ -61,8 +62,10 @@ func (ch *CommandHandler) replicateCommitEvidence(ctx context.Context, state *fs
 			if _, err := state.RecordCommitEvidence(ctx, task.topic, task.partitionRef, request); err != nil {
 				return err
 			}
-		} else if broker.PartitionCommitEvidence {
+		} else if (!request.LocalCommit && broker.PartitionCommitEvidence) || (request.LocalCommit && broker.PartitionLocalCommit) {
 			peers = append(peers, *broker)
+		} else if request.LocalCommit {
+			return partitioncommit.ErrFenced
 		}
 	}
 	var installs sync.WaitGroup
@@ -133,6 +136,7 @@ type verifiedPartitionCommit struct {
 	partition  *topic.Partition
 	generation partitioncommit.Generation
 	content    disk.ContentGeneration
+	local      bool
 }
 
 func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, name string, p *topic.Partition) error {
@@ -149,12 +153,33 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 	if err != nil {
 		return err
 	}
-	current := verifiedPartitionCommit{partition: p, generation: fsm.PartitionCommitGeneration(meta), content: content}
+	current := verifiedPartitionCommit{partition: p, generation: fsm.PartitionCommitGeneration(meta), content: content, local: meta.LocalCommit}
 	if verified, ok := ch.verifiedPartitionCommits.Load(key); ok && verified == current {
 		return nil
 	}
 	if err := state.VerifyLocalCommitEvidence(ctx, name, p); err != nil {
 		return err
+	}
+	if current.local {
+		// A receipt may have survived an interrupted commit on only some
+		// replicas. Certify the recovered boundary with the current ISR
+		// before serving reads or writes in this process and generation.
+		snapshot, err := ch.Cluster.GetPartitionReplicationSnapshot(name, p.ID())
+		if err != nil {
+			return err
+		}
+		if snapshot.LeaderEpoch != meta.LeaderEpoch || snapshot.LifecycleEpoch != meta.LifecycleEpoch || snapshot.ISRRevision != meta.ISRRevision {
+			return clusterController.ErrPartitionLeaderFenced
+		}
+		executor := clusterPartitionReplicationExecutor{handler: ch}
+		if err := executor.persistCommitEvidence(partitionReplicationTask{
+			topic: name, partition: p.ID(), partitionRef: p, snapshot: snapshot, commitHWM: snapshot.CommittedHWM,
+		}); err != nil {
+			return err
+		}
+		if err := p.ApplyReplicaHWM(snapshot.CommittedHWM); err != nil {
+			return err
+		}
 	}
 	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
 		return err

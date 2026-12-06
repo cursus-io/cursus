@@ -97,6 +97,9 @@ func (f *BrokerFSM) applyReplicaReassignmentCommand(jsonData string) interface{}
 	if equalReplicaIDs(metadata.Replicas, command.TargetReplicas) {
 		return nil
 	}
+	if metadata.LocalCommit {
+		return fmt.Errorf("%w for %s: local commit reassignment requires a fenced handoff", ErrPartitionCommitFenced, key)
+	}
 	if !equalReplicaIDs(metadata.Replicas, command.ExpectedReplicas) {
 		return fmt.Errorf(
 			"stale replica assignment for %s: current=%v expected=%v",

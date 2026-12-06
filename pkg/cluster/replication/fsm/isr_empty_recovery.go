@@ -250,6 +250,9 @@ func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand)
 			return fmt.Errorf("empty ISR proofs are not in replica assignment order for %s", key)
 		}
 	}
+	if metadata.LocalCommit {
+		return fmt.Errorf("%w for %s: missing local commit election witnesses", ErrPartitionCommitFenced, key)
+	}
 	targetLeader := selected[0]
 	if command.ExpectedLeaderEpoch == math.MaxInt {
 		return fmt.Errorf("leader epoch overflow for %s", key)
