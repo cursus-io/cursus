@@ -193,8 +193,8 @@ func TestClusterStatusExposesCommittedCleanupPendingOnWire(t *testing.T) {
 func TestBuildClusterStatusReportsAvailabilityAndReplication(t *testing.T) {
 	state := fsm.NewBrokerFSM(nil, nil)
 	for _, broker := range []fsm.BrokerInfo{
-		{ID: "broker-1", Addr: "broker-1:9001", Status: "active", LifecycleProtocol: fsm.BrokerProtocolVersionCurrent},
-		{ID: "broker-2", Addr: "broker-2:9001", Status: "active", LifecycleProtocol: fsm.BrokerProtocolVersionCurrent},
+		{ID: "broker-1", Addr: "broker-1:9001", Status: "active", LifecycleProtocol: fsm.BrokerProtocolVersionCurrent, FailureDomain: "az-a"},
+		{ID: "broker-2", Addr: "broker-2:9001", Status: "active", LifecycleProtocol: fsm.BrokerProtocolVersionCurrent, FailureDomain: "az-b"},
 		{ID: "broker-3", Addr: "broker-3:9001", Status: "active", LifecycleProtocol: fsm.BrokerProtocolVersionCurrent},
 	} {
 		data, err := json.Marshal(broker)
@@ -248,6 +248,13 @@ func TestBuildClusterStatusReportsAvailabilityAndReplication(t *testing.T) {
 	}
 	if status.Partitions[0].Topic != "orders-eu" || status.Partitions[0].Partition != 0 {
 		t.Fatalf("hyphenated topic was not parsed correctly: %+v", status.Partitions[0])
+	}
+	if status.Brokers[0].FailureDomain != "az-a" {
+		t.Fatalf("expected the broker's advertised failure domain: %+v", status.Brokers[0])
+	}
+	first := status.Partitions[0]
+	if first.FailureDomainCount == nil || *first.FailureDomainCount != 2 || first.UnlabeledReplicas != 1 {
+		t.Fatalf("expected two known failure domains and one unlabeled replica: %+v", first)
 	}
 }
 

@@ -276,6 +276,11 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
+					if cfg.FailureDomainPlacementEnabled {
+						if err := clusterController.ActivateFailureDomainPlacement(rm); err != nil {
+							util.Debug("failure domain placement activation pending: %v", err)
+						}
+					}
 					if cfg.ConsumerHistoryCompactionEnabled {
 						if err := clusterController.ActivateConsumerHistory(rm); err != nil {
 							util.Debug("consumer history activation pending: %v", err)

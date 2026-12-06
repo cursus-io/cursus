@@ -100,15 +100,16 @@ type Config struct {
 	LeaderRebalanceIntervalMS       int      `yaml:"leader_rebalance_interval_ms" json:"leader.rebalance.interval.ms"`
 	LeaderRebalanceMaxMovesPerCycle int      `yaml:"leader_rebalance_max_moves_per_cycle" json:"leader.rebalance.max.moves.per.cycle"`
 
-	AdvertisedHost           string `yaml:"advertised_host" json:"distribution.advertised_host"`
-	AdvertisedBrokerPort     int    `yaml:"advertised_broker_port" json:"distribution.advertised_broker_port"`
-	AdvertisedClientHost     string `yaml:"advertised_client_host" json:"distribution.advertised_client_host"`
-	BrokerFailureDomain      string `yaml:"broker_failure_domain" json:"distribution.broker_failure_domain,omitempty"`
-	MinInSyncReplicas        int    `yaml:"min_insync_replicas" json:"min.insync.replicas"`
-	DefaultReplicationFactor int    `yaml:"default_replication_factor" json:"default.replication.factor"`
-	MaxTopics                int    `yaml:"max_topics" json:"max.topics"`
-	MaxPartitionsPerTopic    int    `yaml:"max_partitions_per_topic" json:"max.partitions.per.topic"`
-	MaxPartitions            int    `yaml:"max_partitions" json:"max.partitions"`
+	AdvertisedHost                string `yaml:"advertised_host" json:"distribution.advertised_host"`
+	AdvertisedBrokerPort          int    `yaml:"advertised_broker_port" json:"distribution.advertised_broker_port"`
+	AdvertisedClientHost          string `yaml:"advertised_client_host" json:"distribution.advertised_client_host"`
+	BrokerFailureDomain           string `yaml:"broker_failure_domain" json:"distribution.broker_failure_domain,omitempty"`
+	FailureDomainPlacementEnabled bool   `yaml:"failure_domain_placement_enabled" json:"distribution.failure_domain_placement_enabled,omitempty"`
+	MinInSyncReplicas             int    `yaml:"min_insync_replicas" json:"min.insync.replicas"`
+	DefaultReplicationFactor      int    `yaml:"default_replication_factor" json:"default.replication.factor"`
+	MaxTopics                     int    `yaml:"max_topics" json:"max.topics"`
+	MaxPartitionsPerTopic         int    `yaml:"max_partitions_per_topic" json:"max.partitions.per.topic"`
+	MaxPartitions                 int    `yaml:"max_partitions" json:"max.partitions"`
 
 	// idempotency
 	EnableIdempotence            bool  `yaml:"enable_idempotence" json:"enable.idempotence"`
@@ -539,6 +540,7 @@ func LoadConfig() (*Config, error) {
 	overrideEnvInt(&cfg.AdvertisedBrokerPort, "ADVERTISED_BROKER_PORT")
 	overrideEnvString(&cfg.AdvertisedClientHost, "ADVERTISED_CLIENT_HOST")
 	overrideEnvString(&cfg.BrokerFailureDomain, "BROKER_FAILURE_DOMAIN")
+	overrideEnvBool(&cfg.FailureDomainPlacementEnabled, "FAILURE_DOMAIN_PLACEMENT_ENABLED")
 	overrideEnvInt(&cfg.RaftPort, "RAFT_PORT")
 	overrideEnvInt(&cfg.RaftSnapshotIntervalMS, "RAFT_SNAPSHOT_INTERVAL_MS")
 	overrideEnvUint64(&cfg.RaftSnapshotThreshold, "RAFT_SNAPSHOT_THRESHOLD")
@@ -600,6 +602,9 @@ func LoadConfig() (*Config, error) {
 	cfg.Normalize()
 	if err := ValidateBrokerFailureDomain(cfg.BrokerFailureDomain); err != nil {
 		return nil, err
+	}
+	if cfg.FailureDomainPlacementEnabled && (!cfg.EnabledDistribution || cfg.BrokerFailureDomain == "") {
+		return nil, fmt.Errorf("failure_domain_placement_enabled requires distribution and a broker failure domain")
 	}
 	util.SetLevel(cfg.LogLevel)
 

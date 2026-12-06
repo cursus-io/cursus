@@ -37,7 +37,8 @@ const (
 	CooperativeConsumerProtocolVersion        = 11
 	ConsumerTransactionHistoryProtocolVersion = 12
 	CooperativePartitionGrowthProtocolVersion = 13
-	BrokerProtocolVersionCurrent              = CooperativePartitionGrowthProtocolVersion
+	FailureDomainPlacementProtocolVersion     = 14
+	BrokerProtocolVersionCurrent              = FailureDomainPlacementProtocolVersion
 	// Recovery capabilities are additive and do not raise lifecycle requirements.
 	IndexedRecoveryProtocolVersion   = 1
 	BootstrapRecoveryProtocolVersion = 2
@@ -83,6 +84,7 @@ type TransactionCoordinatorShard struct {
 }
 
 type BrokerFSMState struct {
+	FailureDomainPlacementActivated     bool                                           `json:"failureDomainPlacementActivated,omitempty"`
 	ConsumerTransactionHistoryActivated bool                                           `json:"consumerTransactionHistoryActivated,omitempty"`
 	CooperativePartitionGrowthActivated bool                                           `json:"cooperativePartitionGrowthActivated,omitempty"`
 	CooperativeConsumerActivated        bool                                           `json:"cooperativeConsumerActivated,omitempty"`
@@ -111,6 +113,7 @@ type BrokerFSM struct {
 	consumerTransactionHistoryActivated bool
 	consumerTransactionHistoryFlag      atomic.Bool
 	cooperativePartitionGrowthActivated bool
+	failureDomainPlacementActivated     bool
 	cooperativeConsumerActivated        bool
 	topicCleanupBoundaries              map[string]*coordinator.TopicCleanupBoundary
 	consumerHistoryFlag                 atomic.Bool
@@ -329,6 +332,8 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 
 	var res interface{}
 	switch {
+	case strings.HasPrefix(data, "FAILURE_DOMAIN_PLACEMENT_ACTIVATE:"):
+		res = f.applyFailureDomainPlacementActivation(strings.TrimPrefix(data, "FAILURE_DOMAIN_PLACEMENT_ACTIVATE:"))
 	case strings.HasPrefix(data, "COOPERATIVE_CONSUMER_ACTIVATE:"):
 		res = f.applyCooperativeConsumerActivation(strings.TrimPrefix(data, "COOPERATIVE_CONSUMER_ACTIVATE:"))
 	case strings.HasPrefix(data, "CONSUMER_ROUTING_ACTIVATE:"):
@@ -419,7 +424,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot: %v", err)
 		return fmt.Errorf("failed to restore snapshot: %w", err)
 	}
-	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth {
+	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement {
 		return fmt.Errorf("%w: snapshot version %d is not supported; remove all Cursus persistent state and clean bootstrap version %d", ErrUnsupportedRecoveryProtocol, header.Version, SnapshotVersionCurrent)
 	}
 	var state BrokerFSMState
@@ -427,7 +432,16 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot version %d: %v", header.Version, err)
 		return fmt.Errorf("failed to restore snapshot version %d: %w", header.Version, err)
 	}
-	if state.CooperativePartitionGrowthActivated != (state.Version == SnapshotVersionCooperativePartitionGrowth) {
+	if state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
+		return fmt.Errorf("invalid failure domain placement snapshot activation")
+	}
+	if state.FailureDomainPlacementActivated {
+		if err := validateFailureDomainPlacementBrokers(state.Brokers); err != nil {
+			return err
+		}
+	}
+	if (state.Version == SnapshotVersionCooperativePartitionGrowth && !state.CooperativePartitionGrowthActivated) ||
+		(state.Version < SnapshotVersionCooperativePartitionGrowth && state.CooperativePartitionGrowthActivated) {
 		return fmt.Errorf("invalid cooperative partition growth snapshot activation")
 	}
 	if state.CooperativePartitionGrowthActivated {
@@ -566,6 +580,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 	f.consumerHistoryActivated = state.ConsumerHistoryActivated
 	f.consumerHistoryFlag.Store(state.ConsumerHistoryActivated)
 	f.cooperativePartitionGrowthActivated = state.CooperativePartitionGrowthActivated
+	f.failureDomainPlacementActivated = state.FailureDomainPlacementActivated
 	f.cooperativeConsumerActivated = state.CooperativeConsumerActivated
 	f.retentionTimeActivated = state.RetentionTimeActivated
 	f.retentionTimeFlag.Store(state.RetentionTimeActivated)
@@ -948,7 +963,9 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 		// Older brokers reject unknown fields in snapshots. Until placement
 		// activation advances the snapshot version, processes report labels
 		// again after a legacy restore.
-		brokerCopy.FailureDomain = ""
+		if !f.failureDomainPlacementActivated {
+			brokerCopy.FailureDomain = ""
+		}
 		brokersCopy[k] = &brokerCopy
 	}
 	retiredBrokerIncarnationsCopy := exportRetiredBrokerIncarnations(f.retiredBrokerIncarnations)
@@ -1020,6 +1037,7 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 	util.Debug("Creating FSM snapshot")
 	metrics.ConsumerSnapshotBusyConsecutive.Set(0)
 	return &BrokerFSMSnapshot{
+		failureDomainPlacementActivated:     f.failureDomainPlacementActivated,
 		consumerTransactionHistoryActivated: f.consumerTransactionHistoryActivated,
 		topicCleanupBoundaries:              f.snapshotTopicCleanupBoundariesLocked(),
 		applied:                             f.applied,

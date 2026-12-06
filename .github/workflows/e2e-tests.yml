@@ -74,6 +74,16 @@ jobs:
                               for key in ("heal_to_ack", "heal_to_full_isr_observed")):
               raise SystemExit("Missing ACK or ISR recovery latency evidence")
           PY
+      - name: Verify acknowledged writes across failure domain loss
+        env:
+          RUN_E2E_ACK_FAULTS: "1"
+          CURSUS_ACK_FAULT_RESULTS: ${{ github.workspace }}/ack-fault-results
+        run: |
+          set -o pipefail
+          go test -json -race -count=1 -timeout 10m ./test/e2e-cluster \
+            -run '^TestAcknowledgedWritesSurviveFailureDomainLoss$' | tee ack-fault-results/failure-domain-tests.jsonl
+          jq -es 'any(.[]; .Action == "pass" and .Test == "TestAcknowledgedWritesSurviveFailureDomainLoss")' \
+            ack-fault-results/failure-domain-tests.jsonl
       - name: Upload client histories and recovery evidence
         if: always()
         uses: actions/upload-artifact@v7

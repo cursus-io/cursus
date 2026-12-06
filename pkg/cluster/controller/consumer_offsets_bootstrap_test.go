@@ -108,3 +108,38 @@ func TestCooperativeActivationWaitsForLastVoterUpgrade(t *testing.T) {
 	require.NoError(t, ActivateCooperativeConsumer(manager))
 	require.Equal(t, 2, manager.applyCount)
 }
+
+func TestFailureDomainPlacementWaitsForAllRaftMembers(t *testing.T) {
+	state := fsm.NewBrokerFSM(nil, nil)
+	manager := &bootstrapRaftManager{
+		MockRaftManager: &MockRaftManager{isLeader: true, mockFSM: state},
+		configuration: raft.Configuration{Servers: []raft.Server{
+			{ID: "a", Suffrage: raft.Voter}, {ID: "b", Suffrage: raft.Nonvoter},
+		}},
+	}
+	register := func(id, domain string) {
+		t.Helper()
+		payload, err := json.Marshal(fsm.BrokerInfo{
+			ID: id, Addr: id + ":7000", Status: "active", IncarnationID: id,
+			LifecycleProtocol: fsm.FailureDomainPlacementProtocolVersion,
+			RecoveryProtocol:  fsm.BootstrapRecoveryProtocolVersion, FailureDomain: domain,
+		})
+		require.NoError(t, err)
+		require.Nil(t, state.Apply(&raft.Log{Data: append([]byte("REGISTER:"), payload...)}))
+	}
+	register("a", "az-a")
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`REGISTER:{"id":"retired","addr":"retired:7000","status":"active"}`)}))
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`DEREGISTER:{"id":"retired"}`)}))
+	require.NoError(t, ActivateFailureDomainPlacement(manager))
+	require.Zero(t, manager.applyCount)
+	register("b", "")
+	require.NoError(t, ActivateFailureDomainPlacement(manager))
+	require.Zero(t, manager.applyCount)
+	register("b", "az-b")
+	require.NoError(t, ActivateFailureDomainPlacement(manager))
+	require.True(t, state.FailureDomainPlacementEnabled())
+	require.Equal(t, "az-b", state.GetBroker("b").FailureDomain)
+	require.Empty(t, state.GetBroker("retired").FailureDomain)
+	require.NoError(t, ActivateFailureDomainPlacement(manager))
+	require.Equal(t, 1, manager.applyCount)
+}

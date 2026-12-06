@@ -15,6 +15,7 @@ const (
 	SnapshotVersionCooperativeRuntime         = 13
 	SnapshotVersionTransactionHistory         = 14
 	SnapshotVersionCooperativePartitionGrowth = 15
+	SnapshotVersionFailureDomainPlacement     = 16
 	SnapshotVersionLegacyEpoch                = 9
 	CommittedHWMVersionCurrent                = 1
 )

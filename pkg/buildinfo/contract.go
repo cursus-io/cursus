@@ -12,7 +12,7 @@ var (
 
 const (
 	WireProtocolVersion   = "2"
-	BrokerProtocolVersion = "13"
+	BrokerProtocolVersion = "14"
 	SnapshotFormatVersion = "11"
 	RecordFormatVersion   = "CDM6"
 )
