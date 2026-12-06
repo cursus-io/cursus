@@ -199,6 +199,17 @@ func TestLocalRegistrationWithholdsIncompleteRecoveryCapability(t *testing.T) {
 	rm.AssertExpectations(t)
 }
 
+func TestLocalRegistrationAdvertisesConfiguredFailureDomain(t *testing.T) {
+	discovery := NewServiceDiscoveryWithFailureDomain(nil, "node-1", "raft:9001", "client:9000", "rack-2")
+	provider, ok := discovery.(LocalRegistrationProvider)
+	require.True(t, ok)
+	payload, err := provider.LocalRegistrationPayload()
+	require.NoError(t, err)
+	var info fsm.BrokerInfo
+	require.NoError(t, json.Unmarshal(payload, &info))
+	require.Equal(t, "rack-2", info.FailureDomain)
+}
+
 func TestServiceDiscovery_NodeOperations(t *testing.T) {
 	rm := new(ComprehensiveMockRaftManager)
 	rm.mockFSM = fsm.NewBrokerFSM(nil, nil)
