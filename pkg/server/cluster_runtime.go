@@ -76,7 +76,7 @@ func runLocalRegistration(ctx context.Context, sd clusterController.ServiceDisco
 		state := cc.RaftManager.GetFSM()
 		if localRegistrationCurrent(sd, state) {
 			failures.recovered(now)
-			if cfg.BrokerFailureDomain != "" && !now.Before(nextDomainRefresh) {
+			if cfg.BrokerFailureDomain != "" && !state.FailureDomainPlacementEnabled() && !now.Before(nextDomainRefresh) {
 				nextDomainRefresh = now.Add(legacyFailureDomainRefreshInterval)
 				if err := refreshLocalFailureDomain(ctx, sd, cc, cfg); err != nil && ctx.Err() == nil {
 					failures.failed(time.Now(), err)
