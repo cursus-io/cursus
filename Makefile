@@ -1,5 +1,6 @@
 APP_NAME := cursus
 CLI_NAME := cursus-cli
+OPERATOR_CLI_NAME := cursusctl
 STORAGE_NAME := cursus-storage
 
 GO := go
@@ -162,7 +163,7 @@ bench-serialize:
 	$(GO) test ./pkg/disk/ -bench=BenchmarkSerializeDiskMessage -benchmem -count=5 -timeout=60s
 
 .PHONY: build
-build: build-api build-cli build-storage
+build: build-api build-cli build-cursusctl build-storage
 
 .PHONY: build-api
 build-api:
@@ -171,8 +172,13 @@ build-api:
 
 .PHONY: build-cli
 build-cli:
-	@echo "Building CLI..."
+	@echo "Building local storage shell..."
 	CGO_ENABLED=0 $(GO) build $(BUILD_FLAGS) -o bin/$(CLI_NAME) ./cmd/cli
+
+.PHONY: build-cursusctl
+build-cursusctl:
+	@echo "Building Wire v2 operator CLI..."
+	CGO_ENABLED=0 $(GO) build $(BUILD_FLAGS) -o bin/$(OPERATOR_CLI_NAME) ./cmd/cursusctl
 
 .PHONY: build-storage
 build-storage:
@@ -184,6 +190,7 @@ build-linux:
 	@echo "Building for Linux..."
 	CGO_ENABLED=0 GOOS=linux $(GO) build $(BUILD_FLAGS) -o bin/$(APP_NAME)-linux ./cmd/broker
 	CGO_ENABLED=0 GOOS=linux $(GO) build $(BUILD_FLAGS) -o bin/$(CLI_NAME)-linux ./cmd/cli
+	CGO_ENABLED=0 GOOS=linux $(GO) build $(BUILD_FLAGS) -o bin/$(OPERATOR_CLI_NAME)-linux ./cmd/cursusctl
 	CGO_ENABLED=0 GOOS=linux $(GO) build $(BUILD_FLAGS) -o bin/$(STORAGE_NAME)-linux ./cmd/storage
 
 .PHONY: clean
@@ -199,7 +206,7 @@ run:
 
 .PHONY: cli
 cli:
-	@echo "Running CLI..."
+	@echo "Running local storage shell..."
 	$(GO) run ./cmd/cli
 
 .PHONY: tools
@@ -230,11 +237,12 @@ help:
 	@echo "  make bench-disk      Run disk I/O benchmarks (Go test)"
 	@echo "  make bench-serialize Run serialization benchmarks"
 	@echo "  make build           Build all binaries for current OS"
+	@echo "  make build-cursusctl Build the Wire v2 operator CLI"
 	@echo "  make build-storage   Build the storage maintenance CLI"
 	@echo "  make build-linux     Cross-compile for Linux amd64"
 	@echo "  make clean           Remove build artifacts"
 	@echo "  make run             Run broker in dev mode"
-	@echo "  make cli             Run CLI in dev mode"
+	@echo "  make cli             Run the local storage shell"
 	@echo "  make tools           Install or update development tools"
 	@echo "  make fmt             Format code according to Go standards"
 	@echo "  make coverage        Run tests with coverage report"

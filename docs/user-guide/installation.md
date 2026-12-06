@@ -15,11 +15,12 @@ go mod download
 make build
 ```
 
-`make build` creates three binaries for the current OS:
+`make build` creates these binaries for the current OS:
 
 ```text
 bin/cursus
 bin/cursus-cli
+bin/cursusctl
 bin/cursus-storage
 ```
 
@@ -28,10 +29,11 @@ Build individually:
 ```bash
 make build-api
 make build-cli
+make build-cursusctl
 make build-storage
 ```
 
-Cross-compile all three for Linux (the output names end in `-linux`):
+Cross-compile all four for Linux (the output names end in `-linux`):
 
 ```bash
 make build-linux
@@ -198,7 +200,10 @@ curl -f http://localhost:9080/ready
 curl -f http://localhost:9100/metrics
 ```
 
-The client port accepts only Wire v2, so raw `nc` text without the required handshake and `CRS2` frame is not a valid protocol check. Use `bin/cursus-cli`, a supported SDK, or the E2E client helpers.
+The client port requires the Wire v2 handshake and `CRS2` frames. To check a
+running broker, use `bin/cursusctl --broker localhost:9000 LIST` or
+`/app/cursusctl` from the broker image. The `bin/cursus-cli` shell opens local
+broker storage directly.
 
 Run local validation:
 

@@ -51,7 +51,8 @@ Development mode:
 make run
 ```
 
-`make build` creates `bin/cursus`, `bin/cursus-cli`, and `bin/cursus-storage`.
+`make build` creates `bin/cursus`, `bin/cursusctl`, `bin/cursus-cli`, and
+`bin/cursus-storage`.
 Benchmarks run through Docker/Go test workloads; there is no benchmark binary.
 
 ## Publish And Consume With Go Examples
@@ -75,10 +76,14 @@ go run ./consumer
 ## CLI Scope
 
 ```bash
-./bin/cursus-cli
+./bin/cursusctl --broker localhost:9000 LIST
 ```
 
-The current CLI creates local broker components and executes commands in-process. It is useful for command exploration, but it is not a remote network administration client for an already running broker. Use the in-repository Go SDK or another client that passes the current Wire v2 conformance contract for remote operations.
+Use `cursusctl` for one command against a running broker. See the
+[operator CLI flags](../reference/command-interface.md#operator-cli) for TLS
+and authentication. Use `./bin/cursus-cli` for local command exploration
+against separate development storage. That shell opens its own broker
+components and executes commands in-process.
 
 Raw `nc localhost 9000` text is not valid because every connection must complete the Wire v2 binary handshake and exchange `CRS2` frames.
 

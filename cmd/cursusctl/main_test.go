@@ -10,6 +10,18 @@ import (
 	"github.com/cursus-io/cursus/pkg/wire"
 )
 
+func TestRunHelpListsConnectionOptions(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--help"}, func(string) string { return "" }, &stdout, &stderr); code != 0 {
+		t.Fatalf("run exit=%d stderr=%s", code, stderr.String())
+	}
+	for _, option := range []string{"-broker", "-tls-ca", "-auth-token-env"} {
+		if !strings.Contains(stderr.String(), option) {
+			t.Errorf("help output is missing %s", option)
+		}
+	}
+}
+
 func TestRunExecutesWireV2Command(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
