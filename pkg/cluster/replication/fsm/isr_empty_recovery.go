@@ -274,7 +274,7 @@ func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand)
 			return err
 		}
 	}
-	metadata.ISR = append([]string(nil), selected...)
+	metadata.setISR(append([]string(nil), selected...))
 	metadata.Leader = targetLeader
 	metadata.LeaderEpoch++
 	for _, brokerID := range selected {

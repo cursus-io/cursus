@@ -453,7 +453,7 @@ func (l *partitionReplicationLane) process(task partitionReplicationTask) {
 				err = snapshotErr
 			} else if !sameReplicationFence(current, task.snapshot) {
 				err = fmt.Errorf("%w before commit: current=%s/%d/%d requested=%s/%d/%d", clusterController.ErrPartitionLeaderFenced, current.Leader, current.LeaderEpoch, current.LifecycleEpoch, task.snapshot.Leader, task.snapshot.LeaderEpoch, task.snapshot.LifecycleEpoch)
-			} else if task.ackMode == ackpolicy.All && !sameBrokerSet(current.ISR, snapshot.ISR) {
+			} else if task.ackMode == ackpolicy.All && !sameReplicationISR(current, snapshot) {
 				err = &retryableReplicationStateError{
 					message:     fmt.Sprintf("ISR changed during replication: current=%v replicated=%v", current.ISR, snapshot.ISR),
 					class:       "insufficient_isr",
@@ -738,6 +738,10 @@ func sameReplicationFence(left, right clusterController.PartitionReplicationSnap
 		left.LeaderEpoch == right.LeaderEpoch &&
 		left.PartitionCount == right.PartitionCount &&
 		left.LifecycleEpoch == right.LifecycleEpoch
+}
+
+func sameReplicationISR(left, right clusterController.PartitionReplicationSnapshot) bool {
+	return left.ISRRevision == right.ISRRevision && sameBrokerSet(left.ISR, right.ISR)
 }
 
 func sameBrokerSet(left, right []string) bool {

@@ -134,12 +134,13 @@ func (f *BrokerFSM) applyReplicaReassignmentCommand(jsonData string) interface{}
 
 	updated := *metadata
 	updated.Replicas = append([]string(nil), command.TargetReplicas...)
-	updated.ISR = make([]string, 0, len(command.TargetReplicas))
+	isr := make([]string, 0, len(command.TargetReplicas))
 	for _, replica := range command.TargetReplicas {
 		if containsReplica(metadata.ISR, replica) {
-			updated.ISR = append(updated.ISR, replica)
+			isr = append(isr, replica)
 		}
 	}
+	updated.setISR(isr)
 	f.partitionMetadata[key] = &updated
 	util.Info("FSM: Reassigned replicas for %s from %v to %v", key, metadata.Replicas, updated.Replicas)
 	return nil

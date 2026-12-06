@@ -1,0 +1,90 @@
+package partitioncommit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+var ErrCommitUncertain = errors.New("partition commit outcome is uncertain")
+
+// Replica identifies an ISR member's current process. A restarted process
+// cannot use receipts issued by the previous incarnation of the same broker.
+type Replica struct {
+	ID          string
+	Incarnation string
+}
+
+type DataReceipt struct {
+	Partition Partition
+	Replica   Replica
+	Evidence  Evidence
+	Synced    bool
+}
+
+type WitnessReceipt struct {
+	Partition Partition
+	Replica   Replica
+	Evidence  Evidence
+}
+
+type InstallWitness func(context.Context, Replica, Partition, Evidence) (WitnessReceipt, error)
+
+// Commit certifies one partition boundary for the current effective ISR. Its
+// caller owns the active generation, verifies append receipts and holds the
+// partition's write order. A failed installation leaves an uncertain result,
+// so retry the same boundary or resolve it through a fenced promotion.
+func Commit(ctx context.Context, partition Partition, evidence Evidence, isr []Replica, minISR int, syncData bool, receipts []DataReceipt, install InstallWitness) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := partition.key(); err != nil {
+		return err
+	}
+	if !evidence.Generation.valid() || !evidence.Boundary.valid() || install == nil {
+		return fmt.Errorf("invalid partition commit request")
+	}
+	if minISR <= 0 || len(isr) < minISR {
+		return fmt.Errorf("insufficient ISR for partition commit: got %d, need %d", len(isr), minISR)
+	}
+	members := make(map[string]Replica, len(isr))
+	for _, member := range isr {
+		if member.ID == "" || member.Incarnation == "" || members[member.ID] != (Replica{}) {
+			return fmt.Errorf("invalid or repeated ISR member %q", member.ID)
+		}
+		members[member.ID] = member
+	}
+	if len(receipts) != len(members) {
+		return fmt.Errorf("partition commit needs an append receipt from every ISR member")
+	}
+	for _, receipt := range receipts {
+		if member, ok := members[receipt.Replica.ID]; !ok || member != receipt.Replica ||
+			receipt.Partition != partition || receipt.Evidence != evidence || (syncData && !receipt.Synced) {
+			return fmt.Errorf("partition append receipt does not match ISR member %q and boundary", receipt.Replica.ID)
+		}
+		delete(members, receipt.Replica.ID)
+	}
+
+	var witnesses sync.WaitGroup
+	outcomes := make(chan error, len(isr))
+	for _, member := range isr {
+		witnesses.Go(func() {
+			receipt, err := install(ctx, member, partition, evidence)
+			if err != nil {
+				outcomes <- fmt.Errorf("persist partition commit on %s: %w", member.ID, err)
+			} else if receipt != (WitnessReceipt{Partition: partition, Replica: member, Evidence: evidence}) {
+				outcomes <- fmt.Errorf("partition commit receipt does not match ISR member %q and boundary", member.ID)
+			}
+		})
+	}
+	witnesses.Wait()
+	close(outcomes)
+	for err := range outcomes {
+		return errors.Join(ErrCommitUncertain, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(ErrCommitUncertain, err)
+	}
+	return nil
+}

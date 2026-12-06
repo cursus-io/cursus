@@ -264,7 +264,7 @@ func (f *BrokerFSM) applyISRCatchupCommand(jsonData string) interface{} {
 			ordered = append(ordered, brokerID)
 		}
 	}
-	metadata.ISR = ordered
+	metadata.setISR(ordered)
 	metadata.RecoveryReplicas = removeString(metadata.RecoveryReplicas, proof.BrokerID)
 	return nil
 }

@@ -52,7 +52,7 @@ func (ch *CommandHandler) reconcileStreamAppendLocked(ctx context.Context, name 
 		return false, err
 	}
 	if !sameReplicationFence(current, pending.snapshot) ||
-		!sameBrokerSet(current.ISR, pending.snapshot.ISR) ||
+		!sameReplicationISR(current, pending.snapshot) ||
 		!sameBrokerSet(current.Replicas, pending.snapshot.Replicas) ||
 		len(current.RecoveryReplicas) != 0 || len(current.ISR) < minISR {
 		return false, fmt.Errorf("stream reconciliation fence or replica set changed")
@@ -106,7 +106,7 @@ func (ch *CommandHandler) reconcileStreamAppendLocked(ctx context.Context, name 
 	if err != nil {
 		return false, err
 	}
-	if !sameReplicationFence(current, latest) || !sameBrokerSet(current.ISR, latest.ISR) ||
+	if !sameReplicationFence(current, latest) || !sameReplicationISR(current, latest) ||
 		!sameBrokerSet(current.Replicas, latest.Replicas) || len(latest.RecoveryReplicas) != 0 {
 		return false, fmt.Errorf("stream reconciliation fence changed before commit")
 	}

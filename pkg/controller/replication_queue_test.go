@@ -1964,3 +1964,37 @@ func applyPartitionMetadata(t *testing.T, state *fsm.BrokerFSM, topicName string
 	result := state.Apply(&raft.Log{Data: []byte(fmt.Sprintf("PARTITION:%s-%d:%s", topicName, partition, encoded))})
 	require.Nil(t, result)
 }
+
+func TestReplicationRetriesWhenISRReturnsToTheSameMembers(t *testing.T) {
+	executor := newBarrierReplicationExecutor()
+	executor.snapshot.ISRRevision = 3
+	coordinator := newPartitionReplicationCoordinator(1, executor)
+	t.Cleanup(coordinator.close)
+	reservation, err := coordinator.reserve(context.Background(), "orders", 0)
+	require.NoError(t, err)
+	task := replicationTaskForMode(executor, ackpolicy.All)
+	reservation.submit(task)
+
+	require.Eventually(t, func() bool {
+		executor.mu.Lock()
+		defer executor.mu.Unlock()
+		return executor.replicateCalls == 1
+	}, time.Second, time.Millisecond)
+
+	executor.mu.Lock()
+	executor.snapshot.ISRRevision = 5
+	executor.mu.Unlock()
+	close(executor.barrier)
+
+	select {
+	case err := <-task.result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("partition commit did not retry the changed ISR")
+	}
+	executor.mu.Lock()
+	defer executor.mu.Unlock()
+	require.Len(t, executor.replicateSnapshots, 2)
+	require.Equal(t, uint64(3), executor.replicateSnapshots[0].ISRRevision)
+	require.Equal(t, uint64(5), executor.replicateSnapshots[1].ISRRevision)
+}

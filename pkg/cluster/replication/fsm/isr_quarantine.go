@@ -68,7 +68,7 @@ func (f *BrokerFSM) applyISRQuarantineCommand(jsonData string) interface{} {
 	if !containsString(metadata.RecoveryReplicas, command.BrokerID) {
 		metadata.RecoveryReplicas = append(metadata.RecoveryReplicas, command.BrokerID)
 	}
-	metadata.ISR = removeString(metadata.ISR, command.BrokerID)
+	metadata.setISR(removeString(metadata.ISR, command.BrokerID))
 	return nil
 }
 
