@@ -275,7 +275,10 @@ func (f *BrokerFSM) applyTopicCommand(jsonData string) interface{} {
 
 			assignedLeader := topicCmd.LeaderID
 			var replicas []string
-			if assignedLeader == "" {
+			if f.failureDomainPlacementActivated {
+				replicas = spreadReplicaDomains(ring.GetN(key, len(brokers)), f.brokers, assignedLeader, replicationFactor)
+				assignedLeader = replicas[0]
+			} else if assignedLeader == "" {
 				replicas = ring.GetN(key, replicationFactor)
 				if len(replicas) == 0 {
 					return fmt.Errorf("no replicas assigned for partition %s", key)
@@ -804,6 +807,15 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
+	if f.failureDomainPlacementActivated && (info.LifecycleProtocol < FailureDomainPlacementProtocolVersion ||
+		info.RecoveryProtocol < BootstrapRecoveryProtocolVersion || info.IncarnationID == "" || info.FailureDomain == "") {
+		f.mu.Unlock()
+		return fmt.Errorf("broker_registration_fenced reason=failure_domain_placement_protocol")
+	}
+	if previous := f.brokers[info.ID]; f.failureDomainPlacementActivated && previous != nil && previous.FailureDomain != info.FailureDomain {
+		f.mu.Unlock()
+		return fmt.Errorf("broker_registration_fenced reason=failure_domain_changed")
+	}
 	if f.cooperativePartitionGrowthActivated && (info.LifecycleProtocol < CooperativePartitionGrowthProtocolVersion || info.RecoveryProtocol < BootstrapRecoveryProtocolVersion || info.IncarnationID == "") {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced reason=cooperative_partition_growth_protocol")

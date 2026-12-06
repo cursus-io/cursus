@@ -16,13 +16,16 @@ import (
 )
 
 type clusterBrokerStatus struct {
-	ID         string `json:"id"`
-	Status     string `json:"status"`
-	Addr       string `json:"addr"`
-	ClientAddr string `json:"client_addr,omitempty"`
+	ID            string `json:"id"`
+	Status        string `json:"status"`
+	Addr          string `json:"addr"`
+	ClientAddr    string `json:"client_addr,omitempty"`
+	FailureDomain string `json:"failure_domain,omitempty"`
 }
 
 type clusterPartitionStatus struct {
+	FailureDomainCount             *int     `json:"failure_domain_count,omitempty"`
+	UnlabeledReplicas              int      `json:"unlabeled_replicas,omitempty"`
 	Key                            string   `json:"key"`
 	Topic                          string   `json:"topic"`
 	Partition                      int      `json:"partition"`
@@ -50,6 +53,7 @@ type clusterPartitionStatus struct {
 }
 
 type clusterStatus struct {
+	FailureDomainPlacementActive  bool                     `json:"failure_domain_placement_active,omitempty"`
 	InternalCredentialGeneration  string                   `json:"internal_credential_generation,omitempty"`
 	RaftLeader                    string                   `json:"raft_leader"`
 	RaftState                     string                   `json:"raft_state"`
@@ -148,8 +152,9 @@ func buildClusterStatus(state *fsm.BrokerFSM, raftLeader string, defaultMinISR i
 }
 
 func buildClusterStatusWithLeaderRebalance(state *fsm.BrokerFSM, raftLeader string, defaultMinISR, maxLeaderMoves int) clusterStatus {
-	status := clusterStatus{RaftLeader: raftLeader}
+	status := clusterStatus{RaftLeader: raftLeader, FailureDomainPlacementActive: state.FailureDomainPlacementEnabled()}
 	brokers := state.GetBrokers()
+	brokerDomains := make(map[string]string, len(brokers))
 	sort.Slice(brokers, func(i, j int) bool { return brokers[i].ID < brokers[j].ID })
 	for _, broker := range brokers {
 		isActive := strings.EqualFold(broker.Status, "active")
@@ -159,8 +164,11 @@ func buildClusterStatusWithLeaderRebalance(state *fsm.BrokerFSM, raftLeader stri
 			status.InactiveBrokers++
 		}
 		status.Brokers = append(status.Brokers, clusterBrokerStatus{
-			ID: broker.ID, Status: broker.Status, Addr: broker.Addr, ClientAddr: broker.ClientAddr,
+			ID: broker.ID, Status: broker.Status, Addr: broker.Addr, ClientAddr: broker.ClientAddr, FailureDomain: broker.FailureDomain,
 		})
+		if broker.FailureDomain != "" {
+			brokerDomains[broker.ID] = broker.FailureDomain
+		}
 	}
 	status.BrokerCount = len(status.Brokers)
 
@@ -199,6 +207,18 @@ func buildClusterStatusWithLeaderRebalance(state *fsm.BrokerFSM, raftLeader stri
 			UnderReplicated: partition.UnderReplicated, MinISRUnsatisfied: partition.MinISRUnsatisfied,
 			RecoveryPending: partition.RecoveryPending,
 			Healthy:         partition.Healthy, Reasons: append([]string(nil), partition.Reasons...),
+		}
+		if len(brokerDomains) > 0 {
+			domains := make(map[string]struct{}, len(partition.Replicas))
+			for _, replica := range partition.Replicas {
+				if domain := brokerDomains[replica]; domain != "" {
+					domains[domain] = struct{}{}
+				} else {
+					partitionStatus.UnlabeledReplicas++
+				}
+			}
+			count := len(domains)
+			partitionStatus.FailureDomainCount = &count
 		}
 		if assessment, found := rebalanceByKey[partition.Key]; found {
 			partitionStatus.PreferredLeader = assessment.PreferredLeader

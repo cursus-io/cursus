@@ -11,6 +11,7 @@ import (
 )
 
 type BrokerFSMSnapshot struct {
+	failureDomainPlacementActivated     bool
 	consumerTransactionHistoryActivated bool
 	cooperativePartitionGrowthActivated bool
 	cooperativeConsumerActivated        bool
@@ -36,6 +37,7 @@ type BrokerFSMSnapshot struct {
 
 func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 	state := BrokerFSMState{
+		FailureDomainPlacementActivated:     s.failureDomainPlacementActivated,
 		ConsumerTransactionHistoryActivated: s.consumerTransactionHistoryActivated,
 		CooperativePartitionGrowthActivated: s.cooperativePartitionGrowthActivated,
 		CooperativeConsumerActivated:        s.cooperativeConsumerActivated,
@@ -73,6 +75,9 @@ func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 }
 
 func (s *BrokerFSMSnapshot) writeVersion() int {
+	if s.failureDomainPlacementActivated {
+		return SnapshotVersionFailureDomainPlacement
+	}
 	if s.cooperativePartitionGrowthActivated {
 		return SnapshotVersionCooperativePartitionGrowth
 	}
