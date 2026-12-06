@@ -44,6 +44,11 @@ protocol, missing label, or a changed label for an existing ID cannot register
 after activation. To move a broker to a different failure domain, admit a new
 broker identity and migrate the old assignments.
 
+The activation command records labels and process incarnations for active
+brokers and every current Raft member. Restoring a legacy snapshot and
+replaying that command reproduces the committed placement inputs. Retired
+inactive brokers outside Raft membership do not block activation.
+
 New partitions retain the existing deterministic hash order for leader choice
 and replica tie-breaking. They prefer the least represented domain and keep
 an explicitly requested leader. When active domains are fewer than replicas,

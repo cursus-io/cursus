@@ -75,6 +75,8 @@ func TestBrokerFailureDomainPlacementAfterActivation(t *testing.T) {
 	require.NotNil(t, state.applyFailureDomainPlacementActivation(`{"servers":["a1","a2","b","c","old"]}`))
 	require.False(t, state.FailureDomainPlacementEnabled())
 	require.Nil(t, register("old", "az-a", FailureDomainPlacementProtocolVersion))
+	require.Nil(t, state.applyRegisterCommand(`{"id":"retired","addr":"retired:9001","status":"active"}`))
+	require.Nil(t, state.applyDeregisterCommand(`{"id":"retired"}`))
 	create := func(name string) string {
 		t.Helper()
 		data, err := json.Marshal(TopicCommand{LeaderID: "a2", Definition: &topic.Definition{
@@ -85,7 +87,33 @@ func TestBrokerFailureDomainPlacementAfterActivation(t *testing.T) {
 	}
 	require.Nil(t, state.applyTopicCommand(create("before")))
 	before := state.GetPartitionMetadata("before-0")
-	require.Nil(t, state.applyFailureDomainPlacementActivation(`{"servers":["a1","a2","b","c","old"]}`))
+	command := FailureDomainPlacementActivation{Servers: []string{"a1", "a2", "b", "c", "old"}}
+	for _, id := range command.Servers {
+		broker := state.GetBroker(id)
+		command.Brokers = append(command.Brokers, FailureDomainBroker{
+			ID: id, Domain: broker.FailureDomain, IncarnationID: broker.IncarnationID, IncarnationEpoch: broker.IncarnationEpoch,
+		})
+	}
+	activation, err := json.Marshal(command)
+	require.NoError(t, err)
+	legacySnapshot, err := state.Snapshot()
+	require.NoError(t, err)
+	defer legacySnapshot.Release()
+	legacySink := &failureDomainSnapshotSink{}
+	require.NoError(t, legacySnapshot.Persist(legacySink))
+	fromLegacy := NewBrokerFSM(nil, nil)
+	require.NoError(t, fromLegacy.Restore(io.NopCloser(strings.NewReader(legacySink.String()))))
+	require.Empty(t, fromLegacy.GetBroker("a2").FailureDomain)
+	command.Brokers[0].IncarnationEpoch++
+	staleActivation, err := json.Marshal(command)
+	require.NoError(t, err)
+	require.NotNil(t, state.applyFailureDomainPlacementActivation(string(staleActivation)))
+	require.NotNil(t, fromLegacy.applyFailureDomainPlacementActivation(string(staleActivation)))
+	require.False(t, state.FailureDomainPlacementEnabled())
+	require.False(t, fromLegacy.FailureDomainPlacementEnabled())
+	require.Nil(t, state.applyFailureDomainPlacementActivation(string(activation)))
+	require.Nil(t, fromLegacy.applyFailureDomainPlacementActivation(string(activation)))
+	require.True(t, fromLegacy.FailureDomainPlacementEnabled())
 	require.True(t, state.FailureDomainPlacementEnabled())
 	require.NotNil(t, register("old", "az-a", CooperativePartitionGrowthProtocolVersion))
 	require.NotNil(t, register("old", "az-b", FailureDomainPlacementProtocolVersion))
@@ -94,6 +122,8 @@ func TestBrokerFailureDomainPlacementAfterActivation(t *testing.T) {
 	afterCommand := create("after")
 	require.Nil(t, state.applyTopicCommand(afterCommand))
 	after := state.GetPartitionMetadata("after-0")
+	require.Nil(t, fromLegacy.applyTopicCommand(afterCommand))
+	require.Equal(t, after, fromLegacy.GetPartitionMetadata("after-0"))
 	require.Equal(t, "a2", after.Leader)
 	require.Equal(t, "a2", after.Replicas[0])
 	require.ElementsMatch(t, []string{"a2", "b", "c"}, after.Replicas)
@@ -106,6 +136,8 @@ func TestBrokerFailureDomainPlacementAfterActivation(t *testing.T) {
 	restored := NewBrokerFSM(nil, nil)
 	require.NoError(t, restored.Restore(io.NopCloser(strings.NewReader(sink.String()))))
 	require.True(t, restored.FailureDomainPlacementEnabled())
+	require.Empty(t, restored.GetBroker("retired").FailureDomain)
+	require.Equal(t, "inactive", restored.GetBroker("retired").Status)
 	require.Equal(t, "az-a", restored.GetBroker("a2").FailureDomain)
 	require.Equal(t, after, restored.GetPartitionMetadata("after-0"))
 	nextCommand := create("next")

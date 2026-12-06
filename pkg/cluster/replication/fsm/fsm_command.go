@@ -812,7 +812,8 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced reason=failure_domain_placement_protocol")
 	}
-	if previous := f.brokers[info.ID]; f.failureDomainPlacementActivated && previous != nil && previous.FailureDomain != info.FailureDomain {
+	if previous := f.brokers[info.ID]; f.failureDomainPlacementActivated && previous != nil &&
+		previous.FailureDomain != "" && previous.FailureDomain != info.FailureDomain {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced reason=failure_domain_changed")
 	}

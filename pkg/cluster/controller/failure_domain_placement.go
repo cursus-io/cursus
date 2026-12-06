@@ -19,15 +19,6 @@ func ActivateFailureDomainPlacement(rm RaftManager) error {
 		return nil
 	}
 	brokers := state.GetBrokers()
-	capable := make(map[string]bool, len(brokers))
-	for _, broker := range brokers {
-		if broker.LifecycleProtocol < fsm.FailureDomainPlacementProtocolVersion ||
-			broker.RecoveryProtocol < fsm.BootstrapRecoveryProtocolVersion ||
-			broker.IncarnationID == "" || broker.IncarnationEpoch == 0 || broker.FailureDomain == "" {
-			return nil
-		}
-		capable[broker.ID] = true
-	}
 	configuration := rm.GetConfiguration()
 	if configuration == nil {
 		return fmt.Errorf("Raft configuration unavailable")
@@ -35,18 +26,36 @@ func ActivateFailureDomainPlacement(rm RaftManager) error {
 	if err := configuration.Error(); err != nil {
 		return err
 	}
+	members := make(map[string]bool)
 	var command fsm.FailureDomainPlacementActivation
 	for _, server := range configuration.Configuration().Servers {
 		id := string(server.ID)
-		if !capable[id] {
-			return nil
-		}
+		members[id] = true
 		command.Servers = append(command.Servers, id)
 	}
 	if len(command.Servers) == 0 {
 		return nil
 	}
+	for _, broker := range brokers {
+		if !members[broker.ID] && broker.Status != "active" {
+			continue
+		}
+		if broker.LifecycleProtocol < fsm.FailureDomainPlacementProtocolVersion ||
+			broker.RecoveryProtocol < fsm.BootstrapRecoveryProtocolVersion ||
+			broker.IncarnationID == "" || broker.IncarnationEpoch == 0 || broker.FailureDomain == "" {
+			return nil
+		}
+		delete(members, broker.ID)
+		command.Brokers = append(command.Brokers, fsm.FailureDomainBroker{
+			ID: broker.ID, Domain: broker.FailureDomain, IncarnationID: broker.IncarnationID,
+			IncarnationEpoch: broker.IncarnationEpoch,
+		})
+	}
+	if len(members) != 0 {
+		return nil
+	}
 	sort.Strings(command.Servers)
+	sort.Slice(command.Brokers, func(i, j int) bool { return command.Brokers[i].ID < command.Brokers[j].ID })
 	data, err := json.Marshal(command)
 	if err != nil {
 		return err

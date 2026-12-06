@@ -128,6 +128,8 @@ func TestFailureDomainPlacementWaitsForAllRaftMembers(t *testing.T) {
 		require.Nil(t, state.Apply(&raft.Log{Data: append([]byte("REGISTER:"), payload...)}))
 	}
 	register("a", "az-a")
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`REGISTER:{"id":"retired","addr":"retired:7000","status":"active"}`)}))
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`DEREGISTER:{"id":"retired"}`)}))
 	require.NoError(t, ActivateFailureDomainPlacement(manager))
 	require.Zero(t, manager.applyCount)
 	register("b", "")
@@ -136,6 +138,8 @@ func TestFailureDomainPlacementWaitsForAllRaftMembers(t *testing.T) {
 	register("b", "az-b")
 	require.NoError(t, ActivateFailureDomainPlacement(manager))
 	require.True(t, state.FailureDomainPlacementEnabled())
+	require.Equal(t, "az-b", state.GetBroker("b").FailureDomain)
+	require.Empty(t, state.GetBroker("retired").FailureDomain)
 	require.NoError(t, ActivateFailureDomainPlacement(manager))
 	require.Equal(t, 1, manager.applyCount)
 }

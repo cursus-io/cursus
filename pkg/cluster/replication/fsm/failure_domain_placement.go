@@ -9,7 +9,15 @@ import (
 )
 
 type FailureDomainPlacementActivation struct {
-	Servers []string `json:"servers"`
+	Servers []string              `json:"servers"`
+	Brokers []FailureDomainBroker `json:"brokers"`
+}
+
+type FailureDomainBroker struct {
+	ID               string `json:"id"`
+	Domain           string `json:"domain"`
+	IncarnationID    string `json:"incarnation_id"`
+	IncarnationEpoch uint64 `json:"incarnation_epoch"`
 }
 
 func (f *BrokerFSM) FailureDomainPlacementEnabled() bool {
@@ -29,12 +37,21 @@ func validateFailureDomainPlacementBrokers(brokers map[string]*BrokerInfo) error
 	sort.Strings(ids)
 	for _, id := range ids {
 		broker := brokers[id]
-		if !cooperativeCapable(broker, FailureDomainPlacementProtocolVersion) ||
-			broker.FailureDomain == "" || config.ValidateBrokerFailureDomain(broker.FailureDomain) != nil {
+		if broker == nil {
+			return fmt.Errorf("missing broker %s", id)
+		}
+		if broker.Status != "active" && broker.FailureDomain == "" {
+			continue
+		}
+		if !cooperativeCapable(broker, FailureDomainPlacementProtocolVersion) || !validPlacementDomain(broker.FailureDomain) {
 			return fmt.Errorf("broker %s has incomplete failure domain placement capability", id)
 		}
 	}
 	return nil
+}
+
+func validPlacementDomain(domain string) bool {
+	return domain != "" && config.ValidateBrokerFailureDomain(domain) == nil
 }
 
 func (f *BrokerFSM) applyFailureDomainPlacementActivation(data string) interface{} {
@@ -50,15 +67,42 @@ func (f *BrokerFSM) applyFailureDomainPlacementActivation(data string) interface
 	if len(command.Servers) == 0 {
 		return fmt.Errorf("failure domain placement requires current Raft servers")
 	}
-	if err := validateFailureDomainPlacementBrokers(f.brokers); err != nil {
-		return err
-	}
 	seen := make(map[string]bool, len(command.Servers))
 	for _, id := range command.Servers {
 		if seen[id] || f.brokers[id] == nil {
 			return fmt.Errorf("failure domain placement has invalid Raft server %s", id)
 		}
 		seen[id] = true
+	}
+	// Legacy snapshots omit domains. The activation record supplies labels
+	// for specific process incarnations so the same log replays after restore.
+	domains := make(map[string]string, len(command.Brokers))
+	for _, entry := range command.Brokers {
+		broker := f.brokers[entry.ID]
+		if !cooperativeCapable(broker, FailureDomainPlacementProtocolVersion) ||
+			broker.IncarnationID != entry.IncarnationID || broker.IncarnationEpoch != entry.IncarnationEpoch ||
+			!validPlacementDomain(entry.Domain) || domains[entry.ID] != "" {
+			return fmt.Errorf("invalid failure domain activation record for broker %s", entry.ID)
+		}
+		domains[entry.ID] = entry.Domain
+	}
+	ids := make([]string, 0, len(f.brokers))
+	for id := range f.brokers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		broker := f.brokers[id]
+		if broker == nil {
+			return fmt.Errorf("missing broker %s", id)
+		}
+		required := seen[id] || broker.Status == "active"
+		if required != (domains[id] != "") {
+			return fmt.Errorf("failure domain activation does not match participating broker %s", id)
+		}
+	}
+	for _, id := range ids {
+		f.brokers[id].FailureDomain = domains[id]
 	}
 	f.failureDomainPlacementActivated = true
 	return nil
