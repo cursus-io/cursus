@@ -35,6 +35,78 @@ func TestEventStoreAtomicBatchThroughWire(t *testing.T) {
 	require.Len(t, stream.Events, 2, "the first staged event must be invisible after abort")
 }
 
+func TestBrokerSagaDeadlineAfterWorkerRestart(t *testing.T) {
+	cfg, coordinator, topics := cooperativeWireFixture(t, false)
+	client, err := sdk.NewConsumerClient(cfg)
+	require.NoError(t, err)
+	catalog := sdk.BrokerSagaTopics{Inbox: "saga-inbox", State: "saga-state", Commands: "saga-commands", History: "saga-history"}
+	require.NoError(t, topics.CreateTopic(catalog.Inbox, 1, false, false))
+	require.NoError(t, topics.CreateTopic(catalog.State, 1, true, true))
+	require.NoError(t, topics.CreateTopic(catalog.Commands, 1, true, false))
+	require.NoError(t, topics.CreateTopic(catalog.History, 1, true, false))
+	require.NoError(t, coordinator.RegisterGroup(catalog.Inbox, "saga-worker", 1))
+	_, err = coordinator.AddConsumer("saga-worker", "member")
+	require.NoError(t, err)
+	require.NoError(t, topics.PublishWithAck(catalog.Inbox, &types.Message{Payload: "opened"}))
+
+	runtimeConfig := sdk.BrokerSagaRuntimeConfig{SagaType: "orders", EnvironmentID: "test", ServiceName: "worker", Topics: catalog}
+	newWorker := func() *sdk.BrokerSagaRuntime {
+		store := sdk.NewEventStore(cfg.BrokerAddrs[0], catalog.State, "saga-wire-test")
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		runtime, err := sdk.NewBrokerSagaRuntime(runtimeConfig, client, store)
+		require.NoError(t, err)
+		return runtime
+	}
+	ctx := context.Background()
+	input := sdk.BrokerSagaInput{
+		SagaID: "order-1", RunID: "run-1", Topic: catalog.Inbox, Group: "saga-worker", Member: "member",
+		Generation: coordinator.GetGeneration("saga-worker"),
+		Event:      sdk.EventEnvelope{EventID: "order-opened", EventType: "order.opened"},
+	}
+	require.NoError(t, newWorker().Handle(ctx, input, func(_ context.Context, state *sdk.SagaState, _ sdk.EventEnvelope) ([]sdk.Command, []sdk.BrokerSagaHistoryDraft, error) {
+		return nil, nil, state.ScheduleCompensationRetry("refund-retry", time.Now().Add(-time.Second),
+			sdk.Command{Type: "refund", ID: "stable-refund-command", EffectID: "refund"})
+	}))
+
+	var due []sdk.EventEnvelope
+	publish := func(_ context.Context, key string, event sdk.EventEnvelope) error {
+		due = append(due, event)
+		data, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		return topics.PublishWithAck(catalog.Inbox, &types.Message{Key: key, Payload: string(data)})
+	}
+	for i := 0; i < 2; i++ {
+		count, err := newWorker().DispatchDueDeadlines(ctx, input.SagaID, input.RunID, publish)
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+	}
+	require.Equal(t, due[0].EventID, due[1].EventID)
+	input.Offset, input.Event = 1, due[0]
+	require.NoError(t, newWorker().Handle(ctx, input, func(context.Context, *sdk.SagaState, sdk.EventEnvelope) ([]sdk.Command, []sdk.BrokerSagaHistoryDraft, error) {
+		return nil, nil, nil
+	}))
+	input.Offset, input.Event = 2, due[1]
+	require.NoError(t, newWorker().Handle(ctx, input, func(context.Context, *sdk.SagaState, sdk.EventEnvelope) ([]sdk.Command, []sdk.BrokerSagaHistoryDraft, error) {
+		t.Fatal("redelivery must not enqueue compensation again")
+		return nil, nil, nil
+	}))
+	count, err := newWorker().DispatchDueDeadlines(ctx, input.SagaID, input.RunID, publish)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.Len(t, due, 2)
+
+	admin, err := sdk.NewAdminClient(&sdk.AdminConfig{BrokerAddrs: cfg.BrokerAddrs, RequestTimeoutMS: 1000})
+	require.NoError(t, err)
+	result, err := admin.BrowseMessages(ctx, sdk.BrowseRequest{Topic: catalog.Commands, Partition: 0, MaxRecords: 10, MaxBytes: 65536})
+	require.NoError(t, err)
+	require.Len(t, result.Messages, 1)
+	var command sdk.BrokerSagaCommandEnvelope
+	require.NoError(t, json.Unmarshal([]byte(result.Messages[0].Payload), &command))
+	require.Equal(t, "stable-refund-command", command.CommandID)
+}
+
 func TestBrokerSagaPartitionedWirePreservesRunOrderOnRetry(t *testing.T) {
 	cfg, coordinator, topics := cooperativeWireFixture(t, false)
 	client, err := sdk.NewConsumerClient(cfg)

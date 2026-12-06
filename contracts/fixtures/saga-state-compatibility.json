@@ -1,0 +1,73 @@
+{
+  "legacy_go": {
+    "schema_version": 1,
+    "saga_type": "orders",
+    "saga_id": "order-17",
+    "run_id": "run-9",
+    "state": {
+      "ID": "order-17",
+      "Type": "orders",
+      "AssociationKey": "order-17",
+      "CorrelationID": "trace-3",
+      "Status": "WAITING",
+      "Step": "reserve",
+      "Data": "{\"count\":2}",
+      "RetryCount": 1,
+      "LastError": "",
+      "RunID": "run-9",
+      "NextSequence": 3,
+      "Outcome": "",
+      "UpdatedAt": "2026-12-06T00:00:00.123456789Z",
+      "Version": 2,
+      "Effects": {
+        "stock": {
+          "ID": "stock",
+          "Step": "reserve",
+          "Status": "ENQUEUED",
+          "CommandID": "stable-stock-command",
+          "Published": false,
+          "Attempts": 1,
+          "LastError": "",
+          "UpdatedAt": "2026-12-06T00:00:00.123456789Z"
+        }
+      }
+    },
+    "processed_event_ids": ["created"],
+    "recorded_at": "2026-12-06T00:00:00.123456789Z"
+  },
+  "shared": {
+    "schema_version": 2,
+    "saga_type": "orders",
+    "saga_id": "order-17",
+    "run_id": "run-9",
+    "state": {
+      "saga_id": "order-17",
+      "saga_type": "orders",
+      "association_key": "order-17",
+      "correlation_id": "trace-3",
+      "status": "WAITING",
+      "step_id": "reserve",
+      "data": {"count": 2},
+      "retry_count": 1,
+      "last_error": "",
+      "run_id": "run-9",
+      "next_sequence": 3,
+      "outcome": "",
+      "updated_at": "2026-12-06T00:00:00.123456789Z",
+      "effects": {
+        "stock": {
+          "effect_id": "stock",
+          "step_id": "reserve",
+          "status": "PENDING",
+          "command_id": "stable-stock-command",
+          "published": false,
+          "attempts": 1,
+          "last_error": "",
+          "updated_at": "2026-12-06T00:00:00.123456789Z"
+        }
+      }
+    },
+    "processed_event_ids": ["created"],
+    "recorded_at": "2026-12-06T00:00:00.123456789Z"
+  }
+}

@@ -206,7 +206,7 @@ func (r *BrokerSagaRuntime) Handle(ctx context.Context, input BrokerSagaInput, h
 	newRun := version == 0
 	if newRun {
 		record = BrokerSagaStateRecord{
-			SchemaVersion: 1,
+			SchemaVersion: brokerSagaStateVersion,
 			SagaType:      r.config.SagaType,
 			SagaID:        input.SagaID,
 			RunID:         input.RunID,
@@ -220,6 +220,17 @@ func (r *BrokerSagaRuntime) Handle(ctx context.Context, input BrokerSagaInput, h
 	// A failed transition must not leak mutations made by the handler into the
 	// failure record. Only a successful handler result becomes the next state.
 	transitionState := cloneBrokerSagaState(record.State)
+	var deadline SagaDeadline
+	if input.Event.EventType == SagaDeadlineElapsed {
+		var found bool
+		deadline, found, err = r.takeDeadline(input, &transitionState)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return r.commitDuplicate(input)
+		}
+	}
 	commands, drafts, handleErr := handler(ctx, &transitionState, input.Event)
 	if handleErr != nil {
 		if !newRun {
@@ -228,6 +239,10 @@ func (r *BrokerSagaRuntime) Handle(ctx context.Context, input BrokerSagaInput, h
 		return handleErr
 	}
 	record.State = transitionState
+	record.SchemaVersion = brokerSagaStateVersion
+	if deadline.Compensation != nil {
+		commands = append(commands, *deadline.Compensation)
+	}
 
 	now := r.now().UTC()
 	if newRun {
@@ -259,9 +274,10 @@ func (r *BrokerSagaRuntime) load(sagaID, runID string) (BrokerSagaStateRecord, u
 		if err := json.Unmarshal([]byte(stream.Snapshot.Payload), &record); err != nil {
 			return BrokerSagaStateRecord{}, 0, fmt.Errorf("decode broker saga state snapshot: %w", err)
 		}
-		if record.SchemaVersion != 1 || record.SagaType != r.config.SagaType || record.SagaID != sagaID || record.RunID != runID {
+		if (record.SchemaVersion != 1 && record.SchemaVersion != brokerSagaStateVersion) || record.SagaType != r.config.SagaType || record.SagaID != sagaID || record.RunID != runID {
 			return BrokerSagaStateRecord{}, 0, fmt.Errorf("broker saga state snapshot identity mismatch")
 		}
+		record.State.Version = stream.Snapshot.Version
 		return record, stream.Snapshot.Version, nil
 	}
 	last := stream.Events[len(stream.Events)-1]
@@ -269,9 +285,10 @@ func (r *BrokerSagaRuntime) load(sagaID, runID string) (BrokerSagaStateRecord, u
 	if err := json.Unmarshal([]byte(last.Payload), &record); err != nil {
 		return BrokerSagaStateRecord{}, 0, fmt.Errorf("decode broker saga state: %w", err)
 	}
-	if record.SchemaVersion != 1 || record.SagaType != r.config.SagaType || record.SagaID != sagaID || record.RunID != runID {
+	if (record.SchemaVersion != 1 && record.SchemaVersion != brokerSagaStateVersion) || record.SagaType != r.config.SagaType || record.SagaID != sagaID || record.RunID != runID {
 		return BrokerSagaStateRecord{}, 0, fmt.Errorf("broker saga state stream identity mismatch")
 	}
+	record.State.Version = last.Version
 	return record, last.Version, nil
 }
 
@@ -358,9 +375,9 @@ func (r *BrokerSagaRuntime) commit(input BrokerSagaInput, record BrokerSagaState
 	if err := producer.Begin(); err != nil {
 		return fmt.Errorf("begin broker saga transaction: %w", err)
 	}
-	committed := false
+	commitStarted := false
 	defer func() {
-		if !committed {
+		if !commitStarted {
 			_ = producer.Abort()
 		}
 	}()
@@ -412,10 +429,10 @@ func (r *BrokerSagaRuntime) commit(input BrokerSagaInput, record BrokerSagaState
 	if err != nil {
 		return fmt.Errorf("stage broker saga inbox offset: %w", err)
 	}
-	if err := producer.Commit(); err != nil {
+	commitStarted = true
+	if err := producer.commitWithRetry(); err != nil {
 		return fmt.Errorf("commit broker saga transaction: %w", err)
 	}
-	committed = true
 	return nil
 }
 
@@ -425,6 +442,7 @@ func (r *BrokerSagaRuntime) recordFailure(ctx context.Context, input BrokerSagaI
 	}
 	now := r.now().UTC()
 	record.State.RetryCount++
+	record.SchemaVersion = brokerSagaStateVersion
 	record.State.LastError = cause.Error()
 	record.State.Version = version + 1
 	record.State.UpdatedAt = now
@@ -447,9 +465,9 @@ func (r *BrokerSagaRuntime) commitStateOnly(input BrokerSagaInput, record Broker
 	if err := producer.Begin(); err != nil {
 		return err
 	}
-	committed := false
+	commitStarted := false
 	defer func() {
-		if !committed {
+		if !commitStarted {
 			_ = producer.Abort()
 		}
 	}()
@@ -477,10 +495,10 @@ func (r *BrokerSagaRuntime) commitStateOnly(input BrokerSagaInput, record Broker
 			return fmt.Errorf("fence broker saga failure with inbox ownership: %w", err)
 		}
 	}
-	if err := producer.Commit(); err != nil {
+	commitStarted = true
+	if err := producer.commitWithRetry(); err != nil {
 		return err
 	}
-	committed = true
 	return nil
 }
 
@@ -490,12 +508,25 @@ func (r *BrokerSagaRuntime) transactionID(input BrokerSagaInput, phase string) s
 
 func cloneBrokerSagaState(state SagaState) SagaState {
 	clone := state
-	if state.Effects == nil {
-		return clone
+	if state.Compensation != nil {
+		compensation := *state.Compensation
+		clone.Compensation = &compensation
 	}
-	clone.Effects = make(map[string]EffectState, len(state.Effects))
-	for id, effect := range state.Effects {
-		clone.Effects[id] = effect
+	if state.Effects != nil {
+		clone.Effects = make(map[string]EffectState, len(state.Effects))
+		for id, effect := range state.Effects {
+			clone.Effects[id] = effect
+		}
+	}
+	if state.Deadlines != nil {
+		clone.Deadlines = make(map[string]SagaDeadline, len(state.Deadlines))
+		for id, deadline := range state.Deadlines {
+			if deadline.Compensation != nil {
+				command := *deadline.Compensation
+				deadline.Compensation = &command
+			}
+			clone.Deadlines[id] = deadline
+		}
 	}
 	return clone
 }

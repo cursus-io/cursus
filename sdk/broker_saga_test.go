@@ -10,6 +10,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBrokerSagaRetriesCommitOnSameSession(t *testing.T) {
+	listener := transactionRetryListener(t)
+	commands := make(chan string, 5)
+	result := make(chan error, 1)
+	go func() {
+		result <- serveTransactionRetryScript(listener, []string{
+			"OK transactional_id=tx-audit producerId=p-session epoch=7",
+			"OK transactional_id=tx-audit state=open",
+			"OK offsets=1",
+			"",
+			"OK transactional_id=tx-audit state=committed",
+		}, commands)
+	}()
+	cfg := NewDefaultConsumerConfig()
+	cfg.BrokerAddrs = []string{listener.Addr().String()}
+	client, err := NewConsumerClient(cfg)
+	require.NoError(t, err)
+	saga := &BrokerSagaRuntime{
+		config: BrokerSagaRuntimeConfig{ServiceName: "orders-test", SagaType: "orders"},
+		client: client,
+	}
+	require.NoError(t, saga.commitDuplicate(BrokerSagaInput{
+		SagaID: "order-1", RunID: "run-1", Topic: "inbox", Group: "workers", Member: "worker-1", Generation: 1,
+	}))
+	observed := readTransactionRetryCommands(t, commands, 5)
+	require.Equal(t, "END_TXN transactional_id=tx-audit producerId=p-session epoch=7 result=commit", observed[3])
+	require.Equal(t, observed[3], observed[4])
+	require.NoError(t, <-result)
+}
+
 func TestBrokerSagaHistoryUsesStableRunSequenceIdentity(t *testing.T) {
 	runtime := &BrokerSagaRuntime{
 		config: BrokerSagaRuntimeConfig{
