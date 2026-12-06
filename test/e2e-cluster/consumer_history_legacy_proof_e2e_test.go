@@ -1,6 +1,7 @@
 package e2e_cluster
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"hash/crc64"
@@ -141,8 +142,19 @@ func stageProofFixture(t *testing.T, node int) {
 	require.NoDirExists(t, output)
 	staged, err := replication.StageConsumerProofSnapshot(legacy, donor, output)
 	require.NoError(t, err)
+	image, err := exec.CommandContext(t.Context(), "docker", "inspect", "--format", "{{.Image}}", name).CombinedOutput()
+	require.NoError(t, err, string(image))
+	// Write as the image's cursus user so the stopped broker can read the
+	// staged files on restart. docker cp would make these 0600 files root-owned.
 	for _, file := range []string{"state.bin", "meta.json"} {
-		out, err := exec.CommandContext(t.Context(), "docker", "cp", filepath.Join(staged.Snapshot, file), name+":"+snapshots+id+"/"+file).CombinedOutput()
+		data, err := os.ReadFile(filepath.Join(staged.Snapshot, file))
+		require.NoError(t, err)
+		destination := snapshots + id + "/" + file
+		cmd := exec.CommandContext(t.Context(), "docker", "run", "--rm", "-i", "--network", "none",
+			"--pull", "never", "--volumes-from", name, "--entrypoint", "/bin/sh", strings.TrimSpace(string(image)),
+			"-c", `set -eu; cat > "$1.staged"; mv "$1.staged" "$1"`, "sh", destination)
+		cmd.Stdin = bytes.NewReader(data)
+		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
 	}
 }

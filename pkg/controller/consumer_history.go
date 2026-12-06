@@ -195,10 +195,10 @@ func (ch *CommandHandler) consumerHistoryActivationBlock(state *fsm.BrokerFSM) s
 	if state == nil {
 		return "cluster_metadata_unavailable"
 	}
+	if errors.Is(ch.Coordinator.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown) {
+		return "unknown_recovery_authority"
+	}
 	if !state.ConsumerHistoryEnabled() || !state.ConsumerMetadataRoutingEnabled() {
-		if errors.Is(ch.Coordinator.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown) {
-			return "unknown_recovery_authority"
-		}
 		return "activation_pending"
 	}
 	return ""

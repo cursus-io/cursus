@@ -28,7 +28,7 @@ func TestLegacyRecoveryAcrossRoutingActivation(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(c.Stop)
 	state := fsm.NewBrokerFSM(tm, c)
-	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`REGISTER:{"id":"local","addr":"localhost:7000","status":"active","incarnation_id":"process-1","lifecycle_protocol":6,"recovery_protocol":2}`)}))
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`REGISTER:{"id":"local","addr":"localhost:7000","status":"active","incarnation_id":"process-1","lifecycle_protocol":13,"recovery_protocol":3}`)}))
 	installRoutingOffsetsTopology(t, state, "local")
 	h := newCoordinatorRoutingHandler("local", state, c)
 	h.TopicManager = tm
@@ -54,6 +54,8 @@ func TestLegacyRecoveryAcrossRoutingActivation(t *testing.T) {
 	require.Equal(t, before, c.ExportState(), "ownership recovery must preserve offsets and group state")
 	require.ErrorIs(t, c.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown)
 	require.False(t, h.ConsumerRoutingRecoveryReady(), "legacy replay cannot certify new strict activation")
+	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_HISTORY_ACTIVATE:{"voters":["local"]}`)}))
+	require.True(t, state.ConsumerHistoryEnabled())
 	require.Equal(t, "unknown_recovery_authority", h.consumerHistoryActivationBlock(state))
 	for range 2 {
 		snapshot, err := state.Snapshot()

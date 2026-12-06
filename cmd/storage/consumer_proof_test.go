@@ -94,7 +94,7 @@ func TestStageConsumerProofPreservesTheRaftCut(t *testing.T) {
 	require.NoError(t, err)
 	meta, reader, err := store.Open(filepath.Base(legacy))
 	require.NoError(t, err)
-	defer reader.Close()
+	defer func() { require.NoError(t, reader.Close()) }()
 	var staged fsm.BrokerFSMState
 	require.NoError(t, json.NewDecoder(reader).Decode(&staged))
 	require.Equal(t, result.Index, meta.Index)

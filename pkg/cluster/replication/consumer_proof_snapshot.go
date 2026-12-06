@@ -68,7 +68,7 @@ func readConsumerProofSnapshot(dir string) (*consumerProofSnapshot, error) {
 		return nil, err
 	}
 	if meta.Size != int64(len(state)) || !bytes.Equal(meta.CRC, snapshotChecksum(state)) {
-		return nil, fmt.Errorf("Raft snapshot size or checksum mismatch")
+		return nil, fmt.Errorf("snapshot size or checksum mismatch")
 	}
 	if err := json.Unmarshal(state, &snapshot.fields); err != nil {
 		return nil, fmt.Errorf("invalid FSM snapshot: %w", err)
