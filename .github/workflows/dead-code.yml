@@ -1,0 +1,63 @@
+name: Dead Code
+
+on:
+  push:
+    branches: [main, release-*]
+    paths:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/dead-code.yml'
+  pull_request:
+    branches: [main, release-*]
+    paths:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/dead-code.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  dead-code:
+    name: Dead code (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux
+            goos: linux
+            tags: ''
+          - target: linux-e2e-faults
+            goos: linux
+            tags: e2e_faults
+          - target: windows
+            goos: windows
+            tags: ''
+          - target: darwin
+            goos: darwin
+            tags: ''
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.2'
+          cache: true
+      - name: Install deadcode
+        env:
+          GOBIN: ${{ runner.temp }}/deadcode-bin
+        run: go install golang.org/x/tools/cmd/deadcode@v0.53.0
+      - name: Report unreachable Go functions
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+          BUILD_TAGS: ${{ matrix.tags }}
+        # Findings are advisory because each run sees one build configuration
+        # and external callers of exported APIs are outside the call graph.
+        run: '"$RUNNER_TEMP/deadcode-bin/deadcode" -test "-tags=$BUILD_TAGS" ./...'
