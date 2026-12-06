@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, release-*]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [main, release-*]
+  schedule:
+    - cron: '29 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ci-${{ github.event_name == 'pull_request' &&
+      (github.event.action != 'edited' || github.event.changes.base != null) &&
+      format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    # A title or body edit can reuse the existing run for this commit.
+    if: github.event.action != 'edited' || github.event.changes.base != null
+    runs-on: ubuntu-latest
+    outputs:
+      workflow-lint: ${{ steps.plan.outputs.workflow-lint }}
+      unit: ${{ steps.plan.outputs.unit }}
+      e2e: ${{ steps.plan.outputs.e2e }}
+      deployment: ${{ steps.plan.outputs.deployment }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select jobs
+        id: plan
+        run: python3 .github/ci/plan.py
+
+  workflow-lint:
+    needs: plan
+    if: needs.plan.outputs.workflow-lint == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.2'
+          cache: false
+      - name: Test CI job selection
+        run: python3 -m unittest discover -s .github/ci -p 'test_*.py'
+      - name: Validate Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes=
+
+  unit:
+    needs: plan
+    if: needs.plan.outputs.unit != '[]'
+    uses: ./.github/workflows/unit-tests.yml
+    with:
+      jobs: ${{ needs.plan.outputs.unit }}
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  e2e:
+    needs: plan
+    if: needs.plan.outputs.e2e != '[]'
+    uses: ./.github/workflows/e2e-tests.yml
+    with:
+      jobs: ${{ needs.plan.outputs.e2e }}
+
+  deployment:
+    needs: plan
+    if: needs.plan.outputs.deployment != '[]'
+    uses: ./.github/workflows/deployment-validation.yml
+    with:
+      jobs: ${{ needs.plan.outputs.deployment }}

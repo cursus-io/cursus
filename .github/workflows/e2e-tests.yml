@@ -1,43 +1,17 @@
 name: E2E Tests
 
+
 on:
-  push:
-    branches: [main, release-*]
-    paths:
-      - '.github/workflows/**'
-      - '.github/actions/**'
-      - 'go.mod'
-      - 'go.sum'
-      - 'Makefile'
-      - 'Dockerfile'
-      - 'entrypoint.sh'
-      - 'broker.go'
-      - 'cmd/**'
-      - 'internal/**'
-      - 'pkg/**'
-      - 'sdk/**'
-      - 'test/**'
-      - 'util/**'
-  pull_request:
-    branches: [main, release-*]
-    paths:
-      - '.github/workflows/**'
-      - '.github/actions/**'
-      - 'go.mod'
-      - 'go.sum'
-      - 'Makefile'
-      - 'Dockerfile'
-      - 'entrypoint.sh'
-      - 'broker.go'
-      - 'cmd/**'
-      - 'internal/**'
-      - 'pkg/**'
-      - 'sdk/**'
-      - 'test/**'
-      - 'util/**'
+  workflow_call:
+    inputs:
+      jobs:
+        description: JSON array of validation job IDs
+        required: true
+        type: string
 
 jobs:
   acknowledged-write-faults:
+    if: contains(fromJSON(inputs.jobs), 'acknowledged-write-faults')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -96,6 +70,7 @@ jobs:
           if-no-files-found: error
 
   recovery-boundary-faults:
+    if: contains(fromJSON(inputs.jobs), 'recovery-boundary-faults')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -155,6 +130,7 @@ jobs:
           if-no-files-found: error
 
   standalone-guest-power-loss:
+    if: contains(fromJSON(inputs.jobs), 'standalone-guest-power-loss')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -176,6 +152,7 @@ jobs:
           if-no-files-found: ignore
 
   e2e:
+    if: contains(fromJSON(inputs.jobs), 'e2e')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -196,6 +173,7 @@ jobs:
           go test -v -timeout 30m ./test/e2e-benchmark/...
 
   cluster-core-e2e:
+    if: contains(fromJSON(inputs.jobs), 'cluster-core-e2e')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -224,6 +202,7 @@ jobs:
         run: docker compose -f docker-compose.yml down -v --remove-orphans
 
   topic-storage-fault-e2e:
+    if: contains(fromJSON(inputs.jobs), 'topic-storage-fault-e2e')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -250,6 +229,7 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.faults.yml down -v --remove-orphans
 
   distributed-truncate-replica-recovery:
+    if: contains(fromJSON(inputs.jobs), 'distributed-truncate-replica-recovery')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -279,6 +259,7 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.faults.yml down -v --remove-orphans
 
   consumer-cleanup-convergence:
+    if: contains(fromJSON(inputs.jobs), 'consumer-cleanup-convergence')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -299,6 +280,7 @@ jobs:
         run: docker compose -p cursus-cleanup-e2e -f docker-compose.yml -f docker-compose.consumer-cleanup.yml down -v --remove-orphans
 
   consumer-cleanup-fault-recovery:
+    if: contains(fromJSON(inputs.jobs), 'consumer-cleanup-fault-recovery')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -325,6 +307,7 @@ jobs:
         run: docker compose -p cursus-cleanup-e2e -f docker-compose.yml -f docker-compose.snapshot.yml -f docker-compose.consumer-cleanup.yml -f docker-compose.consumer-cleanup-recovery.yml down -v --remove-orphans
 
   consumer-cleanup-injection:
+    if: contains(fromJSON(inputs.jobs), 'consumer-cleanup-injection')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -350,6 +333,7 @@ jobs:
         run: docker compose -p cursus-cleanup-e2e -f docker-compose.yml -f docker-compose.faults.yml -f docker-compose.consumer-cleanup.yml down -v --remove-orphans
 
   consumer-cleanup-contract-evidence:
+    if: contains(fromJSON(inputs.jobs), 'consumer-cleanup-contract-evidence')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -387,6 +371,7 @@ jobs:
         run: go test -v -count=1 -timeout 15m ./test/e2e-cluster -run '^TestPreparedOffsetsRecoverAfterMemberDepartureAndCoordinatorFailure$'
 
   raft-snapshot-restore:
+    if: contains(fromJSON(inputs.jobs), 'raft-snapshot-restore')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -422,6 +407,7 @@ jobs:
             down -v --remove-orphans
 
   clean-bootstrap-rolling-restart:
+    if: contains(fromJSON(inputs.jobs), 'clean-bootstrap-rolling-restart')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -451,6 +437,7 @@ jobs:
         run: docker compose -f docker-compose.yml down -v --remove-orphans
 
   retained-bootstrap-recovery:
+    if: contains(fromJSON(inputs.jobs), 'retained-bootstrap-recovery')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -477,6 +464,7 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.recovery.yml down -v --remove-orphans
 
   distributed-compaction-e2e:
+    if: contains(fromJSON(inputs.jobs), 'distributed-compaction-e2e')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -510,6 +498,7 @@ jobs:
             down -v --remove-orphans
 
   consumer-history-recovery:
+    if: contains(fromJSON(inputs.jobs), 'consumer-history-recovery')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -535,6 +524,7 @@ jobs:
             -f docker-compose.yml -f docker-compose.consumer-history.yml down -v --remove-orphans
 
   consumer-history-scaling:
+    if: contains(fromJSON(inputs.jobs), 'consumer-history-scaling')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -580,6 +570,7 @@ jobs:
             -f docker-compose.history-measure.yml down -v --remove-orphans
 
   consumer-history-replay-crash:
+    if: contains(fromJSON(inputs.jobs), 'consumer-history-replay-crash')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -619,6 +610,7 @@ jobs:
             down -v --remove-orphans
 
   cluster-failure-e2e:
+    if: contains(fromJSON(inputs.jobs), 'cluster-failure-e2e')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -665,6 +657,7 @@ jobs:
         run: docker compose -f docker-compose.yml down -v --remove-orphans
 
   cooperative-broker-go:
+    if: contains(fromJSON(inputs.jobs), 'cooperative-broker-go')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -693,6 +686,7 @@ jobs:
           if-no-files-found: ignore
 
   full-cluster-backup-restore:
+    if: contains(fromJSON(inputs.jobs), 'full-cluster-backup-restore')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

@@ -1,27 +1,20 @@
 name: Deployment Validation
 
+
 on:
-  pull_request:
-    branches: [main, release-*]
-    paths:
-      - '.github/workflows/deployment-validation.yml'
-      - 'Dockerfile'
-      - 'entrypoint.sh'
-      - 'cmd/**'
-      - 'pkg/**'
-      - 'manifests/helm/**'
-      - 'manifests/helm-cluster/**'
-      - 'docs/operations/kubernetes-cluster.md'
-      - '.github/kind-three-node.yaml'
-      - 'test/**'
-      - 'go.mod'
-      - 'go.sum'
+  workflow_call:
+    inputs:
+      jobs:
+        description: JSON array of validation job IDs
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   helm:
+    if: contains(fromJSON(inputs.jobs), 'helm')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -175,6 +168,7 @@ jobs:
           fi
 
   docker-and-restricted-cluster:
+    if: contains(fromJSON(inputs.jobs), 'docker-and-restricted-cluster')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -273,6 +267,7 @@ jobs:
           kubectl -n brokers logs -l app.kubernetes.io/instance=cursus --all-containers --tail=200 || true
 
   cluster-chaos:
+    if: contains(fromJSON(inputs.jobs), 'cluster-chaos')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
