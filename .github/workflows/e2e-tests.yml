@@ -40,7 +40,7 @@ jobs:
           set -o pipefail
           mkdir -p ack-fault-results
           go test -json -race -count=1 -timeout 25m ./test/e2e-cluster \
-            -run '^Test(WriteHistoryOracle|AckFaultReplyProxy|AckFaultConcurrentJournal|AckFaultJournalErrorsReturnToOwner|CompoundScheduleAndBounds|AcknowledgedWritesSurviveLostReplyAndLeaderKill|AcknowledgedWritesFenceIsolatedLeader|AcknowledgedWritesSurviveCompoundFaults)$' \
+            -run '^Test(WriteHistoryOracle|AckFaultReplyProxy|AckFaultConcurrentJournal|AckFaultJournalErrorsReturnToOwner|CompoundScheduleAndBounds|CompoundRecoveryLatencySummary|AcknowledgedWritesSurviveLostReplyAndLeaderKill|AcknowledgedWritesFenceIsolatedLeader|AcknowledgedWritesSurviveCompoundFaults)$' \
             | tee ack-fault-results/tests.jsonl
           python3 - <<'PY'
           import json
@@ -52,6 +52,7 @@ jobs:
               "TestAckFaultConcurrentJournal",
               "TestAckFaultJournalErrorsReturnToOwner",
               "TestCompoundScheduleAndBounds",
+              "TestCompoundRecoveryLatencySummary",
               "TestAcknowledgedWritesSurviveLostReplyAndLeaderKill",
               "TestAcknowledgedWritesFenceIsolatedLeader",
               "TestAcknowledgedWritesSurviveCompoundFaults",
@@ -60,6 +61,18 @@ jobs:
           skipped = {e.get("Test") for e in events if e.get("Action") == "skip"}
           if not required <= passed or required & skipped:
               raise SystemExit(f"Missing/failed required tests: {required - passed}; skipped: {required & skipped}")
+          journal = Path("ack-fault-results/TestAcknowledgedWritesSurviveCompoundFaults.jsonl")
+          summary = {}
+          rounds = 0
+          for line in journal.read_text().splitlines():
+              event = json.loads(line)
+              if event["kind"] == "round_verified":
+                  rounds += 1
+              if event["kind"] == "recovery_latencies":
+                  summary = event["value"]
+          if rounds < 3 or any(summary.get(key, {}).get("samples") != rounds
+                              for key in ("heal_to_ack", "heal_to_full_isr_observed")):
+              raise SystemExit("Missing ACK or ISR recovery latency evidence")
           PY
       - name: Upload client histories and recovery evidence
         if: always()

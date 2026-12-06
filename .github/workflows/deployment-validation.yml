@@ -21,6 +21,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: azure/setup-helm@v5
+      - name: Test release artifact verification
+        run: python3 scripts/test-verify-release-candidate.py
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26.2'

@@ -53,6 +53,17 @@ func TestCompoundScheduleAndBounds(t *testing.T) {
 	require.Equal(t, 24*time.Hour, cfg.Duration)
 }
 
+func TestCompoundRecoveryLatencySummary(t *testing.T) {
+	require.Equal(t, recoveryLatencySummary{}, summarizeRecoveryLatencies(nil))
+	samples := make([]int64, 100)
+	for i := range samples {
+		samples[i] = int64(100 - i)
+	}
+	require.Equal(t, recoveryLatencySummary{Samples: 100, P50MS: 50, P95MS: 95, P99MS: 99, MaxMS: 100},
+		summarizeRecoveryLatencies(samples))
+	require.EqualValues(t, 100, samples[0], "reporting must preserve the original order")
+}
+
 // TestAckFaultConcurrentJournal detects missing, duplicate and interleaved events.
 func TestAckFaultConcurrentJournal(t *testing.T) {
 	journal := newAckFaultJournal(t)

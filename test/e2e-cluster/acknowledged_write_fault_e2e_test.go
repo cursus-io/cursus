@@ -182,9 +182,10 @@ func waitAckFaultStateWithin(t *testing.T, topic string, nodes []int, excluded s
 
 // verifyAckFaultRecovery requires sustained full ISR, checks every replica against
 // the write journal, and independently compares the public consumer's offsets and payloads.
-func verifyAckFaultRecovery(t *testing.T, ctx *ClusterTestContext, journal *ackFaultJournal) {
+func verifyAckFaultRecovery(t *testing.T, ctx *ClusterTestContext, journal *ackFaultJournal) time.Time {
 	t.Helper()
 	converged := waitAckFaultState(t, ctx.GetTopic(), []int{1, 2, 3}, "", 3)
+	convergedAt := time.Now()
 	journal.record("isr_converged", converged)
 	require.NoError(t, eventuallyStable(t, "stable ISR after acknowledged-write recovery", 3*time.Minute, 65*time.Second,
 		func() (bool, string, error) { return fullISRAndZeroUnderReplicated(ctx) }))
@@ -248,6 +249,7 @@ func verifyAckFaultRecovery(t *testing.T, ctx *ClusterTestContext, journal *ackF
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(leave, "OK"), leave)
 	captureAckFaultMetrics(t, journal, "after-readback")
+	return convergedAt
 }
 
 // Raw counter samples retain process start time. A restarted process is a new

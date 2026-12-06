@@ -124,3 +124,12 @@ one second per background attempt; backlog faults also add 64 identified records
 The fixed limits are 2,000 rounds and 300,000 attempts. Exceeding either fails.
 Duration-based campaigns use broker info logging; short runs retain debug logs.
 External journal events and recovery metrics are recorded in both modes.
+
+Each completed round records elapsed time from healing to the first observed
+ACK and to the first full-ISR observation after draining the writer. The last
+latency event reports nearest-rank p50, p95, p99, maximum, and sample count for
+both measurements. Full-ISR time includes the writer drain, while the subsequent
+stability interval and history readback are reported in total round time.
+Review the sample count with the percentile. Three rounds characterize a smoke
+test. Report read, hash, write, decode, and transfer work by broker process
+interval using the accompanying metric samples.

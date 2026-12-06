@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"runtime"
@@ -57,6 +58,29 @@ type compoundStep struct {
 	Fault          string `json:"fault"`
 	Peer           int    `json:"peer_index"`
 	QuorumHoldSecs int    `json:"quorum_hold_seconds"`
+}
+
+type recoveryLatencySummary struct {
+	Samples int   `json:"samples"`
+	P50MS   int64 `json:"p50_ms"`
+	P95MS   int64 `json:"p95_ms"`
+	P99MS   int64 `json:"p99_ms"`
+	MaxMS   int64 `json:"max_ms"`
+}
+
+func summarizeRecoveryLatencies(samples []int64) recoveryLatencySummary {
+	if len(samples) == 0 {
+		return recoveryLatencySummary{}
+	}
+	sorted := slices.Clone(samples)
+	slices.Sort(sorted)
+	percentile := func(p float64) int64 {
+		return sorted[int(math.Ceil(p*float64(len(sorted))))-1]
+	}
+	return recoveryLatencySummary{
+		Samples: len(sorted), P50MS: percentile(0.5), P95MS: percentile(0.95),
+		P99MS: percentile(0.99), MaxMS: sorted[len(sorted)-1],
+	}
 }
 
 // Every three rounds cover all faults. Seeded choices are reproducibility data,
@@ -144,6 +168,7 @@ func TestAcknowledgedWritesSurviveCompoundFaults(t *testing.T) {
 	started := time.Now()
 	steps := compoundSchedule(cfg.Seed, compoundRoundLimit)
 	rounds := 0
+	var resumeAckMS, fullISRMS []int64
 	for rounds < cfg.Rounds || time.Since(started) < cfg.Duration {
 		require.Less(t, rounds, len(steps), "campaign round bound reached before requested duration")
 		step := steps[rounds]
@@ -169,12 +194,23 @@ func TestAcknowledgedWritesSurviveCompoundFaults(t *testing.T) {
 		healed := time.Now()
 		afterFault := producer.acks.Load()
 		require.Eventually(t, func() bool { return producer.acks.Load() > afterFault }, 2*clusterReadyTimeout, 100*time.Millisecond, "background produce must resume after healing")
-		journal.record("post_heal_ack", map[string]any{"round": step.Round, "elapsed_ms": time.Since(healed).Milliseconds()})
+		ackMS := time.Since(healed).Milliseconds()
+		journal.record("post_heal_ack", map[string]any{"round": step.Round, "elapsed_ms": ackMS})
 		stop()
-		verifyAckFaultRecovery(t, ctx, journal)
+		converged := verifyAckFaultRecovery(t, ctx, journal)
+		isrMS := converged.Sub(healed).Milliseconds()
+		resumeAckMS = append(resumeAckMS, ackMS)
+		fullISRMS = append(fullISRMS, isrMS)
 		rounds++
-		journal.record("round_verified", map[string]any{"round": rounds, "fault_and_verification_ms": time.Since(faultStarted).Milliseconds(), "campaign_elapsed_ms": time.Since(started).Milliseconds(), "background_acknowledgements": producer.acks.Load()})
+		journal.record("round_verified", map[string]any{
+			"round": rounds, "fault_and_verification_ms": time.Since(faultStarted).Milliseconds(),
+			"campaign_elapsed_ms": time.Since(started).Milliseconds(), "background_acknowledgements": producer.acks.Load(),
+			"heal_to_ack_ms": ackMS, "heal_to_full_isr_observed_ms": isrMS,
+		})
 	}
+	journal.record("recovery_latencies", map[string]any{
+		"heal_to_ack": summarizeRecoveryLatencies(resumeAckMS), "heal_to_full_isr_observed": summarizeRecoveryLatencies(fullISRMS),
+	})
 	journal.record("campaign_complete", map[string]any{"seed": cfg.Seed, "rounds": rounds, "elapsed_ms": time.Since(started).Milliseconds(), "minimum_duration_ms": cfg.Duration.Milliseconds(), "attempts": len(journal.snapshotAttempts())})
 }
 
