@@ -65,6 +65,17 @@ type EventStore struct {
 	conn           net.Conn
 	requestTimeout time.Duration
 	client         *ConsumerClient
+
+	batchMu      sync.Mutex
+	batchID      string
+	batchClient  *ConsumerClient
+	pendingBatch *eventBatchDecision
+}
+
+// eventBatchDecision retains the original session while its outcome is unknown.
+type eventBatchDecision struct {
+	producer *TransactionalProducer
+	commit   bool
 }
 
 // NewEventStore creates an EventStore for the given topic.
@@ -361,6 +372,10 @@ func (es *EventStore) ReadStream(key string) (*StreamData, error) {
 
 // AppendBatch adds consecutive events to one aggregate and exposes them with
 // a single commit. expectedVersion is the version before the first event.
+// Batches on one store share a transaction ID and execute serially. An
+// unconfirmed decision must be resolved on its original session before the
+// store can initialize the next batch. After an unknown commit, callers can
+// reconcile the error's session and read the stream before retrying the write.
 func (es *EventStore) AppendBatch(key string, expectedVersion uint64, events []Event) error {
 	if len(events) == 0 {
 		return nil
@@ -368,23 +383,21 @@ func (es *EventStore) AppendBatch(key string, expectedVersion uint64, events []E
 	if uint64(len(events)) > ^uint64(0)-expectedVersion {
 		return fmt.Errorf("stream version exhausted")
 	}
-	client := es.client
-	if client == nil {
-		config := NewDefaultConsumerConfig()
-		config.BrokerAddrs = []string{es.bootstrapAddr}
-		config.RequestTimeoutMS = int(es.requestTimeout / time.Millisecond)
-		var err error
-		client, err = NewConsumerClient(config)
-		if err != nil {
+
+	es.batchMu.Lock()
+	defer es.batchMu.Unlock()
+
+	if pending := es.pendingBatch; pending != nil {
+		if err := es.finishBatch(*pending); err != nil && es.pendingBatch != nil {
 			return err
 		}
 	}
-	producer, err := client.NewTransactionalProducer("stream-batch-" + uuid.NewString())
+	producer, err := es.initBatch()
 	if err != nil {
 		return err
 	}
 	if err := producer.Begin(); err != nil {
-		return err
+		return errors.Join(err, es.finishBatch(eventBatchDecision{producer: producer}))
 	}
 	for i, event := range events {
 		sequence := uint64(i) + 1
@@ -393,10 +406,62 @@ func (es *EventStore) AppendBatch(key string, expectedVersion uint64, events []E
 			SchemaVersion: event.SchemaVersion, Metadata: event.Metadata,
 		})
 		if err != nil {
-			return errors.Join(err, producer.Abort())
+			return errors.Join(err, es.finishBatch(eventBatchDecision{producer: producer}))
 		}
 	}
-	return producer.commitWithRetry()
+	return es.finishBatch(eventBatchDecision{producer: producer, commit: true})
+}
+
+// initBatch runs with batchMu held. Cursus requires a new epoch for each
+// transaction, including the next transaction after a successful abort.
+func (es *EventStore) initBatch() (*TransactionalProducer, error) {
+	if es.batchClient == nil {
+		client := es.client
+		if client == nil {
+			config := NewDefaultConsumerConfig()
+			config.BrokerAddrs = []string{es.bootstrapAddr}
+			config.RequestTimeoutMS = int(es.requestTimeout / time.Millisecond)
+			var err error
+			client, err = NewConsumerClient(config)
+			if err != nil {
+				return nil, err
+			}
+		}
+		es.batchClient = client
+	}
+	if es.batchID == "" {
+		// Keep the identity even if the initial broker reply is lost.
+		es.batchID = "stream-batch-" + uuid.NewString()
+	}
+	return es.batchClient.NewTransactionalProducer(es.batchID)
+}
+
+// finishBatch runs with batchMu held. A commit attempt can only be retried
+// with the same decision and producer epoch.
+func (es *EventStore) finishBatch(decision eventBatchDecision) error {
+	var err error
+	if decision.commit {
+		err = decision.producer.commitWithRetry()
+	} else {
+		err = decision.producer.Abort()
+	}
+	if err == nil {
+		es.pendingBatch = nil
+		return nil
+	}
+	if decision.commit {
+		var brokerErr *BrokerError
+		if errors.As(err, &brokerErr) && strings.EqualFold(brokerErr.Code, "transaction_aborted") {
+			es.pendingBatch = nil
+			return brokerErr
+		}
+		var unknown *TransactionCommitUnknownError
+		if !errors.As(err, &unknown) {
+			err = &TransactionCommitUnknownError{Session: decision.producer.Session(), Cause: err}
+		}
+	}
+	es.pendingBatch = &decision
+	return err
 }
 
 func (es *EventStore) ReadStreamContext(ctx context.Context, key string) (*StreamData, error) {

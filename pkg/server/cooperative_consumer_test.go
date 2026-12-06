@@ -26,7 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func cooperativeWireFixture(t *testing.T, enabled bool) (*sdk.ConsumerConfig, *coordinator.Coordinator, *topic.TopicManager) {
+func cooperativeWireFixture(t *testing.T, enabled bool, configure ...func(*config.Config)) (*sdk.ConsumerConfig, *coordinator.Coordinator, *topic.TopicManager) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -42,6 +42,9 @@ func cooperativeWireFixture(t *testing.T, enabled bool) (*sdk.ConsumerConfig, *c
 	cfg.AdvertisedClientHost = "127.0.0.1"
 	cfg.ConsumerSessionTimeoutMS = 2000
 	cfg.ConsumerHeartbeatCheckMS = 100
+	for _, apply := range configure {
+		apply(cfg)
+	}
 	dm := disk.NewDiskManager(cfg)
 	sm := stream.NewStreamManager(100, time.Minute)
 	tm := topic.NewTopicManager(cfg, dm, sm)
