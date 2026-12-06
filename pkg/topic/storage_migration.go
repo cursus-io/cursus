@@ -172,6 +172,8 @@ func InspectStandaloneStorage(logDir string) (StorageInventory, error) {
 // ValidateStandaloneBackup verifies that an inventory has explicit metadata,
 // no discovered storage defects, and definitions that cover the persisted
 // partition layout. It does not open a broker or mutate storage.
+// A failed inspection returns a zero inventory. A completed inspection
+// always returns a non-nil Topics slice, even when backup validation fails.
 func ValidateStandaloneBackup(logDir string) (StorageInventory, error) {
 	inventory, err := InspectStandaloneStorage(logDir)
 	if err != nil {
