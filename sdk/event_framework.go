@@ -155,6 +155,11 @@ type StreamStore interface {
 	Append(string, uint64, *Event) (*AppendResult, error)
 }
 
+// BatchStreamStore atomically appends all events after the supplied version.
+type BatchStreamStore interface {
+	AppendBatch(key string, expectedVersion uint64, events []Event) error
+}
+
 // Aggregate is the event-sourced aggregate contract.
 type Aggregate interface {
 	ID() string
@@ -221,12 +226,17 @@ func (r *AggregateRepository) Save(aggregate Aggregate, events []EventEnvelope) 
 	if aggregate == nil {
 		return fmt.Errorf("aggregate is required")
 	}
-	if len(events) > 1 {
-		return fmt.Errorf("saving multiple events is not supported without atomic batch append")
+	if len(events) == 0 {
+		return nil
 	}
-	expected := aggregate.Version()
-	for _, event := range events {
-		expected++
+	baseVersion := aggregate.Version()
+	if uint64(len(events)) > ^uint64(0)-baseVersion {
+		return fmt.Errorf("stream version exhausted")
+	}
+	prepared := make([]EventEnvelope, 0, len(events))
+	batch := make([]Event, 0, len(events))
+	for i, event := range events {
+		expected := baseVersion + uint64(i) + 1
 		if event.AggregateType == "" {
 			event.AggregateType = aggregate.Type()
 		}
@@ -241,15 +251,29 @@ func (r *AggregateRepository) Save(aggregate Aggregate, events []EventEnvelope) 
 		if err != nil {
 			return fmt.Errorf("prepare %s v%d: %w", event.EventType, expected, err)
 		}
-		result, err := r.store.Append(aggregate.ID(), expected-1, wireEvent)
+		prepared = append(prepared, event)
+		batch = append(batch, *wireEvent)
+	}
+	if len(batch) == 1 {
+		result, err := r.store.Append(aggregate.ID(), baseVersion, &batch[0])
 		if err != nil {
 			return err
 		}
-		if result.Version != expected {
-			return fmt.Errorf("append returned version %d, want %d", result.Version, expected)
+		if result.Version != prepared[0].AggregateVersion {
+			return fmt.Errorf("append returned version %d, want %d", result.Version, prepared[0].AggregateVersion)
 		}
+	} else {
+		store, ok := r.store.(BatchStreamStore)
+		if !ok {
+			return fmt.Errorf("saving multiple events is not supported without atomic batch append")
+		}
+		if err := store.AppendBatch(aggregate.ID(), baseVersion, batch); err != nil {
+			return err
+		}
+	}
+	for _, event := range prepared {
 		if err := aggregate.Apply(event); err != nil {
-			return fmt.Errorf("apply saved %s v%d: %w", event.EventType, expected, err)
+			return fmt.Errorf("apply saved %s v%d: %w", event.EventType, event.AggregateVersion, err)
 		}
 	}
 	return nil

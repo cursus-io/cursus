@@ -32,6 +32,7 @@ func cooperativeWireFixture(t *testing.T, enabled bool) (*sdk.ConsumerConfig, *c
 	require.NoError(t, err)
 	cfg := config.DefaultConfig()
 	cfg.LogDir = t.TempDir()
+	cfg.DiskMinFreePercent = 0.1
 	cfg.ConsumerCooperativeEnabled = enabled
 	cfg.MinInSyncReplicas = 1
 	cfg.LingerMS = 1

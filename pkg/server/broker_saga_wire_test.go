@@ -15,6 +15,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestEventStoreAtomicBatchThroughWire(t *testing.T) {
+	cfg, _, topics := cooperativeWireFixture(t, false)
+	require.NoError(t, topics.CreateTopic("events", 1, true, true))
+	store := sdk.NewEventStore(cfg.BrokerAddrs[0], "events", "batch-test")
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	events := []sdk.Event{{Type: "open", Payload: "first"}, {Type: "close", Payload: "second"}}
+	require.NoError(t, store.AppendBatch("order-1", 0, events))
+	stream, err := store.ReadStream("order-1")
+	require.NoError(t, err)
+	require.Len(t, stream.Events, 2)
+	require.EqualValues(t, 1, stream.Events[0].Version)
+	require.EqualValues(t, 2, stream.Events[1].Version)
+
+	events[1].Payload = ""
+	require.Error(t, store.AppendBatch("order-1", 2, events))
+	stream, err = store.ReadStream("order-1")
+	require.NoError(t, err)
+	require.Len(t, stream.Events, 2, "the first staged event must be invisible after abort")
+}
+
 func TestBrokerSagaPartitionedWirePreservesRunOrderOnRetry(t *testing.T) {
 	cfg, coordinator, topics := cooperativeWireFixture(t, false)
 	client, err := sdk.NewConsumerClient(cfg)

@@ -23,6 +23,22 @@ type ProducerSession struct {
 	Epoch           int64
 }
 
+// TransactionCommitUnknownError preserves the authority required to reconcile
+// a commit or retry it with ConsumerClient.EndTransaction.
+type TransactionCommitUnknownError struct {
+	Session ProducerSession
+	Cause   error
+}
+
+func (e *TransactionCommitUnknownError) Error() string { return e.Unwrap().Error() }
+
+func (e *TransactionCommitUnknownError) Unwrap() error {
+	return &RequestOutcomeUnknownError{
+		Operation: fmt.Sprintf("transaction commit id=%s epoch=%d", e.Session.TransactionalID, e.Session.Epoch),
+		Cause:     e.Cause,
+	}
+}
+
 type TransactionStatusInfo struct {
 	TransactionalID string
 	Mode            string
@@ -114,6 +130,22 @@ func (p *TransactionalProducer) Commit() error {
 		return err
 	}
 	p.needsReinitialization = true
+	return nil
+}
+
+// commitWithRetry preserves the session and decision when the response is lost.
+func (p *TransactionalProducer) commitWithRetry() error {
+	err := p.Commit()
+	if err == nil {
+		return nil
+	}
+	var brokerErr *BrokerError
+	if errors.As(err, &brokerErr) && !brokerErr.Retryable {
+		return err
+	}
+	if err := p.Commit(); err != nil {
+		return &TransactionCommitUnknownError{Session: p.Session(), Cause: err}
+	}
 	return nil
 }
 
