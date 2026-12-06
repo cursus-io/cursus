@@ -130,11 +130,12 @@ type Config struct {
 	StaticConsumerGroups             []ConsumerGroupConfig `yaml:"static_consumer_groups" json:"static_consumer_groups"`
 
 	// network
-	MaxClientConnections    int   `yaml:"max_client_connections" json:"max.client.connections"`
-	MaxInflightRequests     int   `yaml:"max_inflight_requests" json:"max.inflight.requests"`
-	MaxInflightRequestBytes int64 `yaml:"max_inflight_request_bytes" json:"max.inflight.request.bytes"`
-	ClientIdleTimeoutMS     int   `yaml:"client_idle_timeout_ms" json:"client.idle.timeout.ms"`
-	ClientRequestTimeoutMS  int   `yaml:"client_request_timeout_ms" json:"client.request.timeout.ms"`
+	MaxClientConnections    int                  `yaml:"max_client_connections" json:"max.client.connections"`
+	MaxInflightRequests     int                  `yaml:"max_inflight_requests" json:"max.inflight.requests"`
+	PrincipalQuota          PrincipalQuotaConfig `yaml:"principal_quota" json:"principal_quota,omitzero"`
+	MaxInflightRequestBytes int64                `yaml:"max_inflight_request_bytes" json:"max.inflight.request.bytes"`
+	ClientIdleTimeoutMS     int                  `yaml:"client_idle_timeout_ms" json:"client.idle.timeout.ms"`
+	ClientRequestTimeoutMS  int                  `yaml:"client_request_timeout_ms" json:"client.request.timeout.ms"`
 	// ObservationGRPCPort enables a loopback-only, read-only gRPC adapter. A
 	// zero value leaves the listener disabled.
 	ObservationGRPCPort      int    `yaml:"observation_grpc_port" json:"observation.grpc.port"`
@@ -589,6 +590,9 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.loadRecoveryEnvironment(); err != nil {
+		return nil, err
+	}
+	if err := cfg.PrincipalQuota.loadEnvironment(); err != nil {
 		return nil, err
 	}
 	cfg.Normalize()

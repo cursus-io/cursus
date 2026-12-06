@@ -1,9 +1,14 @@
 package controller
 
 import (
+	"bytes"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/cursus-io/cursus/pkg/config"
+	"github.com/cursus-io/cursus/pkg/metrics"
 )
 
 type principalQuotaLimits struct {
@@ -38,6 +43,48 @@ func newPrincipalQuotas(limits principalQuotaLimits, principals []string) *princ
 		q.principal[principal] = &principalQuotaBucket{}
 	}
 	return q
+}
+
+func principalQuotasFromConfig(cfg *config.Config) *principalQuotas {
+	if cfg == nil || cfg.PrincipalQuota == (config.PrincipalQuotaConfig{}) {
+		return nil
+	}
+	principals := make([]string, 0, len(cfg.SASLUsers))
+	if cfg.EnableSASL {
+		for _, user := range cfg.SASLUsers {
+			principals = append(principals, user.Principal)
+		}
+	}
+	return newPrincipalQuotas(principalQuotaLimits{
+		requestsPerSecond: cfg.PrincipalQuota.RequestsPerSecond,
+		bytesPerSecond:    cfg.PrincipalQuota.BytesPerSecond,
+		inflight:          cfg.PrincipalQuota.MaxInflight,
+	}, principals)
+}
+
+// AcquireClientRequestQuota charges the decoded payload before command dispatch.
+func (ch *CommandHandler) AcquireClientRequestQuota(data []byte, isBatch bool, ctx *ClientContext) (func(), string) {
+	if ch.principalQuotas == nil || (ctx != nil && ctx.Internal) {
+		return nil, ""
+	}
+	principal := principalFromContext(ctx)
+	if !isBatch {
+		// The existing argument parser treats everything after message= as
+		// payload. Avoid scanning or copying it as part of authentication.
+		header, _, _ := bytes.Cut(data, []byte("message="))
+		if bytes.Contains(header, []byte("principal=")) {
+			input := decodeCommandInput(string(header))
+			candidate := strings.TrimSpace(input.Args["principal"])
+			token := input.Args["auth_token"]
+			if input.Name == "AUTH" {
+				token = input.Args["token"]
+			}
+			if candidate != "" && token != "" && ch.validateSASLToken(candidate, token) {
+				principal = candidate
+			}
+		}
+	}
+	return ch.principalQuotas.acquire(principal, len(data), time.Now())
 }
 
 func (q *principalQuotas) acquire(principal string, requestBytes int, now time.Time) (func(), string) {
@@ -97,5 +144,9 @@ func (b *principalQuotaBucket) refill(limits principalQuotaLimits, now time.Time
 }
 
 func quotaResponse(limit string, retryable bool) string {
-	return fmt.Sprintf("ERROR: principal_quota_exceeded limit=%s retryable=%t", limit, retryable)
+	metrics.RequestAdmissionRejections.WithLabelValues("principal_" + limit).Inc()
+	if retryable {
+		return fmt.Sprintf("ERROR: principal_quota_exceeded limit=%s retryable=true class=availability", limit)
+	}
+	return fmt.Sprintf("ERROR: principal_quota_exceeded limit=%s retryable=false class=validation", limit)
 }
