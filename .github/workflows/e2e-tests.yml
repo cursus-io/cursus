@@ -24,11 +24,8 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: true
-      - name: Reserve fault fixture ports across broker restarts
-        run: |
-          # The internal-wire host ports overlap Linux's ephemeral range.
-          existing=$(sysctl -n net.ipv4.ip_local_reserved_ports)
-          sudo sysctl -w "net.ipv4.ip_local_reserved_ports=${existing:+$existing,}42001-42003"
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py 23000
       - name: Verify acknowledged writes across individual and compound faults
         env:
           RUN_E2E_ACK_FAULTS: "1"
@@ -83,11 +80,8 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: true
-      - name: Reserve fault fixture ports across broker restarts
-        run: |
-          # The internal-wire host ports overlap Linux's ephemeral range.
-          existing=$(sysctl -n net.ipv4.ip_local_reserved_ports)
-          sudo sysctl -w "net.ipv4.ip_local_reserved_ports=${existing:+$existing,}42001-42003"
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py 23000
       - name: Verify storage operations and gated fault hooks
         run: |
           go test -race -tags=e2e_faults -count=1 ./internal/faultpoint ./pkg/disk \
@@ -270,6 +264,8 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: false
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py 40000
       - name: Run committed consumer cleanup convergence E2E
         env:
           RUN_E2E_CHAOS: "1"
@@ -291,6 +287,8 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: false
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py 40000
       - name: Run cleanup failover, snapshot and re-registration recovery
         env:
           RUN_E2E_CLEANUP_RECOVERY: "1"
@@ -318,6 +316,8 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: false
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py 40000
       - name: Run committed cleanup acknowledgement and read faults
         env:
           RUN_E2E_CLEANUP_INJECTION: "1"
@@ -336,6 +336,8 @@ jobs:
     if: contains(fromJSON(inputs.jobs), 'consumer-cleanup-contract-evidence')
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CURSUS_CLEANUP_PORT_OFFSET: "33000"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -344,15 +346,15 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: false
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py "$CURSUS_CLEANUP_PORT_OFFSET"
       - name: Verify invalid evidence and subscription rejection
         env:
           RUN_E2E_CLEANUP_REJECTION: "1"
-          CURSUS_CLEANUP_PORT_OFFSET: "33000"
         run: go test -v -count=1 -timeout 20m ./test/e2e-cluster -run '^(TestConsumerCleanupRejectsInvalidEvidenceOnThreeBrokers|TestTopicLifecycleRejectsSubscriptionsOnThreeBrokers)$'
       - name: Measure complete live truncate recovery with foreground traffic
         env:
           RUN_E2E_CLEANUP_PROFILE: "1"
-          CURSUS_CLEANUP_PORT_OFFSET: "33000"
           CURSUS_CLEANUP_PROFILE_OUTPUT: ${{ runner.temp }}/cleanup-profile.json
         run: go test -v -count=1 -timeout 15m ./test/e2e-cluster -run '^TestTruncateRecoveryCostWithForegroundTraffic$'
       - name: Summarize recovery counters
@@ -367,7 +369,6 @@ jobs:
       - name: Verify departed-member reservation protects lifecycle during recovery
         env:
           RUN_E2E_CHAOS: "1"
-          CURSUS_CLEANUP_PORT_OFFSET: "33000"
         run: go test -v -count=1 -timeout 15m ./test/e2e-cluster -run '^TestPreparedOffsetsRecoverAfterMemberDepartureAndCoordinatorFailure$'
 
   raft-snapshot-restore:
@@ -501,6 +502,8 @@ jobs:
     if: contains(fromJSON(inputs.jobs), 'consumer-history-recovery')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CURSUS_CLEANUP_PORT_OFFSET: "31000"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -509,10 +512,11 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: false
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py "$CURSUS_CLEANUP_PORT_OFFSET"
       - name: Verify certified history removal and cache-miss recovery
         env:
           RUN_E2E_CONSUMER_HISTORY: "1"
-          CURSUS_CLEANUP_PORT_OFFSET: "31000"
         run: |
           go test -v -count=1 -timeout 25m ./test/e2e-cluster \
             -run '^TestConsumerHistoryCompactionRecovery$'
@@ -520,13 +524,15 @@ jobs:
         if: always()
         working-directory: test/e2e-cluster
         run: |
-          docker compose -p cursus-truncate-31000-e2e \
+          docker compose -p "cursus-truncate-$CURSUS_CLEANUP_PORT_OFFSET-e2e" \
             -f docker-compose.yml -f docker-compose.consumer-history.yml down -v --remove-orphans
 
   consumer-history-scaling:
     if: contains(fromJSON(inputs.jobs), 'consumer-history-scaling')
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CURSUS_CLEANUP_PORT_OFFSET: "34000"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -535,17 +541,11 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: false
-      - name: Reserve history fixture ports across broker restarts
-        run: |
-          # Offset 34000 places these listeners inside Linux's ephemeral range.
-          # Keep client connections from claiming a stopped broker's host ports.
-          ports=42000-42002,43001-43003,43081-43083,43101-43103,53001-53003
-          existing=$(sysctl -n net.ipv4.ip_local_reserved_ports)
-          sudo sysctl -w "net.ipv4.ip_local_reserved_ports=${existing:+$existing,}$ports"
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py "$CURSUS_CLEANUP_PORT_OFFSET"
       - name: Measure fixed-group history scaling and cache-miss recovery
         env:
           RUN_E2E_CONSUMER_HISTORY_MEASURE: "1"
-          CURSUS_CLEANUP_PORT_OFFSET: "34000"
           CURSUS_HISTORY_MEASURE_OUTPUT: ${{ runner.temp }}/history-whole-broker.jsonl
         run: go test -v -count=1 -timeout 40m ./test/e2e-cluster -run '^TestConsumerHistoryWholeBrokerLadder$'
       - name: Summarize all available measurement rows
@@ -565,7 +565,7 @@ jobs:
         if: always()
         working-directory: test/e2e-cluster
         run: |
-          docker compose -p cursus-truncate-34000-e2e \
+          docker compose -p "cursus-truncate-$CURSUS_CLEANUP_PORT_OFFSET-e2e" \
             -f docker-compose.yml -f docker-compose.consumer-history.yml \
             -f docker-compose.history-measure.yml down -v --remove-orphans
 
@@ -573,6 +573,8 @@ jobs:
     if: contains(fromJSON(inputs.jobs), 'consumer-history-replay-crash')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CURSUS_CLEANUP_PORT_OFFSET: "32000"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -581,6 +583,8 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: false
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py "$CURSUS_CLEANUP_PORT_OFFSET"
       - name: Verify fault accounting and repeated source reads
         run: |
           python3 -m py_compile test/e2e-cluster/history_measure.py test/e2e-cluster/summarize_history_measure.py
@@ -590,7 +594,6 @@ jobs:
       - name: Account for every interrupted replay process
         env:
           RUN_E2E_CONSUMER_HISTORY_REPLAY_CRASH: "1"
-          CURSUS_CLEANUP_PORT_OFFSET: "32000"
           CURSUS_HISTORY_REPLAY_CRASH_OUTPUT: ${{ runner.temp }}/history-replay-crash.jsonl
         run: go test -v -count=1 -timeout 25m ./test/e2e-cluster -run '^TestConsumerHistoryReplayCrashResources$'
       - name: Preserve replay process measurements
@@ -604,7 +607,7 @@ jobs:
         if: always()
         working-directory: test/e2e-cluster
         run: |
-          docker compose -p cursus-truncate-32000-e2e \
+          docker compose -p "cursus-truncate-$CURSUS_CLEANUP_PORT_OFFSET-e2e" \
             -f docker-compose.yml -f docker-compose.consumer-history.yml \
             -f docker-compose.history-measure.yml -f docker-compose.history-replay-crash.yml \
             down -v --remove-orphans
@@ -670,6 +673,9 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: true
+      - name: Reserve Docker fixture ports before E2E traffic
+        # Reserve both cooperative fixtures before either test opens client connections.
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py 24000 24100
       - name: Verify cooperative broker and Go client fault recovery
         env:
           RUN_E2E_COOPERATIVE: "1"
@@ -699,10 +705,8 @@ jobs:
         with:
           go-version: '1.26.2'
           cache: true
-      - name: Reserve fault fixture ports across member replacement
-        run: |
-          existing=$(sysctl -n net.ipv4.ip_local_reserved_ports)
-          sudo sysctl -w "net.ipv4.ip_local_reserved_ports=${existing:+$existing,}42001-42003"
+      - name: Reserve Docker fixture ports before E2E traffic
+        run: python3 test/e2e-cluster/reserve_fixture_ports.py 23000
       - name: Prepare the fixed upgrade source and candidate image
         run: |
           set -euo pipefail
