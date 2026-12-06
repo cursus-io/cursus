@@ -129,7 +129,7 @@ func (r *BrokerSagaRuntime) takeDeadline(input BrokerSagaInput, state *SagaState
 		return SagaDeadline{}, false, nil
 	}
 	if deadline.DueAt.After(r.now()) {
-		return SagaDeadline{}, false, fmt.Errorf("Saga deadline %q is not due", signal.ID)
+		return SagaDeadline{}, false, fmt.Errorf("saga deadline %q is not due", signal.ID)
 	}
 	state.CancelDeadline(signal.ID)
 	return deadline, true, nil
