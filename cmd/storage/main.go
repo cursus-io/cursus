@@ -38,11 +38,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if *logDir == "" || flags.NArg() != 0 {
 			return usageError(stderr, "--log-dir is required and positional arguments are not accepted")
 		}
-		inventory, err := topic.InspectStandaloneStorage(*logDir)
-		if err != nil {
-			return operationError(stderr, err)
+		inventory, validationErr := topic.ValidateStandaloneBackup(*logDir)
+		if inventory.Topics == nil {
+			return operationError(stderr, validationErr)
 		}
-		_, validationErr := topic.ValidateStandaloneBackup(*logDir)
 		journal, journalErr := transaction.InspectJournal(filepath.Join(*logDir, "__transaction_state.journal"))
 		journalManifest, manifestErr := transaction.InspectJournalManifest(filepath.Join(*logDir, "__transaction_state.journal"), journal)
 		if manifestErr == nil && !journalManifest.Present && len(inventory.Topics) > 0 {

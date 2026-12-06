@@ -43,6 +43,17 @@ func TestRunBackupValidateRequiresManifest(t *testing.T) {
 	require.Contains(t, stderr.String(), "no topic metadata manifest is present")
 }
 
+func TestRunBackupValidateInspectionErrorProducesNoInventory(t *testing.T) {
+	root := t.TempDir()
+	manifest := filepath.Join(root, "__topic_metadata.json")
+	require.NoError(t, os.WriteFile(manifest, []byte("invalid"), 0o600))
+
+	var stdout, stderr bytes.Buffer
+	require.Equal(t, 1, run([]string{"backup", "validate", "--log-dir", root}, &stdout, &stderr))
+	require.Empty(t, stdout.String())
+	require.Contains(t, stderr.String(), "decode topic metadata")
+}
+
 func TestRunBackupValidateIsReadOnly(t *testing.T) {
 	root := t.TempDir()
 	manifest := filepath.Join(root, "__topic_metadata.json")
