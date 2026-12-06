@@ -177,8 +177,11 @@ func newAckFaultClusterMode(t *testing.T, topic string, hooks bool) *ClusterTest
 
 // newAckFaultClusterSource optionally builds the initial brokers from an archived
 // source tree, keeping configuration and the public test client on the candidate.
-func newAckFaultClusterSource(t *testing.T, topic string, hooks bool, source string) *ClusterTestContext {
+func newAckFaultClusterSource(t *testing.T, topic string, hooks bool, source string, domains ...string) *ClusterTestContext {
 	t.Helper()
+	if len(domains) != 0 {
+		require.Len(t, domains, 3)
+	}
 	require.Empty(t, os.Getenv("CURSUS_CLEANUP_PORT_OFFSET"), "cleanup fixture overrides cannot be combined")
 	t.Setenv("CURSUS_E2E_PORT_SHIFT", strconv.Itoa(ackFaultPortShift))
 	root, err := filepath.Abs("../..")
@@ -223,6 +226,11 @@ func newAckFaultClusterSource(t *testing.T, topic string, hooks bool, source str
 			"container_name: "+ackFaultContainer(node)+"\n    cap_add: [NET_ADMIN]")
 		text = strings.ReplaceAll(text, fmt.Sprintf("ADVERTISED_BROKER_PORT=%d", 9000+node),
 			fmt.Sprintf("ADVERTISED_BROKER_PORT=%d", brokerPort(node)))
+		if len(domains) != 0 {
+			host := fmt.Sprintf("ADVERTISED_HOST=broker-%d", node)
+			text = strings.Replace(text, host, host+"\n      - BROKER_FAILURE_DOMAIN="+domains[node-1]+
+				"\n      - FAILURE_DOMAIN_PLACEMENT_ENABLED=true", 1)
+		}
 		for _, port := range []int{9000 + node, 7999 + node, 9080 + node, 9100 + node} {
 			text = strings.ReplaceAll(text, fmt.Sprintf(`"%d:`, port), fmt.Sprintf(`"127.0.0.1:%d:`, port+ackFaultPortShift))
 		}
@@ -294,6 +302,17 @@ func newAckFaultClusterSource(t *testing.T, topic string, hooks bool, source str
 			_ = file.Close()
 		}
 	})
+	if len(domains) != 0 {
+		require.Eventually(t, func() bool {
+			for _, addr := range ctx.GetBrokerAddrs() {
+				status, err := readFailureDomainStatus(addr)
+				if err != nil || !status.Active {
+					return false
+				}
+			}
+			return true
+		}, clusterReadyTimeout, time.Second, "all brokers must observe placement activation before topic creation")
+	}
 	ctx.WhenCluster().CreateTopic().WaitForTopicMetadata()
 	waitForStableFullISRAndZeroUnderReplicated(t, ctx, "ack fault fixture")
 	return ctx
