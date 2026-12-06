@@ -19,7 +19,7 @@ func lifecycleTopicName(input commandInput) string {
 		return topicName
 	}
 	switch input.Name {
-	case "REPLICATE_MESSAGE", "REPLICATE_COMMIT_EVIDENCE":
+	case "REPLICATE_MESSAGE", "REPLICATE_COMMIT_EVIDENCE", "PARTITION_LOCAL_READMIT":
 		var command types.MessageCommand
 		if json.Unmarshal([]byte(commandPayload(input.Raw)), &command) == nil {
 			return command.Topic

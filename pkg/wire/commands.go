@@ -73,6 +73,7 @@ const (
 	CommandBootstrapRelease
 	CommandTruncateInstance
 	CommandReplicateCommitEvidence
+	CommandPartitionLocalReadmit
 )
 
 var commandNames = [...]string{
@@ -116,6 +117,7 @@ var commandNames = [...]string{
 	CommandStreamVersion:           "STREAM_VERSION",
 	CommandReplicateMessage:        "REPLICATE_MESSAGE",
 	CommandReplicateCommitEvidence: "REPLICATE_COMMIT_EVIDENCE",
+	CommandPartitionLocalReadmit:   "PARTITION_LOCAL_READMIT",
 	CommandReplicateSnapshot:       "REPLICATE_SNAPSHOT",
 	CommandListSnapshots:           "LIST_SNAPSHOTS",
 	CommandFetchSnapshot:           "FETCH_SNAPSHOT",

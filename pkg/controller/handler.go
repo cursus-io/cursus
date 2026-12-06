@@ -55,6 +55,7 @@ type CommandHandler struct {
 	partitionWriteLocks        sync.Map // map[string]*contextMutex
 	partitionPreparedEpochs    sync.Map // map[string]partitionLeadershipFence
 	verifiedPartitionCommits   sync.Map
+	pendingISRReadmissions     sync.Map
 	replication                *partitionReplicationCoordinator
 	bootstrapMu                sync.Mutex
 	recoveryBudget             *recovery.Budget
@@ -280,6 +281,7 @@ func NewCommandHandler(
 		{prefix: "FIND_COORDINATOR ", exact: false, helpOrder: 33, permissions: []string{PermissionGroup}, handler: func(cmd string, ctx *ClientContext) string { return ch.handleFindCoordinator(cmd) }},
 		{prefix: "REPLICATE_MESSAGE ", exact: false, internal: true, handler: func(cmd string, ctx *ClientContext) string { return ch.handleReplicateMessage(cmd) }},
 		{prefix: "REPLICATE_COMMIT_EVIDENCE ", internal: true, handler: ch.handleReplicateCommitEvidence},
+		{prefix: "PARTITION_LOCAL_READMIT ", internal: true, handler: ch.handlePartitionLocalReadmission},
 		{prefix: "REPLICATE_SNAPSHOT ", exact: false, internal: true, handler: func(cmd string, ctx *ClientContext) string { return ch.handleReplicateSnapshot(cmd) }},
 		{prefix: "LIST_SNAPSHOTS ", exact: false, internal: true, handler: func(cmd string, ctx *ClientContext) string {
 			return ch.handleBudgetedSnapshotRead(ctx.RequestContext(), cmd, ch.handleListSnapshots)

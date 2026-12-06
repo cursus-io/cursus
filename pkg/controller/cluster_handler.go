@@ -897,6 +897,9 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 	if fsmRef == nil {
 		return fail(fmt.Errorf("cluster metadata unavailable"))
 	}
+	if err := ch.settlePartitionReadmission(ctx, topicName, partitionID); err != nil {
+		return fail(err)
+	}
 	metadata := fsmRef.GetPartitionMetadata(fmt.Sprintf("%s-%d", topicName, partitionID))
 	if metadata == nil {
 		return fail(fmt.Errorf("partition metadata not found"))

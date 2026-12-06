@@ -111,6 +111,7 @@ func (sd *serviceDiscovery) LocalRegistrationPayload() ([]byte, error) {
 		ConsumerRoutingReady:         ready,
 		PartitionCommitEvidence:      sd.fsm != nil && sd.fsm.HasPartitionCommitStore(),
 		PartitionLocalCommit:         sd.fsm != nil && sd.fsm.PartitionLocalCommitReady(),
+		PartitionLocalReadmission:    sd.fsm != nil && sd.fsm.PartitionLocalCommitReady(),
 	}
 	return json.Marshal(broker)
 }

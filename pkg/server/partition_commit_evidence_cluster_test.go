@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/cluster"
 	clusterclient "github.com/cursus-io/cursus/pkg/cluster/client"
 	clustercontroller "github.com/cursus-io/cursus/pkg/cluster/controller"
 	"github.com/cursus-io/cursus/pkg/cluster/replication"
@@ -53,6 +55,9 @@ func startCommitEvidenceTestNode(t *testing.T, cfg *config.Config, id string) *c
 	cc := clustercontroller.NewClusterController(ctx, cfg, raft, discovery, id, addr)
 	handler := controller.NewCommandHandler(tm, cfg, nil, nil, cc)
 	cc.SetLocalProcessor(handler)
+	discoveryServer := cluster.NewSecureClusterServer(discovery, cfg.InternalAuthToken, nil)
+	_, err = discoveryServer.Start(fmt.Sprintf("%s:%d", cfg.AdvertisedHost, cfg.DiscoveryPort))
+	require.NoError(t, err)
 	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", cfg.AdvertisedHost, cfg.InternalBrokerPort))
 	require.NoError(t, err)
 	var workers sync.WaitGroup
@@ -72,9 +77,10 @@ func startCommitEvidenceTestNode(t *testing.T, cfg *config.Config, id string) *c
 	stop := func() error {
 		once.Do(func() {
 			cancel()
+			cc.StopReplicaCatchup()
 			_ = listener.Close()
 			workers.Wait()
-			stopErr = errors.Join(handler.Close(), raft.Shutdown())
+			stopErr = errors.Join(discoveryServer.Close(), handler.Close(), raft.Shutdown())
 			tm.Stop()
 			stopErr = errors.Join(stopErr, dm.Shutdown())
 		})
@@ -100,6 +106,7 @@ func registerCommitEvidenceTestNode(t *testing.T, leader *commitEvidenceTestNode
 	var info fsm.BrokerInfo
 	require.NoError(t, json.Unmarshal(payload, &info))
 	require.True(t, info.PartitionCommitEvidence)
+	require.True(t, info.PartitionLocalReadmission)
 	info.RecoveryProtocol = fsm.RecoveryProtocolVersionCurrent
 	payload, err = json.Marshal(info)
 	require.NoError(t, err)
@@ -170,6 +177,7 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	const name = "receipt-events"
 	const numRecords = 8
 	commandPort := reserveCommitEvidencePort(t, "127.0.0.21")
+	discoveryPort := reserveCommitEvidencePort(t, "127.0.0.21")
 	nodes := make([]*commitEvidenceTestNode, 3)
 	for index := range nodes {
 		cfg := config.DefaultConfig()
@@ -178,12 +186,13 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 		cfg.RaftPort = reserveCommitEvidencePort(t, "127.0.0.1")
 		cfg.BrokerPort = commandPort
 		cfg.InternalBrokerPort = commandPort
+		cfg.DiscoveryPort = discoveryPort
 		cfg.InternalAuthToken = "commit-evidence-test-token"
 		cfg.EnabledDistribution = true
 		cfg.FlushSyncOnAck = syncData
 		cfg.PartitionLocalCommits = true
 		cfg.DiskMinFreeBytes = 1
-		cfg.DiskMinFreePercent = 0.01
+		cfg.DiskMinFreePercent = 0.001
 		cfg.IndexSize = 1 << 20
 		cfg.BootstrapCluster, cfg.BootstrapSoleVoter = index == 0, index == 0
 		nodes[index] = startCommitEvidenceTestNode(t, cfg, fmt.Sprintf("receipt-broker-%d", index))
@@ -371,11 +380,88 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	browseCommitEvidenceTestNode(t, recovered, name, numRecords+2)
 	publish(recovered, numRecords+2, survivors...)
 	browseCommitEvidenceTestNode(t, recovered, name, numRecords+3)
-	for _, node := range survivors {
+	returning := startCommitEvidenceTestNode(t, restarted.config, restarted.id)
+	registerCommitEvidenceTestNode(t, metadataLeader, returning)
+	live := append(survivors, returning)
+	awaitCommitEvidenceRegistrations(t, live)
+	before, _ := recovered.raft.GetFSM().GetLeaderElectionState(name, 0)
+	require.NotNil(t, before)
+	require.NotContains(t, before.ISR, returning.id)
+
+	claim := fsm.PartitionLocalReadmission{
+		Topic: name, HWM: numRecords + 3, Generation: fsm.PartitionCommitGeneration(before),
+		Target: partitioncommit.Replica{ID: returning.id, Incarnation: restarted.handler.Cluster.BrokerIncarnationID()},
+	}
+	submitClaim := func() string {
+		payload, err := json.Marshal(claim)
+		require.NoError(t, err)
+		return recovered.handler.HandleCommand("PARTITION_LOCAL_READMIT internal_token="+recovered.config.InternalAuthToken+" payload="+string(payload),
+			controller.NewInternalClientContext("", 0))
+	}
+	require.Contains(t, submitClaim(), "partition_readmission_failed", "the old process cannot rejoin")
+	claim.Target.Incarnation = returning.handler.Cluster.BrokerIncarnationID()
+	claim.HWM--
+	require.Contains(t, submitClaim(), "boundary changed", "the old catch-up cut cannot change the ISR")
+	afterRejected, _ := recovered.raft.GetFSM().GetLeaderElectionState(name, 0)
+	require.Equal(t, before.ISRRevision, afterRejected.ISRRevision)
+
+	fetcher := &countedReadmissionFetch{client: clusterclient.NewSecureTCPClusterClient(returning.config.InternalAuthToken, nil)}
+	returning.handler.Cluster.StartReplicaCatchupVerified(t.Context(), fetcher, returning.handler.ApplyReplicaCatchupVerified)
+	require.Eventually(t, func() bool {
+		for _, node := range live {
+			for _, peer := range live {
+				node.raft.GetISRManager().UpdateHeartbeat(peer.id)
+			}
+			meta, _ := node.raft.GetFSM().GetLeaderElectionState(name, 0)
+			if meta == nil || meta.ISRRevision <= before.ISRRevision || len(meta.ISR) != 3 {
+				return false
+			}
+		}
+		return true
+	}, 14*time.Second, 25*time.Millisecond)
+	receipt, err := returning.raft.GetFSM().ReadLocalCommitEvidence(key)
+	require.NoError(t, err)
+	require.Equal(t, uint64(numRecords+3), receipt.Boundary.End)
+	require.Equal(t, int64(2), fetcher.records.Load(), "recovery transfers only records ACKed while the broker was offline")
+	require.Positive(t, fetcher.bytes.Load())
+
+	response = metadataLeader.handler.HandleCommand("ELECT_LEADER topic="+name+" partition=0 broker="+returning.id, controller.NewClientContext("", 0))
+	require.True(t, strings.HasPrefix(response, "OK"), response)
+	require.Eventually(t, func() bool {
+		for _, node := range live {
+			meta, _ := node.raft.GetFSM().GetLeaderElectionState(name, 0)
+			if meta == nil || meta.Leader != returning.id {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 25*time.Millisecond)
+	browseCommitEvidenceTestNode(t, returning, name, numRecords+3)
+	publish(returning, numRecords+3, live...)
+	browseCommitEvidenceTestNode(t, returning, name, numRecords+4)
+	for _, node := range live {
 		require.NoError(t, node.stop())
 		assertPartitionLocalRaftLog(t, node.config.LogDir, name)
 	}
-	t.Logf("verified %d acknowledged offsets and payloads after restart, promotion, automatic failover and quorum restart without Raft batch commits", numRecords+3)
+	t.Logf("verified %d ACKed offsets and payloads after restart, ISR readmission and promotion with no Raft batch commits; recovery copied %d records in %d encoded bytes",
+		numRecords+4, fetcher.records.Load(), fetcher.bytes.Load())
+}
+
+type countedReadmissionFetch struct {
+	client  *clusterclient.TCPClusterClient
+	records atomic.Int64
+	bytes   atomic.Int64
+}
+
+func (f *countedReadmissionFetch) FetchReplicaCatchup(ctx context.Context, addr string, port int, request fsm.ReplicaCatchupRequest) (fsm.ReplicaCatchupBatch, error) {
+	batch, err := f.client.FetchReplicaCatchup(ctx, addr, port, request)
+	if err == nil {
+		f.records.Add(int64(len(batch.Messages)))
+		if data, encodeErr := json.Marshal(batch); encodeErr == nil {
+			f.bytes.Add(int64(len(data)))
+		}
+	}
+	return batch, err
 }
 
 func assertPartitionLocalRaftLog(t *testing.T, logDir, topicName string) {
@@ -388,12 +474,12 @@ func assertPartitionLocalRaftLog(t *testing.T, logDir, topicName string) {
 	require.Equal(t, uint64(1), first, "retain the full Raft log in this fixture")
 	last, err := store.LastIndex()
 	require.NoError(t, err)
-	activations := 0
+	activations, readmissions := 0, 0
 	for index := first; index != 0 && index <= last; index++ {
 		var entry raft.Log
 		require.NoError(t, store.GetLog(index, &entry))
 		prefix, payload, found := strings.Cut(string(entry.Data), ":")
-		if !found || (prefix != "PARTITION_COMMIT" && prefix != "PARTITION_LOCAL_COMMIT_ACTIVATE") {
+		if !found || (prefix != "PARTITION_COMMIT" && prefix != "PARTITION_LOCAL_COMMIT_ACTIVATE" && prefix != "PARTITION_LOCAL_ISR_READMIT") {
 			continue
 		}
 		var command struct{ Topic string }
@@ -402,7 +488,13 @@ func assertPartitionLocalRaftLog(t *testing.T, logDir, topicName string) {
 			continue
 		}
 		require.NotEqual(t, "PARTITION_COMMIT", prefix, "batch HWM entered metadata Raft at index %d", index)
-		activations++
+		switch prefix {
+		case "PARTITION_LOCAL_COMMIT_ACTIVATE":
+			activations++
+		case "PARTITION_LOCAL_ISR_READMIT":
+			readmissions++
+		}
 	}
+	require.Equal(t, 1, readmissions, "only the verified readmission reaches Raft")
 	require.Equal(t, 1, activations, "only one authority change belongs in the metadata Raft log")
 }

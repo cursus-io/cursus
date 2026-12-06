@@ -144,4 +144,11 @@ func TestPartitionLocalCommitFormatDoesNotDowngrade(t *testing.T) {
 	version, err := readRaftFormatMarker(dir)
 	require.NoError(t, err)
 	require.Equal(t, raftFormatVersionPartitionLocalCommit, version)
+
+	require.NoError(t, upgradeRaftRecoveryFormatTo(dir, raftFormatVersionPartitionLocalReadmission))
+	require.NoError(t, upgradeRaftRecoveryFormatTo(dir, raftFormatVersionPartitionLocalCommit))
+	require.NoError(t, upgradeRaftRecoveryFormat(dir))
+	version, err = readRaftFormatMarker(dir)
+	require.NoError(t, err)
+	require.Equal(t, raftFormatVersionPartitionLocalReadmission, version)
 }

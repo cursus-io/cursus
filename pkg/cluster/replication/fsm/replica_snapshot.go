@@ -22,7 +22,7 @@ func (f *BrokerFSM) WithReplicaSnapshotRecoveryFenceContext(ctx context.Context,
 	f.mu.RLock()
 	meta := f.partitionMetadata[fmt.Sprintf("%s-%d", request.Topic, request.Partition)]
 	source, receiver := f.brokers[request.SourceBroker], f.brokers[request.BrokerID]
-	valid := meta != nil && meta.CommittedHWMKnown && meta.Leader == request.Leader && meta.LeaderEpoch == request.LeaderEpoch && meta.LifecycleEpoch == request.LifecycleEpoch && meta.CommittedHWM >= request.CommittedHWM && containsString(meta.Replicas, request.SourceBroker) && containsString(meta.ISR, request.SourceBroker) && containsString(meta.Replicas, request.BrokerID) && !containsString(meta.ISR, request.BrokerID) && source != nil && source.Status == "active" && receiver != nil && receiver.Status == "active"
+	valid := meta != nil && meta.CommittedHWMKnown && meta.Leader == request.Leader && meta.LeaderEpoch == request.LeaderEpoch && meta.LifecycleEpoch == request.LifecycleEpoch && meta.LocalCommit == request.LocalCommit && (request.LocalCommit || meta.CommittedHWM >= request.CommittedHWM) && containsString(meta.Replicas, request.SourceBroker) && containsString(meta.ISR, request.SourceBroker) && containsString(meta.Replicas, request.BrokerID) && !containsString(meta.ISR, request.BrokerID) && source != nil && source.Status == "active" && receiver != nil && receiver.Status == "active"
 	f.mu.RUnlock()
 	if !valid || publish == nil {
 		return fmt.Errorf("replica snapshot recovery fence changed")
@@ -36,11 +36,15 @@ func (f *BrokerFSM) WithReplicaSnapshotRecoveryFenceContext(ctx context.Context,
 // Caller owns both metadata transition gates. Heartbeats may change activity
 // timestamps without changing process identity or recovery authority.
 func (f *BrokerFSM) validateReplicaRequestAuthority(request ReplicaCatchupRequest) error {
+	if request.LocalCommit && request.localAuthority == nil {
+		return fmt.Errorf("partition-local catch-up requires receiver authority")
+	}
 	if original := request.localAuthority; original != nil {
 		current, ok := f.replicaRequestState(request.BrokerID, request.Topic, request.Partition)
 		if !ok || original.partition != current.partition || !reflect.DeepEqual(original.definition, current.definition) ||
 			!sameRequestBroker(original.source, current.source) || !sameRequestBroker(original.receiver, current.receiver) ||
-			!reflect.DeepEqual(original.meta.Replicas, current.meta.Replicas) || !reflect.DeepEqual(original.meta.ISR, current.meta.ISR) {
+			!reflect.DeepEqual(original.meta.Replicas, current.meta.Replicas) || !reflect.DeepEqual(original.meta.ISR, current.meta.ISR) ||
+			(request.LocalCommit && (request.ISRRevision != current.meta.ISRRevision || !original.same(current, false))) {
 			return fmt.Errorf("replica snapshot recovery authority changed")
 		}
 	}

@@ -277,9 +277,16 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		_ = transport.Close()
 		return nil, err
 	}
+	existingFormat, err := readRaftFormatMarker(dataDir)
+	if err != nil {
+		_ = r.Shutdown().Error()
+		_ = raftStore.Close()
+		_ = transport.Close()
+		return nil, err
+	}
 	format := raftFormatVersionCurrent
-	if cfg.PartitionLocalCommits {
-		format = raftFormatVersionPartitionLocalCommit
+	if cfg.PartitionLocalCommits || existingFormat >= raftFormatVersionPartitionLocalCommit {
+		format = raftFormatVersionPartitionLocalReadmission
 	}
 	if err := upgradeRaftRecoveryFormatTo(dataDir, format); err != nil {
 		_ = r.Shutdown().Error()
@@ -288,14 +295,7 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		return nil, err
 	}
 
-	recoveredFormat, err := readRaftFormatMarker(dataDir)
-	if err != nil {
-		_ = r.Shutdown().Error()
-		_ = raftStore.Close()
-		_ = transport.Close()
-		return nil, err
-	}
-	brokerFSM.SetPartitionLocalCommitReady(recoveredFormat >= raftFormatVersionPartitionLocalCommit)
+	brokerFSM.SetPartitionLocalCommitReady(format >= raftFormatVersionPartitionLocalReadmission)
 
 	rm := &RaftReplicationManager{
 		raft:        r,

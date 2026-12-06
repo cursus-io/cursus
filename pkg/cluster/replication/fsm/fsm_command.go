@@ -25,6 +25,7 @@ type PartitionMetadata struct {
 	ISR              []string `json:"isr"`
 	ISRRevision      uint64   `json:"isr_revision,omitempty"`
 	LocalCommit      bool     `json:"local_commit,omitempty"`
+	LocalISRChanged  bool     `json:"local_isr_changed,omitempty"`
 	RecoveryReplicas []string `json:"recovery_replicas,omitempty"`
 	LeaderEpoch      int      `json:"leader_epoch"`
 	CommittedHWM     uint64   `json:"-"`
@@ -42,6 +43,7 @@ type partitionMetadataJSON struct {
 	ISR                 []string `json:"isr"`
 	ISRRevision         uint64   `json:"isr_revision,omitempty"`
 	LocalCommit         bool     `json:"local_commit,omitempty"`
+	LocalISRChanged     bool     `json:"local_isr_changed,omitempty"`
 	RecoveryReplicas    []string `json:"recovery_replicas,omitempty"`
 	LeaderEpoch         int      `json:"leader_epoch"`
 	CommittedHWMVersion *int     `json:"committed_hwm_version,omitempty"`
@@ -60,6 +62,7 @@ func (m PartitionMetadata) MarshalJSON() ([]byte, error) {
 		ISR:                 m.ISR,
 		ISRRevision:         m.ISRRevision,
 		LocalCommit:         m.LocalCommit,
+		LocalISRChanged:     m.LocalISRChanged,
 		RecoveryReplicas:    m.RecoveryReplicas,
 		LeaderEpoch:         m.LeaderEpoch,
 		CommittedHWMVersion: &version,
@@ -93,6 +96,7 @@ func (m *PartitionMetadata) UnmarshalJSON(data []byte) error {
 		ISR:               decoded.ISR,
 		ISRRevision:       decoded.ISRRevision,
 		LocalCommit:       decoded.LocalCommit,
+		LocalISRChanged:   decoded.LocalISRChanged,
 		RecoveryReplicas:  decoded.RecoveryReplicas,
 		LeaderEpoch:       decoded.LeaderEpoch,
 		PartitionCount:    decoded.PartitionCount,
@@ -617,8 +621,9 @@ func (f *BrokerFSM) applyPartitionCommand(jsonData string) interface{} {
 				return fmt.Errorf("%w for %s: local commit ISR expansion requires a fenced handoff", ErrPartitionCommitFenced, key)
 			}
 			metadata.LocalCommit = true
+			metadata.LocalISRChanged = current.LocalISRChanged
 			metadata.CommittedHWM = current.CommittedHWM
-		} else if metadata.LocalCommit {
+		} else if metadata.LocalCommit || metadata.LocalISRChanged {
 			return ErrPartitionCommitFenced
 		}
 		if metadata.LeaderEpoch < current.LeaderEpoch {
@@ -638,7 +643,7 @@ func (f *BrokerFSM) applyPartitionCommand(jsonData string) interface{} {
 			metadata.bumpISRRevision()
 		}
 	} else {
-		if metadata.LocalCommit {
+		if metadata.LocalCommit || metadata.LocalISRChanged {
 			return ErrPartitionCommitFenced
 		}
 		metadata.ISRRevision = 1
@@ -851,6 +856,14 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
+	if !info.PartitionLocalReadmission {
+		for _, meta := range f.partitionMetadata {
+			if meta != nil && meta.LocalISRChanged {
+				f.mu.Unlock()
+				return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_readmission", info.ID)
+			}
+		}
+	}
 	if !info.PartitionLocalCommit && f.hasPartitionLocalCommitAuthorityLocked("") {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_commit_authority", info.ID)

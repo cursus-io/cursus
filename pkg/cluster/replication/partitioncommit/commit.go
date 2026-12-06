@@ -31,12 +31,14 @@ type WitnessReceipt struct {
 }
 
 type WitnessRequest struct {
-	Topic       string
-	Partition   Partition
-	Leader      string
-	LocalCommit bool
-	Target      Replica
-	Evidence    Evidence
+	Topic             string
+	Partition         Partition
+	Leader            string
+	LocalCommit       bool
+	Readmission       bool
+	SourceIncarnation string
+	Target            Replica
+	Evidence          Evidence
 }
 
 type InstallWitness func(context.Context, Replica, Partition, Evidence) (WitnessReceipt, error)

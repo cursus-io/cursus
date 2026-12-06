@@ -39,6 +39,7 @@ func TestInternalCommandDescriptors(t *testing.T) {
 	want := map[string]bool{
 		"REPLICATE_MESSAGE":         true,
 		"REPLICATE_COMMIT_EVIDENCE": true,
+		"PARTITION_LOCAL_READMIT":   true,
 		"REPLICATE_SNAPSHOT":        true,
 		"LIST_SNAPSHOTS":            true,
 		"FETCH_SNAPSHOT":            true,

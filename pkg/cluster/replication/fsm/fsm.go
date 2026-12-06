@@ -66,9 +66,10 @@ type BrokerInfo struct {
 	RecoveryProtocol  int       `json:"recovery_protocol,omitempty"`
 	// Process-owned readiness for new strict routing activation. Missing legacy
 	// registrations are false. This is not a consumer checkpoint or authority.
-	ConsumerRoutingReady    bool `json:"consumer_routing_ready,omitempty"`
-	PartitionCommitEvidence bool `json:"partition_commit_evidence,omitempty"`
-	PartitionLocalCommit    bool `json:"partition_local_commit,omitempty"`
+	ConsumerRoutingReady      bool `json:"consumer_routing_ready,omitempty"`
+	PartitionCommitEvidence   bool `json:"partition_commit_evidence,omitempty"`
+	PartitionLocalCommit      bool `json:"partition_local_commit,omitempty"`
+	PartitionLocalReadmission bool `json:"partition_local_readmission,omitempty"`
 	// IncarnationID identifies one broker process lifetime. IncarnationEpoch is
 	// assigned durably when that lifetime is first registered, so an older
 	// process cannot keep a newer registration alive with heartbeats.
@@ -367,6 +368,8 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyPartitionCommand(strings.TrimPrefix(data, "PARTITION:"))
 	case strings.HasPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"):
 		res = f.applyPartitionLocalCommitActivation(strings.TrimPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"))
+	case strings.HasPrefix(data, "PARTITION_LOCAL_ISR_READMIT:"):
+		res = f.applyPartitionLocalReadmission(strings.TrimPrefix(data, "PARTITION_LOCAL_ISR_READMIT:"))
 	case strings.HasPrefix(data, "PARTITION_COMMIT:"):
 		res = f.applyPartitionCommitCommand(strings.TrimPrefix(data, "PARTITION_COMMIT:"))
 	case strings.HasPrefix(data, "REPLICA_REASSIGN:"):

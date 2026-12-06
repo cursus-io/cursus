@@ -54,15 +54,25 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 				generation.ISRRevision < request.Evidence.Generation.ISRRevision) {
 			return partitioncommit.ErrAuthorityPending
 		}
+		inISR := containsString(meta.ISR, request.Target.ID)
+		if request.Readmission {
+			source := f.GetBroker(request.Leader)
+			if !request.LocalCommit || !meta.LocalCommit || inISR || source == nil || !source.PartitionLocalReadmission ||
+				source.Status != "active" || request.SourceIncarnation == "" || source.IncarnationID != request.SourceIncarnation ||
+				p.NextOffset() != request.Evidence.Boundary.End || p.GetHWM() != request.Evidence.Boundary.End {
+				return partitioncommit.ErrFenced
+			}
+		}
 		if request.Partition.ID != p.ID() ||
 			definition.InstanceID == "" || definition.InstanceID != request.Partition.TopicInstanceID ||
 			meta.Leader != request.Leader || generation != request.Evidence.Generation ||
-			!meta.CommittedHWMKnown || !containsString(meta.ISR, request.Target.ID) ||
+			!meta.CommittedHWMKnown || (!inISR && !request.Readmission) ||
 			!containsString(meta.Replicas, request.Target.ID) {
 			return partitioncommit.ErrFenced
 		}
 		broker := f.GetBroker(request.Target.ID)
-		if broker == nil || broker.Status != "active" || broker.IncarnationID != request.Target.Incarnation {
+		if broker == nil || broker.Status != "active" || broker.IncarnationID != request.Target.Incarnation ||
+			(request.Readmission && !broker.PartitionLocalReadmission) {
 			return partitioncommit.ErrFenced
 		}
 		if request.LocalCommit && !meta.LocalCommit {
@@ -80,9 +90,21 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 		return empty, err
 	}
 	start := p.GetFirstOffset()
-	cut, content, err := partitioncommit.ReadAppendedBoundary(ctx, p, start, request.Evidence.Boundary.End)
+	var cut partitioncommit.Boundary
+	var content disk.ContentGeneration
+	var err error
+	if request.Readmission {
+		// Admission certifies a synced copy even when regular ACKs can use
+		// buffered writes. Compare the complete retained prefix and anchor.
+		cut, content, err = partitioncommit.ReadBoundary(ctx, partitionRetainedLog{p}, start, request.Evidence.Boundary.End)
+	} else {
+		cut, content, err = partitioncommit.ReadAppendedBoundary(ctx, p, start, request.Evidence.Boundary.End)
+	}
 	if err != nil {
 		return empty, err
+	}
+	if request.Readmission && cut != request.Evidence.Boundary {
+		return empty, partitioncommit.ErrConflict
 	}
 	if start == request.Evidence.Boundary.Start && request.Evidence.Boundary != (partitioncommit.Boundary{}) &&
 		cut.Digest != request.Evidence.Boundary.Digest {

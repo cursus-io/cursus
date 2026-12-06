@@ -28,6 +28,9 @@ func (f *BrokerFSM) ReplicaSchedulingIdentity(brokerID string, candidate Replica
 	if meta == nil || !meta.CommittedHWMKnown || !containsString(meta.Replicas, brokerID) {
 		return "", "", false, false
 	}
+	if meta.LocalCommit && containsString(meta.ISR, brokerID) {
+		return "", "", false, false
+	}
 	if positionKnown && containsString(meta.ISR, brokerID) && leo >= meta.CommittedHWM && hwm >= meta.CommittedHWM {
 		return "", "", false, false
 	}
@@ -42,7 +45,7 @@ func (f *BrokerFSM) ReplicaSchedulingIdentity(brokerID string, candidate Replica
 		return "", "", false, false
 	}
 	source = b.ID
-	generation = fmt.Sprintf("%s/%d/%d/%s/%s/%d/%s/%v/%v", meta.Leader, meta.LeaderEpoch, meta.LifecycleEpoch, source, b.IncarnationID, b.IncarnationEpoch, b.Addr, meta.Replicas, meta.ISR)
+	generation = fmt.Sprintf("%s/%d/%d/%d/%s/%s/%d/%s/%v/%v", meta.Leader, meta.LeaderEpoch, meta.LifecycleEpoch, meta.ISRRevision, source, b.IncarnationID, b.IncarnationEpoch, b.Addr, meta.Replicas, meta.ISR)
 	maintenance = containsString(meta.ISR, brokerID) && leo >= meta.CommittedHWM
 	return source, generation, maintenance, true
 }
