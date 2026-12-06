@@ -62,6 +62,7 @@ func buildErrorRegistry() map[string]ErrorClassification {
 		"NOT_COORDINATOR", "NOT_LEADER", "NOT_PARTITION_LEADER",
 	)
 	register(ErrorClassAvailability, true,
+		"principal_quota_exceeded",
 		"recovery_busy",
 		"snapshot_generation_changed",
 		"consumer_metadata_recovering",
