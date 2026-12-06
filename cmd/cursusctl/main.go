@@ -43,8 +43,12 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		_, _ = fmt.Fprintln(stderr, "Examples: cursusctl --broker broker:9000 LIST")
 		_, _ = fmt.Fprintln(stderr, "          cursusctl --broker broker:9000 CREATE topic=orders partitions=3")
 		_, _ = fmt.Fprintln(stderr, "          cursusctl --broker broker:9000 REGISTER_GROUP topic=orders group=workers")
+		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if strings.TrimSpace(*broker) == "" || flags.NArg() == 0 || *timeout <= 0 {
@@ -60,7 +64,8 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		return 2
 	}
 	command := strings.Join(flags.Args(), " ")
-	if _, _, err := wire.ParseCommandText(command); err != nil {
+	commandType, _, err := wire.ParseCommandText(command)
+	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "invalid Wire v2 command: %v\n", err)
 		return 2
 	}
@@ -88,12 +93,12 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 			_, _ = fmt.Fprintf(stderr, "authentication token environment variable %q is empty\n", *authTokenEnv)
 			return 2
 		}
-		if err := execute(client, "AUTH principal="+*principal+" token="+token, stdout); err != nil {
+		if err := execute(client, wire.CommandAuth, "AUTH principal="+*principal+" token="+token, stdout); err != nil {
 			_, _ = fmt.Fprintf(stderr, "authenticate: %v\n", err)
 			return 1
 		}
 	}
-	if err := execute(client, command, stdout); err != nil {
+	if err := execute(client, commandType, command, stdout); err != nil {
 		var brokerErr *wire.BrokerError
 		if errors.As(err, &brokerErr) {
 			_, _ = fmt.Fprintf(stderr, "broker rejected command: %s\n", formatBrokerError(brokerErr))
@@ -144,11 +149,7 @@ func dialBroker(ctx context.Context, address, caPath, serverName, certPath, keyP
 	return tlsDialer.DialContext(ctx, "tcp", address)
 }
 
-func execute(client *wire.ClientConn, command string, stdout io.Writer) error {
-	commandType, _, err := wire.ParseCommandText(command)
-	if err != nil {
-		return err
-	}
+func execute(client *wire.ClientConn, commandType wire.Command, command string, stdout io.Writer) error {
 	if err := client.Send([]byte(command)); err != nil {
 		return err
 	}

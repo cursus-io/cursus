@@ -42,7 +42,7 @@ func (c *ClientConn) Send(payload []byte) error {
 	if c == nil || c.wire == nil {
 		return fmt.Errorf("wire v2 client connection is not initialized")
 	}
-	command, framePayload, err := requestFramePayload(payload)
+	command, framePayload, suppressResponse, err := requestFramePayload(payload)
 	if err != nil {
 		return err
 	}
@@ -60,7 +60,7 @@ func (c *ClientConn) Send(payload []byte) error {
 	c.received = 0
 	c.awaiting = true
 	c.stateMu.Unlock()
-	if responseSuppressed(payload) {
+	if suppressResponse {
 		c.finishPending()
 	}
 	return nil
@@ -154,37 +154,26 @@ func (c *ClientConn) recordResponse(status Status) bool {
 	}
 }
 
-func requestFramePayload(payload []byte) (Command, []byte, error) {
+func requestFramePayload(payload []byte) (Command, []byte, bool, error) {
 	if IsBatch(payload) {
-		if _, err := DecodeBatch(payload); err != nil {
-			return CommandUnknown, nil, err
+		batch, err := DecodeBatch(payload)
+		if err != nil {
+			return CommandUnknown, nil, false, err
 		}
-		return CommandPublish, payload, nil
+		return CommandPublish, payload, batch.Acks == "0", nil
 	}
 	command, request, err := ParseCommandText(string(payload))
 	if err != nil {
-		return CommandUnknown, nil, err
+		return CommandUnknown, nil, false, err
 	}
 	if command == CommandPublish {
 		if err := validateAcks(request.Fields["acks"]); err != nil {
-			return CommandUnknown, nil, err
+			return CommandUnknown, nil, false, err
 		}
 	}
 	encoded, err := EncodeCommandPayload(request)
 	if err != nil {
-		return CommandUnknown, nil, err
+		return CommandUnknown, nil, false, err
 	}
-	return command, encoded, nil
-}
-
-func responseSuppressed(payload []byte) bool {
-	if IsBatch(payload) {
-		batch, err := DecodeBatch(payload)
-		return err == nil && batch.Acks == "0"
-	}
-	command, request, err := ParseCommandText(string(payload))
-	if err != nil || command != CommandPublish {
-		return false
-	}
-	return request.Fields["acks"] == "0"
+	return command, encoded, command == CommandPublish && request.Fields["acks"] == "0", nil
 }

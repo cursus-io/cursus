@@ -7,12 +7,15 @@ import (
 )
 
 func TestRequestFramePayloadUsesCanonicalCommandPayload(t *testing.T) {
-	command, encoded, err := requestFramePayload([]byte("PUBLISH topic=orders partition=2 acks=all message=created"))
+	command, encoded, suppressResponse, err := requestFramePayload([]byte("PUBLISH topic=orders partition=2 acks=all message=created"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if command != CommandPublish {
 		t.Fatalf("command = %s, want %s", command, CommandPublish)
+	}
+	if suppressResponse {
+		t.Fatal("acks=all publish suppressed its response")
 	}
 	payload, err := DecodeCommandPayload(encoded)
 	if err != nil {
@@ -25,7 +28,7 @@ func TestRequestFramePayloadUsesCanonicalCommandPayload(t *testing.T) {
 
 func TestRequestFramePayloadRejectsLegacyTopicEnvelope(t *testing.T) {
 	legacy := append([]byte{0, 0}, []byte("HELP")...)
-	if _, _, err := requestFramePayload(legacy); err == nil {
+	if _, _, _, err := requestFramePayload(legacy); err == nil {
 		t.Fatal("legacy topic envelope was accepted")
 	}
 }
@@ -88,11 +91,56 @@ func TestClientReceiveReturnsStructuredBrokerError(t *testing.T) {
 }
 
 func TestRequestFramePayloadRejectsUnsupportedAcksAlias(t *testing.T) {
-	if _, _, err := requestFramePayload([]byte("PUBLISH topic=orders acks=none message=created")); err == nil {
+	if _, _, _, err := requestFramePayload([]byte("PUBLISH topic=orders acks=none message=created")); err == nil {
 		t.Fatal("acks=none was accepted")
 	}
 	if _, err := EncodeBatch(Batch{Topic: "orders", Acks: "none"}); err == nil {
 		t.Fatal("batch acks=none was accepted")
+	}
+}
+
+func TestClientSendWithAcksZeroReleasesRoundTrip(t *testing.T) {
+	batch, err := EncodeBatch(Batch{
+		Topic: "orders", Partition: 0, Acks: "0",
+		Messages: []Message{{Payload: "created"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "text", payload: []byte("PUBLISH topic=orders partition=0 acks=0 message=created")},
+		{name: "batch", payload: batch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientNet, serverNet := net.Pipe()
+			t.Cleanup(func() { _ = serverNet.Close() })
+			t.Cleanup(func() { _ = clientNet.Close() })
+			codec, err := NewCodec(CompressionNone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &ClientConn{Conn: clientNet, wire: &Connection{conn: clientNet, codec: codec}}
+			server := &Connection{conn: serverNet, codec: codec}
+			frames := make(chan Frame, 1)
+			go func() {
+				frame, _ := server.ReadFrame()
+				frames <- frame
+			}()
+
+			if err := client.Send(tc.payload); err != nil {
+				t.Fatal(err)
+			}
+			if frame := <-frames; frame.Command != CommandPublish || frame.RequestID != 1 {
+				t.Fatalf("unexpected publish frame: %+v", frame)
+			}
+			if !client.roundTrip.TryLock() {
+				t.Fatal("acks=0 publish retained the round-trip lock")
+			}
+			client.roundTrip.Unlock()
+		})
 	}
 }
 
