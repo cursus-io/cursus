@@ -123,8 +123,11 @@ func TestElectLeaderAllowsRemovingTheOldLeaderAfterReplicaCatchup(t *testing.T) 
 	require.Contains(t, handler.handleElectLeader(elect), "not in the ISR")
 
 	caughtUp := state.GetPartitionMetadata("orders-0")
+	previousISRRevision := caughtUp.ISRRevision
 	caughtUp.ISR = slices.Clone(expandedReplicas)
 	apply("PARTITION:orders-0", caughtUp)
+	caughtUp = state.GetPartitionMetadata("orders-0")
+	require.Equal(t, previousISRRevision+1, caughtUp.ISRRevision)
 	recoveryWork := func() string {
 		families, err := prometheus.DefaultGatherer.Gather()
 		require.NoError(t, err)
