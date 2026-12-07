@@ -184,6 +184,15 @@ func TestConsumerHistoryWholeBrokerLadder(t *testing.T) {
 					}
 					emit(row)
 					require.NoError(t, sweepErr)
+					// Measure recovery from the compacted volumes with maintenance
+					// paused. A sweep after the cold restart can invalidate the
+					// freshly built index before the following warm restart.
+					t.Setenv("CURSUS_HISTORY_MEASURE_COMPACTION", "false")
+					began = time.Now()
+					compose("up", "-d", "--no-build", "--force-recreate")
+					ready(began, "pause_history_maintenance", variant, "")
+					waitForStableFullISRAndZeroUnderReplicated(t, ctx, "pause history maintenance")
+					exact(ctx.GetBrokerAddrs())
 				}
 				for _, mode := range []string{"absent", "valid", "corrupt", "old"} {
 					compose("stop")
