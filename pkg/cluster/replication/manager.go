@@ -175,6 +175,11 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 	if err := ensureRaftRecoveryFormat(dataDir); err != nil {
 		return nil, err
 	}
+	existingFormat, err := readRaftFormatMarker(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	localCommitConfigured := cfg.PartitionLocalCommits || existingFormat >= raftFormatVersionPartitionLocalCommit
 
 	raftStore, err := newDurableRaftStore(dataDir)
 	if err != nil {
@@ -213,15 +218,18 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		return nil, fmt.Errorf("failed to create transport: %w", err)
 	}
 
-	commitStore, err := partitioncommit.Open(filepath.Join(dataDir, "partition-commits.db"))
-	if err != nil {
-		_ = raftStore.Close()
-		_ = transport.Close()
-		return nil, err
+	var commitStore *partitioncommit.Store
+	if localCommitConfigured {
+		commitStore, err = partitioncommit.Open(filepath.Join(dataDir, "partition-commits.db"))
+		if err != nil {
+			_ = raftStore.Close()
+			_ = transport.Close()
+			return nil, err
+		}
 	}
 	keepCommitStore := false
 	defer func() {
-		if !keepCommitStore {
+		if commitStore != nil && !keepCommitStore {
 			_ = commitStore.Close()
 		}
 	}()
@@ -277,15 +285,8 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		_ = transport.Close()
 		return nil, err
 	}
-	existingFormat, err := readRaftFormatMarker(dataDir)
-	if err != nil {
-		_ = r.Shutdown().Error()
-		_ = raftStore.Close()
-		_ = transport.Close()
-		return nil, err
-	}
 	format := raftFormatVersionCurrent
-	if cfg.PartitionLocalCommits || existingFormat >= raftFormatVersionPartitionLocalCommit {
+	if localCommitConfigured {
 		format = raftFormatVersionPartitionLocalReadmission
 	}
 	if err := upgradeRaftRecoveryFormatTo(dataDir, format); err != nil {

@@ -104,12 +104,23 @@ func (e clusterPartitionReplicationExecutor) RecoverReplicaDivergence(task parti
 	if metadata == nil || !metadata.CommittedHWMKnown {
 		return replicaRecoveryResult{resolved: true}, fmt.Errorf("authoritative committed HWM unavailable before replica quarantine")
 	}
-	_, err := e.handler.applyViaLeader("ISR_QUARANTINE", map[string]interface{}{
+	committedHWM := metadata.CommittedHWM
+	if metadata.LocalCommit {
+		if task.partitionRef == nil {
+			return replicaRecoveryResult{resolved: true}, fmt.Errorf("local partition unavailable before replica quarantine")
+		}
+		committedHWM = task.partitionRef.GetHWM()
+	}
+	quarantine := map[string]interface{}{
 		"topic": task.topic, "partition": task.partition, "broker_id": divergence.ReplicaBrokerID(),
 		"leader": task.snapshot.Leader, "leader_epoch": task.snapshot.LeaderEpoch,
-		"lifecycle_epoch": task.snapshot.LifecycleEpoch, "committed_hwm": metadata.CommittedHWM,
+		"lifecycle_epoch": task.snapshot.LifecycleEpoch, "committed_hwm": committedHWM,
 		"expected_isr": append([]string(nil), metadata.ISR...), "expected_replicas": append([]string(nil), metadata.Replicas...),
-	})
+	}
+	if metadata.LocalCommit {
+		quarantine["expected_isr_revision"] = metadata.ISRRevision
+	}
+	_, err := e.handler.applyViaLeader("ISR_QUARANTINE", quarantine)
 	if err != nil {
 		return replicaRecoveryResult{resolved: true}, fmt.Errorf("quarantine divergent replica %s: %w", divergence.ReplicaBrokerID(), err)
 	}
@@ -135,15 +146,20 @@ func (e clusterPartitionReplicationExecutor) RecoverReplicaDivergence(task parti
 	if metadata == nil || !metadata.CommittedHWMKnown {
 		return replicaRecoveryResult{resolved: true}, fmt.Errorf("authoritative committed HWM unavailable after replica quarantine")
 	}
-	if metadata.CommittedHWM >= task.commitHWM {
+	if !metadata.LocalCommit {
+		committedHWM = metadata.CommittedHWM
+	}
+	if committedHWM >= task.commitHWM {
 		if task.partitionRef == nil {
 			return replicaRecoveryResult{resolved: true}, fmt.Errorf("local partition unavailable after replica quarantine")
 		}
 		return replicaRecoveryResult{
-			resolved: true, authoritativeHWM: metadata.CommittedHWM, hasAuthoritativeHWM: true,
+			resolved: true, authoritativeHWM: committedHWM, hasAuthoritativeHWM: true,
 		}, nil
 	}
-	if divergence.ReplicationErrorCode() == "replica_offset_conflict" {
+	// The local path can commit to the surviving ISR. Readmission requires
+	// repairing the old replica against that ISR's current published boundary.
+	if divergence.ReplicationErrorCode() == "replica_offset_conflict" && !metadata.LocalCommit {
 		metrics.ReplicationRetries.WithLabelValues(task.topic, string(task.ackMode), "replica_offset_conflict").Inc()
 		util.Warn("partition replica quarantined after offset conflict topic=%s partition=%d broker=%s committed_hwm=%d ack_mode=%s", task.topic, task.partition, divergence.ReplicaBrokerID(), metadata.CommittedHWM, task.ackMode)
 		// Unlike a missing range, a conflicting tail cannot be repaired after
@@ -207,9 +223,6 @@ func (e clusterPartitionReplicationExecutor) Commit(task partitionReplicationTas
 		return result, fmt.Errorf("apply local commit watermark: %w", err)
 	}
 	task.partitionRef.FlushOnAck()
-	if err := e.persistCommitEvidence(task); err != nil {
-		return result, fmt.Errorf("persist partition commit evidence: %w", err)
-	}
 	return result, nil
 }
 
@@ -443,12 +456,12 @@ func (l *partitionReplicationLane) process(task partitionReplicationTask) {
 				committedHWM := task.partitionRef.GetHWM()
 				if committedHWM >= task.commitHWM {
 					if evidence, ok := l.owner.executor.(interface {
-						persistCommitEvidence(partitionReplicationTask) error
+						reconfirmPartitionLocalCommit(partitionReplicationTask) error
 					}); ok {
 						currentCommit := task
 						currentCommit.snapshot = snapshot
 						currentCommit.commitHWM = committedHWM
-						if err := evidence.persistCommitEvidence(currentCommit); err != nil {
+						if err := evidence.reconfirmPartitionLocalCommit(currentCommit); err != nil {
 							completeReplicationTaskAtHWM(task, err, committedHWM)
 							return
 						}

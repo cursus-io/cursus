@@ -8,6 +8,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/disk"
 	"github.com/cursus-io/cursus/pkg/topic"
+	"github.com/cursus-io/cursus/util"
 )
 
 // SetPartitionCommitStore is called before the Raft instance begins replay.
@@ -28,9 +29,10 @@ func (f *BrokerFSM) HasPartitionCommitStore() bool {
 }
 
 func PartitionCommitGeneration(meta *PartitionMetadata) partitioncommit.Generation {
+	leaderEpoch, _ := util.SafeIntToUint64(meta.LeaderEpoch)
 	return partitioncommit.Generation{
 		LifecycleEpoch: meta.LifecycleEpoch,
-		LeaderEpoch:    uint64(meta.LeaderEpoch),
+		LeaderEpoch:    leaderEpoch,
 		ISRRevision:    max(1, meta.ISRRevision),
 	}
 }
@@ -144,30 +146,23 @@ func (p partitionRetainedLog) RetainedPrefixContext(ctx context.Context, start, 
 // before serving under a new leader epoch. Unbound legacy topics have no
 // separately identifiable journal entry and continue to use Raft recovery.
 func (f *BrokerFSM) VerifyLocalCommitEvidence(ctx context.Context, name string, p *topic.Partition) error {
-	if f.partitionCommitStore == nil {
+	meta, definition := f.GetLeaderElectionState(name, p.ID())
+	if meta == nil || !meta.LocalCommit {
 		return nil
 	}
-	meta, definition := f.GetLeaderElectionState(name, p.ID())
-	if meta == nil || definition == nil || definition.InstanceID == "" {
-		return nil
+	if f.partitionCommitStore == nil || definition == nil || definition.InstanceID == "" {
+		return partitioncommit.ErrUnknown
 	}
 	key := partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: p.ID()}
 	current, err := f.partitionCommitStore.Read(key)
-	if errors.Is(err, partitioncommit.ErrUnknown) && !meta.LocalCommit {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
-	if current.Generation.LifecycleEpoch < meta.LifecycleEpoch && !meta.LocalCommit {
-		// The metadata quorum already authorized the lifecycle reset.
-		return nil
-	}
-	if current.Generation.LifecycleEpoch != meta.LifecycleEpoch || !meta.CommittedHWMKnown ||
-		current.Generation.LeaderEpoch > uint64(meta.LeaderEpoch) ||
-		(!meta.LocalCommit && current.Boundary.End > meta.CommittedHWM) ||
-		(meta.LocalCommit && current.Boundary.End < meta.CommittedHWM) || p.NextOffset() < current.Boundary.End {
-		return fmt.Errorf("%w: %s-%d saved HWM %d exceeds recovery authority or local log", partitioncommit.ErrFenced, name, p.ID(), current.Boundary.End)
+	next := PartitionCommitGeneration(meta)
+	if current.Generation.LifecycleEpoch != next.LifecycleEpoch || !meta.CommittedHWMKnown ||
+		current.Generation.LeaderEpoch > next.LeaderEpoch || current.Generation.ISRRevision > next.ISRRevision ||
+		current.Boundary.End < meta.CommittedHWM || p.NextOffset() < current.Boundary.End {
+		return fmt.Errorf("%w: %s-%d saved HWM %d is outside recovery authority or local log", partitioncommit.ErrFenced, name, p.ID(), current.Boundary.End)
 	}
 	if p.GetFirstOffset() <= current.Boundary.Start {
 		cut, content, err := partitioncommit.ReadBoundary(ctx, partitionRetainedLog{p}, current.Boundary.Start, current.Boundary.End)
@@ -183,7 +178,6 @@ func (f *BrokerFSM) VerifyLocalCommitEvidence(ctx context.Context, name string, 
 	}
 	// A locally retired prefix cannot be hashed again. The committed offset
 	// checks still apply, and the successor preserves the durable floor.
-	next := PartitionCommitGeneration(meta)
 	latest, latestDefinition := f.GetLeaderElectionState(name, p.ID())
 	if latest == nil || latestDefinition == nil || latestDefinition.InstanceID != definition.InstanceID ||
 		latest.Leader != meta.Leader || PartitionCommitGeneration(latest) != next {

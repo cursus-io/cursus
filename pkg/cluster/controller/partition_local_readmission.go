@@ -8,6 +8,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/topic"
+	"github.com/cursus-io/cursus/util"
 )
 
 // submitPartitionLocalReadmission is called only after applying a verified
@@ -15,7 +16,8 @@ import (
 // current log cut and durably seeds the target before changing membership.
 func (cc *ClusterController) submitPartitionLocalReadmission(ctx context.Context, request fsm.ReplicaCatchupRequest, witness *topic.ReplicaCatchupWitness) error {
 	state := cc.RaftManager.GetFSM()
-	if request.BrokerID != cc.BrokerID() || request.SourceBroker != request.Leader {
+	leaderEpoch, validEpoch := util.SafeIntToUint64(request.LeaderEpoch)
+	if !validEpoch || leaderEpoch == 0 || request.BrokerID != cc.BrokerID() || request.SourceBroker != request.Leader {
 		return ErrPartitionLeaderFenced
 	}
 	if err := state.MarkReplicaCatchupVerifiedContext(ctx, request, witness); err != nil {
@@ -24,7 +26,7 @@ func (cc *ClusterController) submitPartitionLocalReadmission(ctx context.Context
 	cmd := fsm.PartitionLocalReadmission{
 		Topic: request.Topic, Partition: request.Partition, HWM: request.CommittedHWM,
 		Generation: partitioncommit.Generation{
-			LeaderEpoch: uint64(request.LeaderEpoch), LifecycleEpoch: request.LifecycleEpoch, ISRRevision: request.ISRRevision,
+			LeaderEpoch: leaderEpoch, LifecycleEpoch: request.LifecycleEpoch, ISRRevision: request.ISRRevision,
 		},
 		Target: partitioncommit.Replica{ID: request.BrokerID, Incarnation: cc.BrokerIncarnationID()},
 	}

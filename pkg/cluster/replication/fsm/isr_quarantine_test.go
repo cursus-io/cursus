@@ -112,3 +112,35 @@ func TestISRQuarantineRejectsStaleMembership(t *testing.T) {
 	result := brokerFSM.Apply(&raft.Log{Data: []byte("ISR_QUARANTINE:" + string(data)), Index: 4})
 	require.ErrorContains(t, result.(error), "stale ISR membership")
 }
+
+func TestPartitionLocalISRQuarantineUsesCurrentRevision(t *testing.T) {
+	brokerFSM := newISRCatchupTestFSM(t)
+	for _, broker := range brokerFSM.brokers {
+		broker.LifecycleProtocol = BrokerProtocolVersionCurrent
+	}
+	metadata := brokerFSM.partitionMetadata["orders-0"]
+	metadata.ISR = []string{"node-1", "node-2"}
+	metadata.LocalCommit = true
+	metadata.ISRRevision = 3
+
+	command := ISRQuarantineCommand{
+		Topic: "orders", Partition: 0, BrokerID: "node-2", Leader: "node-1",
+		LeaderEpoch: 4, LifecycleEpoch: 1, CommittedHWM: 7, ExpectedISRRevision: 2,
+		ExpectedISR: []string{"node-1", "node-2"}, ExpectedReplicas: []string{"node-1", "node-2"},
+	}
+	apply := func() error {
+		t.Helper()
+		data, err := json.Marshal(command)
+		require.NoError(t, err)
+		return resultError(brokerFSM.applyISRQuarantineCommand(string(data)))
+	}
+	require.ErrorContains(t, apply(), "stale ISR revision")
+	command.ExpectedISRRevision = metadata.ISRRevision
+	require.NoError(t, apply())
+	require.Equal(t, []string{"node-1"}, metadata.ISR)
+	require.Equal(t, []string{"node-2"}, metadata.RecoveryReplicas)
+	require.EqualValues(t, 4, metadata.ISRRevision)
+	require.Zero(t, metadata.CommittedHWM, "quarantine must not publish the partition-local HWM in Raft")
+	require.NoError(t, apply(), "replaying a completed quarantine must not change membership")
+	require.EqualValues(t, 4, metadata.ISRRevision)
+}

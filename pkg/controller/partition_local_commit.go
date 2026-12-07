@@ -9,6 +9,7 @@ import (
 	clusterController "github.com/cursus-io/cursus/pkg/cluster/controller"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
+	"github.com/cursus-io/cursus/pkg/config"
 )
 
 // usePartitionLocalCommit keeps control-plane changes under Raft. Once a
@@ -29,6 +30,7 @@ func (e clusterPartitionReplicationExecutor) usePartitionLocalCommit(task partit
 	}
 	if !ch.Config.PartitionLocalCommits || !state.PartitionLocalCommitReady() || definition == nil ||
 		definition.InstanceID == "" || definition.EventSourcing || strings.HasPrefix(task.topic, "__") ||
+		config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) ||
 		len(meta.RecoveryReplicas) != 0 || len(meta.ISR) == 0 || !sameBrokerSet(meta.Replicas, meta.ISR) {
 		return false
 	}

@@ -144,10 +144,10 @@ func awaitCommitEvidenceRegistrations(t *testing.T, nodes []*commitEvidenceTestN
 func browseCommitEvidenceTestNode(t *testing.T, node *commitEvidenceTestNode, name string, count int) {
 	t.Helper()
 	server, client := net.Pipe()
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	require.NoError(t, client.SetDeadline(time.Now().Add(10*time.Second)))
 	go func() {
-		defer server.Close()
+		defer func() { _ = server.Close() }()
 		node.handler.HandleBrowseMessagesCommand(server, "BROWSE_MESSAGES topic="+name+" partition=0 from_offset=0")
 	}()
 	metadata, err := util.ReadWithLength(client)

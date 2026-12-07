@@ -15,6 +15,14 @@ import (
 	"github.com/cursus-io/cursus/pkg/topic"
 )
 
+func (e clusterPartitionReplicationExecutor) reconfirmPartitionLocalCommit(task partitionReplicationTask) error {
+	meta, _ := e.handler.Cluster.RaftManager.GetFSM().GetLeaderElectionState(task.topic, task.partition)
+	if meta == nil || !meta.LocalCommit {
+		return nil
+	}
+	return e.persistCommitEvidence(task)
+}
+
 func (e clusterPartitionReplicationExecutor) persistCommitEvidence(task partitionReplicationTask) error {
 	ch := e.handler
 	state := ch.Cluster.RaftManager.GetFSM()
@@ -136,16 +144,18 @@ type verifiedPartitionCommit struct {
 	partition  *topic.Partition
 	generation partitioncommit.Generation
 	content    disk.ContentGeneration
-	local      bool
 }
 
 func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, name string, p *topic.Partition) error {
 	state := ch.Cluster.RaftManager.GetFSM()
-	if state == nil || !state.HasPartitionCommitStore() {
+	if state == nil {
 		return nil
 	}
 	meta, _ := state.GetLeaderElectionState(name, p.ID())
-	if meta == nil || meta.Leader != ch.Cluster.BrokerID() {
+	if meta == nil || !meta.LocalCommit {
+		return nil
+	}
+	if meta.Leader != ch.Cluster.BrokerID() {
 		return clusterController.ErrPartitionLeaderFenced
 	}
 	key := fmt.Sprintf("%s-%d", name, p.ID())
@@ -153,33 +163,31 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 	if err != nil {
 		return err
 	}
-	current := verifiedPartitionCommit{partition: p, generation: fsm.PartitionCommitGeneration(meta), content: content, local: meta.LocalCommit}
+	current := verifiedPartitionCommit{partition: p, generation: fsm.PartitionCommitGeneration(meta), content: content}
 	if verified, ok := ch.verifiedPartitionCommits.Load(key); ok && verified == current {
 		return nil
 	}
 	if err := state.VerifyLocalCommitEvidence(ctx, name, p); err != nil {
 		return err
 	}
-	if current.local {
-		// A receipt may have survived an interrupted commit on only some
-		// replicas. Certify the recovered boundary with the current ISR
-		// before serving reads or writes in this process and generation.
-		snapshot, err := ch.Cluster.GetPartitionReplicationSnapshot(name, p.ID())
-		if err != nil {
-			return err
-		}
-		if snapshot.LeaderEpoch != meta.LeaderEpoch || snapshot.LifecycleEpoch != meta.LifecycleEpoch || snapshot.ISRRevision != meta.ISRRevision {
-			return clusterController.ErrPartitionLeaderFenced
-		}
-		executor := clusterPartitionReplicationExecutor{handler: ch}
-		if err := executor.persistCommitEvidence(partitionReplicationTask{
-			topic: name, partition: p.ID(), partitionRef: p, snapshot: snapshot, commitHWM: snapshot.CommittedHWM,
-		}); err != nil {
-			return err
-		}
-		if err := p.ApplyReplicaHWM(snapshot.CommittedHWM); err != nil {
-			return err
-		}
+	// A receipt may have survived an interrupted commit on only some
+	// replicas. Certify the recovered boundary with the current ISR before
+	// serving reads or writes in this process and generation.
+	snapshot, err := ch.Cluster.GetPartitionReplicationSnapshot(name, p.ID())
+	if err != nil {
+		return err
+	}
+	if snapshot.LeaderEpoch != meta.LeaderEpoch || snapshot.LifecycleEpoch != meta.LifecycleEpoch || snapshot.ISRRevision != meta.ISRRevision {
+		return clusterController.ErrPartitionLeaderFenced
+	}
+	executor := clusterPartitionReplicationExecutor{handler: ch}
+	if err := executor.persistCommitEvidence(partitionReplicationTask{
+		topic: name, partition: p.ID(), partitionRef: p, snapshot: snapshot, commitHWM: snapshot.CommittedHWM,
+	}); err != nil {
+		return err
+	}
+	if err := p.ApplyReplicaHWM(snapshot.CommittedHWM); err != nil {
+		return err
 	}
 	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
 		return err

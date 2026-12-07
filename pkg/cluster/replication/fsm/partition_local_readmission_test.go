@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/topic"
 	"github.com/stretchr/testify/require"
 )
@@ -51,4 +52,29 @@ func TestPartitionLocalReadmissionCancellationFencesDelayedMembership(t *testing
 	require.Equal(t, []string{"leader", "returning"}, meta.ISR)
 	require.Equal(t, uint64(10), meta.ISRRevision)
 	require.Equal(t, uint64(2), meta.CommittedHWM, "membership does not change the Raft HWM")
+}
+
+func TestPartitionLocalCommitActivationKeepsCompactedTopicOnRaft(t *testing.T) {
+	fsm := NewBrokerFSM(nil, nil)
+	definition := topic.DefaultDefinition("orders", nil)
+	definition.InstanceID = "orders-instance"
+	definition.Policy.CleanupPolicy = config.CleanupPolicyCompact
+	fsm.topicState["orders"] = &definition
+	meta := &PartitionMetadata{
+		Leader: "leader", LeaderEpoch: 3, LifecycleEpoch: 1, ISRRevision: 1,
+		Replicas: []string{"leader"}, ISR: []string{"leader"}, CommittedHWMKnown: true,
+	}
+	fsm.partitionMetadata["orders-0"] = meta
+	fsm.brokers["leader"] = &BrokerInfo{ID: "leader", PartitionLocalCommit: true}
+	cmd := PartitionLocalCommitActivation{
+		Topic: "orders", InstanceID: definition.InstanceID, Leader: "leader", Generation: PartitionCommitGeneration(meta),
+	}
+	data, err := json.Marshal(cmd)
+	require.NoError(t, err)
+	require.Equal(t, ErrPartitionCommitFenced, fsm.applyPartitionLocalCommitActivation(string(data)))
+	require.False(t, meta.LocalCommit)
+
+	definition.Policy.CleanupPolicy = config.CleanupPolicyDelete
+	require.Nil(t, fsm.applyPartitionLocalCommitActivation(string(data)))
+	require.True(t, meta.LocalCommit)
 }

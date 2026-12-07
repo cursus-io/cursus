@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
+	"github.com/cursus-io/cursus/pkg/config"
 )
 
 type PartitionLocalCommitActivation struct {
@@ -63,6 +64,7 @@ func (f *BrokerFSM) applyPartitionLocalCommitActivation(data string) interface{}
 	if meta == nil || definition == nil || !meta.CommittedHWMKnown ||
 		definition.InstanceID == "" || definition.InstanceID != cmd.InstanceID ||
 		definition.EventSourcing || strings.HasPrefix(cmd.Topic, "__") ||
+		config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) ||
 		meta.Leader != cmd.Leader || PartitionCommitGeneration(meta) != cmd.Generation ||
 		meta.CommittedHWM != cmd.CommittedHWM || len(meta.RecoveryReplicas) != 0 ||
 		!containsString(meta.ISR, cmd.Leader) {
@@ -104,9 +106,10 @@ func (f *BrokerFSM) projectPartitionCommitHWM(key string, meta *PartitionMetadat
 		return
 	}
 	evidence, err := f.ReadLocalCommitEvidence(partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: partition})
-	if err != nil || evidence.Generation.LifecycleEpoch != meta.LifecycleEpoch ||
-		evidence.Generation.LeaderEpoch > uint64(meta.LeaderEpoch) ||
-		evidence.Generation.ISRRevision > PartitionCommitGeneration(meta).ISRRevision ||
+	generation := PartitionCommitGeneration(meta)
+	if err != nil || evidence.Generation.LifecycleEpoch != generation.LifecycleEpoch ||
+		evidence.Generation.LeaderEpoch > generation.LeaderEpoch ||
+		evidence.Generation.ISRRevision > generation.ISRRevision ||
 		evidence.Boundary.End < meta.CommittedHWM {
 		return
 	}

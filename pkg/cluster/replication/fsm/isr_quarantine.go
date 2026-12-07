@@ -8,16 +8,17 @@ import (
 // ISRQuarantineCommand removes one divergent replica from ISR under the exact
 // leader, lifecycle, and committed-boundary fence that observed the gap.
 type ISRQuarantineCommand struct {
-	ReqID            string   `json:"req_id,omitempty"`
-	Topic            string   `json:"topic"`
-	Partition        int      `json:"partition"`
-	BrokerID         string   `json:"broker_id"`
-	Leader           string   `json:"leader"`
-	LeaderEpoch      int      `json:"leader_epoch"`
-	LifecycleEpoch   uint64   `json:"lifecycle_epoch"`
-	CommittedHWM     uint64   `json:"committed_hwm"`
-	ExpectedISR      []string `json:"expected_isr"`
-	ExpectedReplicas []string `json:"expected_replicas"`
+	ReqID               string   `json:"req_id,omitempty"`
+	Topic               string   `json:"topic"`
+	Partition           int      `json:"partition"`
+	BrokerID            string   `json:"broker_id"`
+	Leader              string   `json:"leader"`
+	LeaderEpoch         int      `json:"leader_epoch"`
+	LifecycleEpoch      uint64   `json:"lifecycle_epoch"`
+	CommittedHWM        uint64   `json:"committed_hwm"`
+	ExpectedISR         []string `json:"expected_isr"`
+	ExpectedISRRevision uint64   `json:"expected_isr_revision,omitempty"`
+	ExpectedReplicas    []string `json:"expected_replicas"`
 }
 
 func (f *BrokerFSM) applyISRQuarantineCommand(jsonData string) interface{} {
@@ -42,7 +43,8 @@ func (f *BrokerFSM) applyISRQuarantineCommand(jsonData string) interface{} {
 	if metadata.LifecycleEpoch != command.LifecycleEpoch {
 		return fmt.Errorf("stale topic lifecycle epoch for %s", key)
 	}
-	if !metadata.CommittedHWMKnown || metadata.CommittedHWM != command.CommittedHWM {
+	if !metadata.CommittedHWMKnown || command.CommittedHWM < metadata.CommittedHWM ||
+		(!metadata.LocalCommit && metadata.CommittedHWM != command.CommittedHWM) {
 		return fmt.Errorf("stale committed HWM for %s", key)
 	}
 	if command.BrokerID == metadata.Leader {
@@ -58,6 +60,9 @@ func (f *BrokerFSM) applyISRQuarantineCommand(jsonData string) interface{} {
 	}
 	if containsString(metadata.RecoveryReplicas, command.BrokerID) && !containsString(metadata.ISR, command.BrokerID) {
 		return nil
+	}
+	if metadata.LocalCommit && (command.ExpectedISRRevision == 0 || metadata.ISRRevision != command.ExpectedISRRevision) {
+		return fmt.Errorf("stale ISR revision for %s", key)
 	}
 	if !sameStringSet(metadata.Replicas, command.ExpectedReplicas) {
 		return fmt.Errorf("stale replica assignment for %s", key)
