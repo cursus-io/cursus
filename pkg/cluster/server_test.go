@@ -56,7 +56,7 @@ func TestClusterJoinPreservesProcessRegistration(t *testing.T) {
 	info := fsm.BrokerInfo{ID: "new", Addr: "new:7000", IncarnationID: "current-process", RecoveryProtocol: 2, LifecycleProtocol: 6, TransactionCoordinatorShards: 7}
 	data, err := json.Marshal(info)
 	require.NoError(t, err)
-	for _, change := range []string{"none", "failure-domain", "invalid-domain", "conflicting-domain", "identity", "shards", "trailing", "unknown"} {
+	for _, change := range []string{"none", "failure-domain", "invalid-domain", "conflicting-domain", "partition-commit", "invalid-capability", "identity", "shards", "trailing", "unknown"} {
 		t.Run(change, func(t *testing.T) {
 			msd := new(MockServiceDiscovery)
 			server := NewClusterServer(msd)
@@ -69,6 +69,17 @@ func TestClusterJoinPreservesProcessRegistration(t *testing.T) {
 				expected := info
 				expected.FailureDomain = "rack-2"
 				msd.On("AddNodeWithRegistration", "new", "new:7000", 7, &expected).Return("leader", nil).Once()
+			case "partition-commit":
+				fields["partition_commit_evidence"] = "true"
+				fields["partition_local_commit"] = "true"
+				fields["partition_local_readmission"] = "true"
+				expected := info
+				expected.PartitionCommitEvidence = true
+				expected.PartitionLocalCommit = true
+				expected.PartitionLocalReadmission = true
+				msd.On("AddNodeWithRegistration", "new", "new:7000", 7, &expected).Return("leader", nil).Once()
+			case "invalid-capability":
+				fields["partition_local_commit"] = "yes"
 			case "invalid-domain":
 				fields["failure_domain"] = "invalid label"
 			case "conflicting-domain":
@@ -88,7 +99,7 @@ func TestClusterJoinPreservesProcessRegistration(t *testing.T) {
 				fields["registration"] = `{"unknown":true}`
 			}
 			_, responseErr := server.handleJoinCluster(wire.CommandPayload{Fields: fields})
-			if change == "none" || change == "failure-domain" {
+			if change == "none" || change == "failure-domain" || change == "partition-commit" {
 				require.Nil(t, responseErr)
 			} else {
 				require.NotNil(t, responseErr)
