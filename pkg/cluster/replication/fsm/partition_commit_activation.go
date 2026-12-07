@@ -73,11 +73,11 @@ func (f *BrokerFSM) applyPartitionLocalCommitActivation(data string) interface{}
 	if meta.LocalCommit {
 		return nil
 	}
-	if len(meta.ISR) == 0 || !sameStringSet(meta.Replicas, meta.ISR) {
+	if len(meta.ISR) == 0 || len(meta.Replicas) != definition.ReplicationFactor || !sameStringSet(meta.Replicas, meta.ISR) {
 		return ErrPartitionCommitFenced
 	}
 	for _, broker := range f.brokers {
-		if broker != nil && !broker.PartitionLocalCommit {
+		if broker != nil && (!broker.PartitionLocalCommit || !broker.PartitionLocalReadmission) {
 			return fmt.Errorf("broker %s does not support partition-local commits", broker.ID)
 		}
 	}

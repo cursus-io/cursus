@@ -31,11 +31,12 @@ func (e clusterPartitionReplicationExecutor) usePartitionLocalCommit(task partit
 	if !ch.Config.PartitionLocalCommits || !state.PartitionLocalCommitReady() || definition == nil ||
 		definition.InstanceID == "" || definition.EventSourcing || strings.HasPrefix(task.topic, "__") ||
 		config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) ||
-		len(meta.RecoveryReplicas) != 0 || len(meta.ISR) == 0 || !sameBrokerSet(meta.Replicas, meta.ISR) {
+		len(meta.RecoveryReplicas) != 0 || len(meta.ISR) == 0 || len(meta.Replicas) != definition.ReplicationFactor ||
+		!sameBrokerSet(meta.Replicas, meta.ISR) {
 		return false
 	}
 	for _, broker := range state.GetBrokers() {
-		if !broker.PartitionLocalCommit {
+		if !broker.PartitionLocalCommit || !broker.PartitionLocalReadmission {
 			return false
 		}
 	}

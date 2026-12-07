@@ -92,6 +92,7 @@ func sameStringSet(left, right []string) bool {
 		if _, ok := members[value]; !ok {
 			return false
 		}
+		delete(members, value)
 	}
 	return true
 }

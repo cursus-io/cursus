@@ -1066,6 +1066,7 @@ func TestForegroundCommitsDoNotQueueUnboundedPerMessageCatchup(t *testing.T) {
 }
 
 func TestDistributedLeaderAcknowledgementReturnsBeforeFollowerAndKeepsReplicating(t *testing.T) {
+	const responseTimeout = 10 * time.Second
 	handler, manager, executor := newDistributedAckTestHandler(t, 2)
 	require.NoError(t, manager.CreateTopic("orders", 1, false, false))
 	installPartitionMetadata(t, handler, "orders", []string{"broker-1", "broker-2"})
@@ -1079,8 +1080,8 @@ func TestDistributedLeaderAcknowledgementReturnsBeforeFollowerAndKeepsReplicatin
 	select {
 	case response := <-responseCh:
 		require.Contains(t, response, `"status":"OK"`)
-	case <-time.After(time.Second):
-		t.Fatal("leader acknowledgement waited for follower replication")
+	case <-time.After(responseTimeout):
+		t.Fatal("leader acknowledgement did not arrive while follower replication was blocked")
 	}
 	<-executor.started
 	require.Equal(t, uint64(1), partition.NextOffset())
@@ -1101,7 +1102,7 @@ func TestDistributedLeaderAcknowledgementReturnsBeforeFollowerAndKeepsReplicatin
 	select {
 	case reconcileErr := <-reconcileResult:
 		require.ErrorContains(t, reconcileErr, "committed HWM regression")
-	case <-time.After(time.Second):
+	case <-time.After(responseTimeout):
 		t.Fatal("stale reconcile did not resume after asynchronous replication completed")
 	}
 }

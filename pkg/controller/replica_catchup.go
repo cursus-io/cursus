@@ -155,6 +155,9 @@ func (ch *CommandHandler) applyReplicaCatchup(ctx context.Context, request *repl
 	if metadata.LifecycleEpoch != batch.LifecycleEpoch {
 		return fmt.Errorf("%w: stale replica catch-up lifecycle fence", clusterController.ErrPartitionLeaderFenced)
 	}
+	if metadata.LocalCommit && request == nil {
+		return fmt.Errorf("partition-local catch-up requires the original request")
+	}
 	if !metadata.LocalCommit && metadata.CommittedHWM < batch.CommittedHWM {
 		return fmt.Errorf("replica catch-up HWM regressed: current=%d response=%d", metadata.CommittedHWM, batch.CommittedHWM)
 	}
@@ -248,6 +251,11 @@ func (ch *CommandHandler) applyReplicaCatchup(ctx context.Context, request *repl
 				if err := ch.ESHandler.PrepareCommittedIndex(batch.Topic, batch.Partition); err != nil {
 					return err
 				}
+			}
+		}
+		if metadata.LocalCommit {
+			if err := fsmRef.StageReplicaCatchupCommitEvidence(ctx, *request, batch); err != nil {
+				return err
 			}
 		}
 		var err error

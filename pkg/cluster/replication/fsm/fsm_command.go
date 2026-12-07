@@ -856,15 +856,7 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
-	if !info.PartitionLocalReadmission {
-		for _, meta := range f.partitionMetadata {
-			if meta != nil && meta.LocalISRChanged {
-				f.mu.Unlock()
-				return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_readmission", info.ID)
-			}
-		}
-	}
-	if !info.PartitionLocalCommit && f.hasPartitionLocalCommitAuthorityLocked("") {
+	if (!info.PartitionLocalCommit || !info.PartitionLocalReadmission) && f.hasPartitionLocalCommitAuthorityLocked("") {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_commit_authority", info.ID)
 	}

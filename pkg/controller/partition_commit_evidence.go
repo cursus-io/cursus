@@ -186,10 +186,23 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 	}); err != nil {
 		return err
 	}
+	checkLeadership := func() error {
+		latest, _ := state.GetLeaderElectionState(name, p.ID())
+		if latest == nil || !latest.LocalCommit || latest.Leader != meta.Leader || fsm.PartitionCommitGeneration(latest) != current.generation {
+			return clusterController.ErrPartitionLeaderFenced
+		}
+		return nil
+	}
+	if err := checkLeadership(); err != nil {
+		return err
+	}
 	if err := p.ApplyReplicaHWM(snapshot.CommittedHWM); err != nil {
 		return err
 	}
 	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
+		return err
+	}
+	if err := checkLeadership(); err != nil {
 		return err
 	}
 	ch.verifiedPartitionCommits.Store(key, current)

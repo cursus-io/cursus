@@ -787,6 +787,7 @@ func sameBrokerSet(left, right []string) bool {
 		if _, found := members[brokerID]; !found {
 			return false
 		}
+		delete(members, brokerID)
 	}
 	return true
 }

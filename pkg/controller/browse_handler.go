@@ -22,6 +22,10 @@ const (
 // from a partition. It deliberately never touches the coordinator, joins a
 // group, or commits an offset.
 func (ch *CommandHandler) HandleBrowseMessagesCommand(conn net.Conn, cmd string) {
+	ch.HandleBrowseMessagesCommandContext(context.Background(), conn, cmd)
+}
+
+func (ch *CommandHandler) HandleBrowseMessagesCommandContext(ctx context.Context, conn net.Conn, cmd string) {
 	args := parseKeyValueArgs(cmd[len("BROWSE_MESSAGES "):])
 	topicName := args["topic"]
 	if topicName == "" {
@@ -74,7 +78,7 @@ func (ch *CommandHandler) HandleBrowseMessagesCommand(conn net.Conn, cmd string)
 		return
 	}
 	if ch.isDistributed() {
-		if err := ch.verifyPartitionCommitLeadership(context.Background(), topicName, p); err != nil {
+		if err := ch.verifyPartitionCommitLeadership(ctx, topicName, p); err != nil {
 			writeBrowseError(conn, "partition_recovery_pending")
 			return
 		}

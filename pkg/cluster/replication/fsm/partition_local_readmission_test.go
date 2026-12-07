@@ -58,6 +58,7 @@ func TestPartitionLocalCommitActivationKeepsCompactedTopicOnRaft(t *testing.T) {
 	fsm := NewBrokerFSM(nil, nil)
 	definition := topic.DefaultDefinition("orders", nil)
 	definition.InstanceID = "orders-instance"
+	definition.ReplicationFactor = 1
 	definition.Policy.CleanupPolicy = config.CleanupPolicyCompact
 	fsm.topicState["orders"] = &definition
 	meta := &PartitionMetadata{
@@ -65,7 +66,7 @@ func TestPartitionLocalCommitActivationKeepsCompactedTopicOnRaft(t *testing.T) {
 		Replicas: []string{"leader"}, ISR: []string{"leader"}, CommittedHWMKnown: true,
 	}
 	fsm.partitionMetadata["orders-0"] = meta
-	fsm.brokers["leader"] = &BrokerInfo{ID: "leader", PartitionLocalCommit: true}
+	fsm.brokers["leader"] = &BrokerInfo{ID: "leader", PartitionLocalCommit: true, PartitionLocalReadmission: true}
 	cmd := PartitionLocalCommitActivation{
 		Topic: "orders", InstanceID: definition.InstanceID, Leader: "leader", Generation: PartitionCommitGeneration(meta),
 	}
@@ -75,6 +76,15 @@ func TestPartitionLocalCommitActivationKeepsCompactedTopicOnRaft(t *testing.T) {
 	require.False(t, meta.LocalCommit)
 
 	definition.Policy.CleanupPolicy = config.CleanupPolicyDelete
+	definition.ReplicationFactor = 2
+	require.Equal(t, ErrPartitionCommitFenced, fsm.applyPartitionLocalCommitActivation(string(data)), "temporary replica assignments cannot activate")
+	meta.Replicas = []string{"leader", "second"}
+	meta.ISR = []string{"leader", "leader"}
+	require.Equal(t, ErrPartitionCommitFenced, fsm.applyPartitionLocalCommitActivation(string(data)), "a duplicate ISR entry is not an additional replica")
+
+	definition.ReplicationFactor = 1
+	meta.Replicas = []string{"leader"}
+	meta.ISR = []string{"leader"}
 	require.Nil(t, fsm.applyPartitionLocalCommitActivation(string(data)))
 	require.True(t, meta.LocalCommit)
 }

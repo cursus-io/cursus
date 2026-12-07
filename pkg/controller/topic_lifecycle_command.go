@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/cursus-io/cursus/pkg/eventsource"
-	"github.com/cursus-io/cursus/pkg/types"
 )
 
 // lifecycleTopicName extracts the topic affected by a lifecycle-sensitive command.
@@ -20,7 +19,9 @@ func lifecycleTopicName(input commandInput) string {
 	}
 	switch input.Name {
 	case "REPLICATE_MESSAGE", "REPLICATE_COMMIT_EVIDENCE", "PARTITION_LOCAL_READMIT":
-		var command types.MessageCommand
+		var command struct {
+			Topic string `json:"topic"`
+		}
 		if json.Unmarshal([]byte(commandPayload(input.Raw)), &command) == nil {
 			return command.Topic
 		}

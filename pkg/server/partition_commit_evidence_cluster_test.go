@@ -406,6 +406,38 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	require.Equal(t, before.ISRRevision, afterRejected.ISRRevision)
 
 	fetcher := &countedReadmissionFetch{client: clusterclient.NewSecureTCPClusterClient(returning.config.InternalAuthToken, nil)}
+	staged := make(chan struct{}, 1)
+	returning.handler.Cluster.StartReplicaCatchupVerified(t.Context(), fetcher, func(ctx context.Context, request fsm.ReplicaCatchupRequest, batch fsm.ReplicaCatchupBatch) (*topic.ReplicaCatchupWitness, error) {
+		witness, err := returning.handler.ApplyReplicaCatchupVerified(ctx, request, batch)
+		if err != nil || !request.LocalCommit || !batch.Verified {
+			return witness, err
+		}
+		select {
+		case staged <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	select {
+	case <-staged:
+	case <-time.After(12 * time.Second):
+		t.Fatal("returning broker did not stage its verified cut")
+	}
+	stagedEvidence, err := returning.raft.GetFSM().ReadLocalCommitEvidence(key)
+	require.NoError(t, err)
+	require.Equal(t, uint64(numRecords+3), stagedEvidence.Boundary.End)
+	require.NoError(t, returning.stop())
+	returning = startCommitEvidenceTestNode(t, restarted.config, restarted.id)
+	registerCommitEvidenceTestNode(t, metadataLeader, returning)
+	live = append(survivors, returning)
+	awaitCommitEvidenceRegistrations(t, live)
+	stillOutside, _ := returning.raft.GetFSM().GetLeaderElectionState(name, 0)
+	require.NotNil(t, stillOutside)
+	require.NotContains(t, stillOutside.ISR, returning.id)
+	resumedEvidence, err := returning.raft.GetFSM().ReadLocalCommitEvidence(key)
+	require.NoError(t, err)
+	require.Equal(t, stagedEvidence, resumedEvidence)
 	returning.handler.Cluster.StartReplicaCatchupVerified(t.Context(), fetcher, returning.handler.ApplyReplicaCatchupVerified)
 	require.Eventually(t, func() bool {
 		for _, node := range live {

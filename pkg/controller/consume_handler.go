@@ -47,7 +47,7 @@ func (ch *CommandHandler) HandleConsumeCommand(conn net.Conn, rawCmd string, ctx
 	if err != nil {
 		return 0, err
 	}
-	if err := ch.checkPartitionLeaderOrRedirect(conn, cArgs.TopicName, cArgs.PartitionID); err != nil {
+	if err := ch.checkPartitionLeaderOrRedirect(ctx.RequestContext(), conn, cArgs.TopicName, cArgs.PartitionID); err != nil {
 		if err.Error() == "not partition leader" {
 			return 0, nil
 		}
@@ -343,7 +343,7 @@ func (ch *CommandHandler) HandleStreamCommand(conn net.Conn, rawCmd string, ctx 
 	}
 	ctx.ConsumerGroup = cArgs.GroupName
 
-	if err := ch.checkPartitionLeaderOrRedirect(conn, cArgs.TopicName, cArgs.PartitionID); err != nil {
+	if err := ch.checkPartitionLeaderOrRedirect(ctx.RequestContext(), conn, cArgs.TopicName, cArgs.PartitionID); err != nil {
 		if err.Error() == "not partition leader" {
 			return ErrStreamRejected
 		}
@@ -436,7 +436,7 @@ func (ch *CommandHandler) validateConsumeSyntax(cmd, raw string) string {
 
 // checkPartitionLeaderOrRedirect checks if this broker is the leader for the given partition.
 // If not, writes a NOT_LEADER redirect with the partition leader's client address.
-func (ch *CommandHandler) checkPartitionLeaderOrRedirect(conn net.Conn, topicName string, partitionID int) error {
+func (ch *CommandHandler) checkPartitionLeaderOrRedirect(ctx context.Context, conn net.Conn, topicName string, partitionID int) error {
 	if !ch.Config.EnabledDistribution || ch.Cluster == nil || ch.Cluster.Router == nil {
 		return nil
 	}
@@ -444,9 +444,11 @@ func (ch *CommandHandler) checkPartitionLeaderOrRedirect(conn net.Conn, topicNam
 	if ch.Cluster.IsAuthorized(topicName, partitionID) {
 		if local := ch.TopicManager.GetTopic(topicName); local != nil {
 			if p, err := local.GetPartition(partitionID); err == nil {
-				if err := ch.verifyPartitionCommitLeadership(context.Background(), topicName, p); err != nil {
-					_ = util.WriteWithLength(conn, []byte("ERROR: partition_recovery_pending"))
-					return err
+				if err := ch.verifyPartitionCommitLeadership(ctx, topicName, p); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return fmt.Errorf("ERROR: partition_recovery_pending reason=%q", err.Error())
 				}
 			}
 		}

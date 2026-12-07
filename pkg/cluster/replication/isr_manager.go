@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -202,6 +203,9 @@ func (i *ISRManager) SubmitCatchupProofs(nodeID string, proofs []fsm.ISRCatchupP
 	for _, proof := range proofs {
 		if isEmptyISRRecoveryProof(proof) {
 			if err := i.fsm.ValidateEmptyISRRecoveryProof(proof); err != nil {
+				if errors.Is(err, fsm.ErrPartitionCommitFenced) {
+					continue
+				}
 				recordISRProof(ISRProofOutcomeRejected, ISRProofReasonValidation)
 				return err
 			}
@@ -299,9 +303,16 @@ func (i *ISRManager) tryEmptyISRRecovery(key string) error {
 		var err error
 		command, ready, err = i.fsm.BuildISREmptyRecoveryCommand(proofs)
 		if err != nil || !ready {
+			fenced := errors.Is(err, fsm.ErrPartitionCommitFenced)
 			i.proofMu.Lock()
 			delete(i.emptyRecoveryActive, key)
+			if fenced {
+				delete(i.emptyProofs, key)
+			}
 			i.proofMu.Unlock()
+			if fenced {
+				return nil
+			}
 			return err
 		}
 		i.proofMu.Lock()
@@ -314,12 +325,13 @@ func (i *ISRManager) tryEmptyISRRecovery(key string) error {
 	}
 	i.proofMu.Lock()
 	delete(i.emptyRecoveryActive, key)
-	if err == nil {
+	fenced := errors.Is(err, fsm.ErrPartitionCommitFenced)
+	if err == nil || fenced {
 		delete(i.emptyPending, key)
 		delete(i.emptyProofs, key)
 	}
 	i.proofMu.Unlock()
-	if err != nil {
+	if err != nil && !fenced {
 		return fmt.Errorf("apply empty ISR recovery for %s: %w", key, err)
 	}
 	return nil

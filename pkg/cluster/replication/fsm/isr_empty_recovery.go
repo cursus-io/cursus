@@ -52,6 +52,9 @@ func (f *BrokerFSM) validateEmptyISRRecoveryProofLocked(proof ISRCatchupProof) e
 	if metadata == nil {
 		return fmt.Errorf("partition metadata %s not found", key)
 	}
+	if metadata.LocalCommit {
+		return ErrPartitionCommitFenced
+	}
 	if len(metadata.ISR) != 0 {
 		return fmt.Errorf("partition %s ISR is no longer empty", key)
 	}

@@ -105,11 +105,9 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 	if err != nil {
 		return empty, err
 	}
-	if request.Readmission && cut != request.Evidence.Boundary {
-		return empty, partitioncommit.ErrConflict
-	}
-	if start == request.Evidence.Boundary.Start && request.Evidence.Boundary != (partitioncommit.Boundary{}) &&
-		cut.Digest != request.Evidence.Boundary.Digest {
+	// Equal offsets do not certify equal data. Until peers can exchange
+	// a digest for the shared retained range, a different anchor cannot vote.
+	if cut != request.Evidence.Boundary {
 		return empty, partitioncommit.ErrConflict
 	}
 	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
@@ -134,6 +132,35 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 		return empty, err
 	}
 	return evidence, nil
+}
+
+// StageReplicaCatchupCommitEvidence runs inside the receiver recovery fence.
+// The returning replica saves the verified and synced cut before advancing its
+// checkpoint. It still cannot vote until the leader verifies and admits it.
+func (f *BrokerFSM) StageReplicaCatchupCommitEvidence(ctx context.Context, request ReplicaCatchupRequest, batch ReplicaCatchupBatch) error {
+	authority := request.localAuthority
+	if f.partitionCommitStore == nil || !request.LocalCommit || authority == nil || !authority.meta.LocalCommit ||
+		batch.Topic != request.Topic || batch.Partition != request.Partition || batch.BrokerID != f.partitionCommitBroker ||
+		batch.SourceBroker != request.Leader || !batch.Verified || batch.TruncateTo != nil ||
+		batch.CommittedHWM < authority.meta.CommittedHWM || authority.partition.NextOffset() != batch.CommittedHWM ||
+		authority.definition.InstanceID == "" {
+		return partitioncommit.ErrFenced
+	}
+	if err := f.validateReplicaRequestAuthority(request); err != nil {
+		return err
+	}
+	p := authority.partition
+	boundary, content, err := partitioncommit.ReadBoundary(ctx, partitionRetainedLog{p}, p.GetFirstOffset(), batch.CommittedHWM)
+	if err != nil {
+		return err
+	}
+	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
+		return err
+	}
+	return f.partitionCommitStore.InstallCommitted(
+		partitioncommit.Partition{TopicInstanceID: authority.definition.InstanceID, ID: request.Partition},
+		partitioncommit.Evidence{Generation: PartitionCommitGeneration(&authority.meta), Boundary: boundary},
+	)
 }
 
 type partitionRetainedLog struct{ *topic.Partition }
