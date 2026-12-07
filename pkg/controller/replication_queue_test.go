@@ -198,6 +198,13 @@ func replicationTaskForMode(executor *barrierReplicationExecutor, mode ackpolicy
 	}
 }
 
+func TestCommitEvidenceStopsBeforeWorkWhenContextIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	executor := clusterPartitionReplicationExecutor{}
+	require.ErrorIs(t, executor.persistCommitEvidence(ctx, partitionReplicationTask{}, true), context.Canceled)
+}
+
 func TestAllAcknowledgementWaitsForISRAndCommit(t *testing.T) {
 	executor := newBarrierReplicationExecutor()
 	coordinator := newPartitionReplicationCoordinator(2, executor)

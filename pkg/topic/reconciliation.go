@@ -26,6 +26,12 @@ func (p *Partition) ValidateReconciliationRecord(marker error, message types.Mes
 	return nil
 }
 
+// CompletePendingPartitionCommit clears the exact marker after the caller
+// has certified the retained tail. The compare-and-clear never mutates disk.
+func (p *Partition) CompletePendingPartitionCommit(pending PendingPartitionCommit, hwm uint64) error {
+	return p.CompleteReconciliation(pending.marker, hwm)
+}
+
 // CompleteReconciliation clears only a caller-validated outcome after its exact
 // retained tail is committed. It never truncates, rewrites, or advances HWM.
 func (p *Partition) CompleteReconciliation(marker error, hwm uint64) error {
@@ -35,7 +41,7 @@ func (p *Partition) CompleteReconciliation(marker error, hwm uint64) error {
 	defer p.recoveryMu.Unlock()
 	if marker == nil || p.reconciliationErr != marker || p.recoveryErr != nil || p.snapshotRecovery || p.closed ||
 		!p.hwmAuthoritative || p.HWM != hwm || p.LEO.Load() != hwm {
-		return fmt.Errorf("stream reconciliation is not committed at the verified boundary")
+		return fmt.Errorf("partition reconciliation is not committed at the verified boundary")
 	}
 	p.reconciliationErr = nil
 	return nil

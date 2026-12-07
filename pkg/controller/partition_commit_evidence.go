@@ -20,10 +20,16 @@ func (e clusterPartitionReplicationExecutor) reconfirmPartitionLocalCommit(task 
 	if meta == nil || !meta.LocalCommit {
 		return nil
 	}
-	return e.persistCommitEvidence(task)
+	return e.persistCommitEvidence(task.commitContext, task, false)
 }
 
-func (e clusterPartitionReplicationExecutor) persistCommitEvidence(task partitionReplicationTask) error {
+func (e clusterPartitionReplicationExecutor) persistCommitEvidence(ctx context.Context, task partitionReplicationTask, exact bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ch := e.handler
 	state := ch.Cluster.RaftManager.GetFSM()
 	if !state.HasPartitionCommitStore() {
@@ -38,7 +44,7 @@ func (e clusterPartitionReplicationExecutor) persistCommitEvidence(task partitio
 		return partitioncommit.ErrFenced
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultFSMApplyTimeout)
+	ctx, cancel := context.WithTimeout(ctx, DefaultFSMApplyTimeout)
 	defer cancel()
 	start := task.partitionRef.GetFirstOffset()
 	boundary, _, err := partitioncommit.ReadAppendedBoundary(ctx, task.partitionRef, start, task.commitHWM)
@@ -46,11 +52,12 @@ func (e clusterPartitionReplicationExecutor) persistCommitEvidence(task partitio
 		return err
 	}
 	request := partitioncommit.WitnessRequest{
-		Topic:       task.topic,
-		Partition:   partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
-		Leader:      task.snapshot.Leader,
-		LocalCommit: meta.LocalCommit,
-		Evidence:    partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
+		Topic:        task.topic,
+		Partition:    partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
+		Leader:       task.snapshot.Leader,
+		LocalCommit:  meta.LocalCommit,
+		RequireExact: exact,
+		Evidence:     partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
 	}
 	return ch.replicateCommitEvidence(ctx, state, task, request)
 }
@@ -120,7 +127,10 @@ func (ch *CommandHandler) handleReplicateCommitEvidence(command string, client *
 
 	ctx, cancel := context.WithTimeout(client.RequestContext(), DefaultFSMApplyTimeout)
 	defer cancel()
-	release := p.BeginReplicationMutation()
+	release, err := p.BeginReplicationMutationContext(ctx)
+	if err != nil {
+		return "ERROR: commit_evidence_authority_pending"
+	}
 	defer release()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
@@ -164,10 +174,12 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 		return err
 	}
 	current := verifiedPartitionCommit{partition: p, generation: fsm.PartitionCommitGeneration(meta), content: content}
-	if verified, ok := ch.verifiedPartitionCommits.Load(key); ok && verified == current {
+	pending, hasPending := p.PendingPartitionCommitState()
+	if verified, ok := ch.verifiedPartitionCommits.Load(key); ok && verified == current && !hasPending {
 		return nil
 	}
-	if err := state.VerifyLocalCommitEvidence(ctx, name, p); err != nil {
+	verifiedEvidence, err := state.VerifyLocalCommitEvidence(ctx, name, p)
+	if err != nil {
 		return err
 	}
 	// A receipt may have survived an interrupted commit on only some
@@ -181,9 +193,9 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 		return clusterController.ErrPartitionLeaderFenced
 	}
 	executor := clusterPartitionReplicationExecutor{handler: ch}
-	if err := executor.persistCommitEvidence(partitionReplicationTask{
-		topic: name, partition: p.ID(), partitionRef: p, snapshot: snapshot, commitHWM: snapshot.CommittedHWM,
-	}); err != nil {
+	if err := executor.persistCommitEvidence(ctx, partitionReplicationTask{
+		topic: name, partition: p.ID(), partitionRef: p, snapshot: snapshot, commitHWM: verifiedEvidence.Boundary.End,
+	}, true); err != nil {
 		return err
 	}
 	checkLeadership := func() error {
@@ -196,7 +208,7 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 	if err := checkLeadership(); err != nil {
 		return err
 	}
-	if err := p.ApplyReplicaHWM(snapshot.CommittedHWM); err != nil {
+	if err := p.ApplyReplicaHWM(verifiedEvidence.Boundary.End); err != nil {
 		return err
 	}
 	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
@@ -204,6 +216,16 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 	}
 	if err := checkLeadership(); err != nil {
 		return err
+	}
+	// Only the current ISR's exact certified cut can release the marker.
+	// Preserve unresolved tails and let CompletePendingPartitionCommit
+	// compare the marker and final position without truncating anything.
+	if hasPending && pending.Leader == snapshot.Leader && pending.LeaderEpoch == snapshot.LeaderEpoch &&
+		pending.LifecycleEpoch == snapshot.LifecycleEpoch && pending.PartitionCount == snapshot.PartitionCount &&
+		verifiedEvidence.Boundary.End >= pending.TargetHWM && p.NextOffset() == verifiedEvidence.Boundary.End {
+		if err := p.CompletePendingPartitionCommit(pending, verifiedEvidence.Boundary.End); err != nil {
+			return err
+		}
 	}
 	ch.verifiedPartitionCommits.Store(key, current)
 	return nil

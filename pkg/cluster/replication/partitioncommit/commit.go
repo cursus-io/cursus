@@ -36,6 +36,7 @@ type WitnessRequest struct {
 	Leader            string
 	LocalCommit       bool
 	Readmission       bool
+	RequireExact      bool `json:",omitempty"`
 	SourceIncarnation string
 	Target            Replica
 	Evidence          Evidence

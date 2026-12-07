@@ -20,6 +20,7 @@ import (
 var errReplicationQueueClosed = errors.New("replication queue closed")
 
 type partitionReplicationTask struct {
+	commitContext   context.Context
 	topic           string
 	partition       int
 	command         types.MessageCommand
@@ -369,6 +370,7 @@ func (l *partitionReplicationLane) run() {
 // process replicates under the task's ownership fence and resolves its commit
 // before completion; an uncertain outcome retains the tail for reconciliation.
 func (l *partitionReplicationLane) process(task partitionReplicationTask) {
+	task.commitContext = l.owner.ctx
 	backoff := 25 * time.Millisecond
 	failures := uint64(0)
 	var transactionStateLagSince time.Time

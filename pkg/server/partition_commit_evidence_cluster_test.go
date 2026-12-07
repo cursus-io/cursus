@@ -250,6 +250,31 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	}
 	oldWitness, err := candidate.raft.GetFSM().ReadLocalCommitEvidence(key)
 	require.NoError(t, err)
+	activePartition, err := active.handler.TopicManager.GetTopic(name).GetPartition(0)
+	require.NoError(t, err)
+	verified, err := active.raft.GetFSM().VerifyLocalCommitEvidence(context.Background(), name, activePartition)
+	require.NoError(t, err)
+	require.Equal(t, uint64(numRecords), verified.Boundary.End, "verification returns the durable cut rather than the activation watermark")
+
+	candidatePartition, err := candidate.handler.TopicManager.GetTopic(name).GetPartition(0)
+	require.NoError(t, err)
+	stale, _, err := partitioncommit.ReadAppendedBoundary(context.Background(), candidatePartition, candidatePartition.GetFirstOffset(), uint64(numRecords-1))
+	require.NoError(t, err)
+	_, err = candidate.raft.GetFSM().RecordCommitEvidence(context.Background(), name, candidatePartition, partitioncommit.WitnessRequest{
+		Topic: name, Partition: key, Leader: active.id, LocalCommit: true, RequireExact: true,
+		Target:   partitioncommit.Replica{ID: candidate.id, Incarnation: candidate.handler.Cluster.BrokerIncarnationID()},
+		Evidence: partitioncommit.Evidence{Generation: oldWitness.Generation, Boundary: stale},
+	})
+	require.ErrorIs(t, err, partitioncommit.ErrRegression, "a larger receipt cannot certify a lower recovery cut")
+	retained, err := candidate.raft.GetFSM().ReadLocalCommitEvidence(key)
+	require.NoError(t, err)
+	require.Equal(t, oldWitness, retained)
+	metaBeforeRestart, _ := active.raft.GetFSM().GetLeaderElectionState(name, 0)
+	pending := activePartition.MarkUncertainPartitionCommit(topic.UncertainPartitionCommit{
+		Cause: partitioncommit.ErrCommitUncertain, Leader: active.id, LeaderEpoch: metaBeforeRestart.LeaderEpoch,
+		LifecycleEpoch: metaBeforeRestart.LifecycleEpoch, PartitionCount: metaBeforeRestart.PartitionCount, TargetHWM: uint64(numRecords),
+	})
+	require.ErrorIs(t, pending.Cause, partitioncommit.ErrCommitUncertain)
 	require.NoError(t, candidate.stop())
 	restarted := startCommitEvidenceTestNode(t, candidate.config, candidate.id)
 	registerCommitEvidenceTestNode(t, nodes[0], restarted)
@@ -260,6 +285,19 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 		member := restarted.raft.GetFSM().GetBroker(restarted.id)
 		return member != nil && member.IncarnationEpoch > 1
 	}, 10*time.Second, 25*time.Millisecond)
+	switchPeers := []*commitEvidenceTestNode{restarted}
+	for _, node := range nodes {
+		if node != candidate {
+			switchPeers = append(switchPeers, node)
+		}
+	}
+	awaitCommitEvidenceRegistrations(t, switchPeers)
+	metaAfterRestart, _ := active.raft.GetFSM().GetLeaderElectionState(name, 0)
+	require.Equal(t, metaBeforeRestart.LeaderEpoch, metaAfterRestart.LeaderEpoch)
+	require.Greater(t, metaAfterRestart.ISRRevision, metaBeforeRestart.ISRRevision)
+	browseCommitEvidenceTestNode(t, active, name, numRecords)
+	require.NoError(t, activePartition.RecoveryError(), "the same leader clears an exact cut only after the changed ISR certifies it")
+	require.Equal(t, uint64(numRecords), activePartition.NextOffset())
 
 	response = nodes[0].handler.HandleCommand("ELECT_LEADER topic="+name+" partition=0 broker="+restarted.id, controller.NewClientContext("", 0))
 	require.True(t, strings.HasPrefix(response, "OK"), response)
@@ -272,12 +310,6 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	require.NoError(t, err)
 	require.Greater(t, promoted.Generation.LeaderEpoch, oldWitness.Generation.LeaderEpoch)
 	require.Equal(t, oldWitness.Boundary, promoted.Boundary, "promotion must fence without losing the acknowledged cut")
-	switchPeers := []*commitEvidenceTestNode{restarted}
-	for _, node := range nodes {
-		if node != candidate {
-			switchPeers = append(switchPeers, node)
-		}
-	}
 	awaitCommitEvidenceRegistrations(t, switchPeers)
 	publish(restarted, numRecords, switchPeers...)
 	browseCommitEvidenceTestNode(t, restarted, name, numRecords+1)

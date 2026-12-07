@@ -963,8 +963,10 @@ func (f *BrokerFSM) ValidateLocalLeaderLogs(brokerID string) error {
 		if partition.NextOffset() < meta.CommittedHWM {
 			return fmt.Errorf("local leader %s is missing committed data for %s: leo=%d hwm=%d", brokerID, key, partition.NextOffset(), meta.CommittedHWM)
 		}
-		if err := f.VerifyLocalCommitEvidence(context.Background(), key[:idx], partition); err != nil {
-			return fmt.Errorf("verify recovered leader partition %s: %w", key, err)
+		if meta.LocalCommit {
+			if _, err := f.VerifyLocalCommitEvidence(context.Background(), key[:idx], partition); err != nil {
+				return fmt.Errorf("verify recovered leader partition %s: %w", key, err)
+			}
 		}
 	}
 	return nil

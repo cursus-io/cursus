@@ -45,6 +45,10 @@ func (e clusterPartitionReplicationExecutor) usePartitionLocalCommit(task partit
 
 func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partitionReplicationTask) (partitionCommitResult, error) {
 	result := partitionCommitResult{hwm: task.commitHWM}
+	ctx := task.commitContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ch := e.handler
 	state := ch.Cluster.RaftManager.GetFSM()
 	if !state.HasPartitionCommitStore() {
@@ -62,12 +66,12 @@ func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partiti
 		// before making the one-way authority change for this partition.
 		seed := task
 		seed.commitHWM = meta.CommittedHWM
-		if err := e.persistCommitEvidence(seed); err != nil {
+		if err := e.persistCommitEvidence(ctx, seed, false); err != nil {
 			return result, err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), DefaultFSMApplyTimeout)
+		activationCtx, cancel := context.WithTimeout(ctx, DefaultFSMApplyTimeout)
 		defer cancel()
-		_, err := ch.applyViaLeaderContext(ctx, "PARTITION_LOCAL_COMMIT_ACTIVATE", map[string]interface{}{
+		_, err := ch.applyViaLeaderContext(activationCtx, "PARTITION_LOCAL_COMMIT_ACTIVATE", map[string]interface{}{
 			"Topic":        task.topic,
 			"Partition":    task.partition,
 			"InstanceID":   definition.InstanceID,
@@ -87,12 +91,12 @@ func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partiti
 			}
 			select {
 			case <-ticker.C:
-			case <-ctx.Done():
-				return result, fmt.Errorf("partition commit activation did not apply locally: %w", ctx.Err())
+			case <-activationCtx.Done():
+				return result, fmt.Errorf("partition commit activation did not apply locally: %w", activationCtx.Err())
 			}
 		}
 	}
-	if err := e.persistCommitEvidence(task); err != nil {
+	if err := e.persistCommitEvidence(ctx, task, false); err != nil {
 		return result, err
 	}
 	result.accepted = true
