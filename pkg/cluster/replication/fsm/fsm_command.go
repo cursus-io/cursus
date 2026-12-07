@@ -856,7 +856,7 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
-	if (!info.PartitionLocalCommit || !info.PartitionLocalReadmission) && f.hasPartitionLocalCommitAuthorityLocked("") {
+	if (!info.PartitionCommitEvidence || !info.PartitionLocalCommit || !info.PartitionLocalReadmission) && f.hasPartitionLocalCommitAuthorityLocked("") {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_commit_authority", info.ID)
 	}

@@ -58,6 +58,9 @@ func localRegistrationCurrent(sd clusterController.ServiceDiscovery, state *fsm.
 		actual.FailureDomain == wanted.FailureDomain &&
 		actual.RecoveryProtocol == wanted.RecoveryProtocol && actual.LifecycleProtocol == wanted.LifecycleProtocol &&
 		actual.ConsumerRoutingReady == wanted.ConsumerRoutingReady &&
+		actual.PartitionCommitEvidence == wanted.PartitionCommitEvidence &&
+		actual.PartitionLocalCommit == wanted.PartitionLocalCommit &&
+		actual.PartitionLocalReadmission == wanted.PartitionLocalReadmission &&
 		state.TransactionCoordinatorShardCount() == shards
 }
 

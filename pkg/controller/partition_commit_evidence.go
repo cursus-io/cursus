@@ -20,10 +20,10 @@ func (e clusterPartitionReplicationExecutor) reconfirmPartitionLocalCommit(task 
 	if meta == nil || !meta.LocalCommit {
 		return nil
 	}
-	return e.persistCommitEvidence(task.commitContext, task, false)
+	return e.persistCommitEvidence(task.commitContext, task)
 }
 
-func (e clusterPartitionReplicationExecutor) persistCommitEvidence(ctx context.Context, task partitionReplicationTask, exact bool) error {
+func (e clusterPartitionReplicationExecutor) persistCommitEvidence(ctx context.Context, task partitionReplicationTask) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -52,12 +52,11 @@ func (e clusterPartitionReplicationExecutor) persistCommitEvidence(ctx context.C
 		return err
 	}
 	request := partitioncommit.WitnessRequest{
-		Topic:        task.topic,
-		Partition:    partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
-		Leader:       task.snapshot.Leader,
-		LocalCommit:  meta.LocalCommit,
-		RequireExact: exact,
-		Evidence:     partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
+		Topic:       task.topic,
+		Partition:   partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
+		Leader:      task.snapshot.Leader,
+		LocalCommit: meta.LocalCommit,
+		Evidence:    partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
 	}
 	return ch.replicateCommitEvidence(ctx, state, task, request)
 }
@@ -127,17 +126,38 @@ func (ch *CommandHandler) handleReplicateCommitEvidence(command string, client *
 
 	ctx, cancel := context.WithTimeout(client.RequestContext(), DefaultFSMApplyTimeout)
 	defer cancel()
-	release, err := p.BeginReplicationMutationContext(ctx)
-	if err != nil {
-		return "ERROR: commit_evidence_authority_pending"
+	if request.Recovery != nil {
+		lock := ch.partitionWriteLock(request.Topic, p.ID())
+		if err := lock.LockContext(ctx); err != nil {
+			return "ERROR: commit_evidence_authority_pending"
+		}
+		defer lock.Unlock()
 	}
-	defer release()
+	if request.Recovery == nil || request.Recovery.Operation == partitioncommit.RecoveryFetch {
+		release, err := p.BeginReplicationMutationContext(ctx)
+		if err != nil {
+			return "ERROR: commit_evidence_authority_pending"
+		}
+		defer release()
+	}
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		_, err = state.RecordCommitEvidence(ctx, request.Topic, p, request)
-		if err == nil {
-			return "OK"
+		if request.Recovery != nil {
+			var result partitioncommit.RecoveryReply
+			result, err = handleCommitRecovery(ctx, state, p, request)
+			if err == nil {
+				payload, encodeErr := json.Marshal(result)
+				if encodeErr != nil {
+					return "ERROR: commit_evidence_failed"
+				}
+				return string(payload)
+			}
+		} else {
+			_, err = state.RecordCommitEvidence(ctx, request.Topic, p, request)
+			if err == nil {
+				return "OK"
+			}
 		}
 		if !errors.Is(err, partitioncommit.ErrAuthorityPending) {
 			return fmt.Sprintf("ERROR: commit_evidence_failed reason=%q", err.Error())
@@ -156,12 +176,43 @@ type verifiedPartitionCommit struct {
 	content    disk.ContentGeneration
 }
 
-func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, name string, p *topic.Partition) error {
+func (ch *CommandHandler) verifyPartitionCommitReadLeadership(ctx context.Context, name string, p *topic.Partition) error {
 	state := ch.Cluster.RaftManager.GetFSM()
 	if state == nil {
 		return nil
 	}
 	meta, _ := state.GetLeaderElectionState(name, p.ID())
+	if meta == nil || !meta.LocalCommit {
+		return nil
+	}
+	if meta.Leader != ch.Cluster.BrokerID() {
+		return partitioncommit.ErrFenced
+	}
+	key := fmt.Sprintf("%s-%d", name, p.ID())
+	if cached, ok := ch.verifiedPartitionCommits.Load(key); ok {
+		verified := cached.(verifiedPartitionCommit)
+		if _, pending := p.PendingPartitionCommitState(); !pending && verified.partition == p &&
+			verified.generation == fsm.PartitionCommitGeneration(meta) &&
+			p.CheckReplicaContentGeneration(ctx, verified.content) == nil {
+			return nil
+		}
+	}
+	lock := ch.partitionWriteLock(name, p.ID())
+	if err := lock.LockContext(ctx); err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	return ch.verifyPartitionCommitLeadership(ctx, name, p)
+}
+
+// The caller owns the partition write lock, including while pulling a suffix
+// into a newly elected leader. Older queued writes cannot overtake repair.
+func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, name string, p *topic.Partition) error {
+	state := ch.Cluster.RaftManager.GetFSM()
+	if state == nil {
+		return nil
+	}
+	meta, definition := state.GetLeaderElectionState(name, p.ID())
 	if meta == nil || !meta.LocalCommit {
 		return nil
 	}
@@ -178,13 +229,9 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 	if verified, ok := ch.verifiedPartitionCommits.Load(key); ok && verified == current && !hasPending {
 		return nil
 	}
-	verifiedEvidence, err := state.VerifyLocalCommitEvidence(ctx, name, p)
-	if err != nil {
-		return err
+	if definition == nil {
+		return partitioncommit.ErrFenced
 	}
-	// A receipt may have survived an interrupted commit on only some
-	// replicas. Certify the recovered boundary with the current ISR before
-	// serving reads or writes in this process and generation.
 	snapshot, err := ch.Cluster.GetPartitionReplicationSnapshot(name, p.ID())
 	if err != nil {
 		return err
@@ -192,10 +239,8 @@ func (ch *CommandHandler) verifyPartitionCommitLeadership(ctx context.Context, n
 	if snapshot.LeaderEpoch != meta.LeaderEpoch || snapshot.LifecycleEpoch != meta.LifecycleEpoch || snapshot.ISRRevision != meta.ISRRevision {
 		return clusterController.ErrPartitionLeaderFenced
 	}
-	executor := clusterPartitionReplicationExecutor{handler: ch}
-	if err := executor.persistCommitEvidence(ctx, partitionReplicationTask{
-		topic: name, partition: p.ID(), partitionRef: p, snapshot: snapshot, commitHWM: verifiedEvidence.Boundary.End,
-	}, true); err != nil {
+	verifiedEvidence, err := ch.recoverPartitionCommitBoundary(ctx, state, name, p, meta, definition, snapshot)
+	if err != nil {
 		return err
 	}
 	checkLeadership := func() error {

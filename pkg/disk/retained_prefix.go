@@ -76,16 +76,23 @@ func (c retainedPrefixCheckpoint) result() RetainedPrefixResult {
 // checkpoints. Completed chunks survive cancellation; unfinished chunks do not.
 // Callers must not hold partition locks while building a proof.
 func (d *DiskHandler) RetainedPrefixContext(ctx context.Context, start, end uint64) (RetainedPrefixResult, error) {
-	return d.retainedPrefixContext(ctx, start, end, true)
+	return d.retainedPrefixContext(ctx, start, end, true, nil)
 }
 
 // CommitPrefixContext fingerprints flushed records without changing the data
 // fsync policy of the append that produced them.
 func (d *DiskHandler) CommitPrefixContext(ctx context.Context, start, end uint64) (RetainedPrefixResult, error) {
-	return d.retainedPrefixContext(ctx, start, end, false)
+	return d.retainedPrefixContext(ctx, start, end, false, nil)
 }
 
-func (d *DiskHandler) retainedPrefixContext(ctx context.Context, start, end uint64, syncData bool) (RetainedPrefixResult, error) {
+// MeasureCommitPrefixContext keeps hash work separate from the comparable proof.
+func (d *DiskHandler) MeasureCommitPrefixContext(ctx context.Context, start, end uint64) (RetainedPrefixResult, uint64, error) {
+	var hashed uint64
+	result, err := d.retainedPrefixContext(ctx, start, end, false, &hashed)
+	return result, hashed, err
+}
+
+func (d *DiskHandler) retainedPrefixContext(ctx context.Context, start, end uint64, syncData bool, hashed *uint64) (RetainedPrefixResult, error) {
 	if ctx == nil {
 		return RetainedPrefixResult{}, fmt.Errorf("retained prefix requires context")
 	}
@@ -94,6 +101,10 @@ func (d *DiskHandler) retainedPrefixContext(ctx context.Context, start, end uint
 		return RetainedPrefixResult{}, err
 	}
 	defer unlock()
+	if hashed != nil {
+		before := d.retainedPrefixWork.CanonicalBytes
+		defer func() { *hashed = d.retainedPrefixWork.CanonicalBytes - before }()
+	}
 	generation, err := d.CaptureContentGenerationContext(ctx)
 	if err != nil {
 		return RetainedPrefixResult{}, err

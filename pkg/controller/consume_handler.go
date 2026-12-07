@@ -444,7 +444,7 @@ func (ch *CommandHandler) checkPartitionLeaderOrRedirect(ctx context.Context, co
 	if ch.Cluster.IsAuthorized(topicName, partitionID) {
 		if local := ch.TopicManager.GetTopic(topicName); local != nil {
 			if p, err := local.GetPartition(partitionID); err == nil {
-				if err := ch.verifyPartitionCommitLeadership(ctx, topicName, p); err != nil {
+				if err := ch.verifyPartitionCommitReadLeadership(ctx, topicName, p); err != nil {
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}

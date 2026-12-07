@@ -313,7 +313,7 @@ func (sd *serviceDiscovery) AddNodeWithRegistration(nodeID string, addr string, 
 		registration.LifecycleProtocol != fsm.BrokerProtocolVersionCurrent || registration.TransactionCoordinatorShards != shardCount {
 		return leaderAddr, fmt.Errorf("new voter requires current process registration and installed recovery runtime")
 	}
-	if sd.fsm.HasPartitionLocalCommitAuthority() && !registration.PartitionLocalCommit {
+	if sd.fsm.HasPartitionLocalCommitAuthority() && (!registration.PartitionCommitEvidence || !registration.PartitionLocalCommit || !registration.PartitionLocalReadmission) {
 		return leaderAddr, fmt.Errorf("new voter requires the partition-local commit recovery format")
 	}
 	membership, ok := sd.rm.(interface {

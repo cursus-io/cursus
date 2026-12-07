@@ -35,12 +35,17 @@ func (e clusterPartitionReplicationExecutor) usePartitionLocalCommit(task partit
 		!sameBrokerSet(meta.Replicas, meta.ISR) {
 		return false
 	}
-	for _, broker := range state.GetBrokers() {
-		if !broker.PartitionLocalCommit || !broker.PartitionLocalReadmission {
-			return false
-		}
+	configuration := ch.Cluster.RaftManager.GetConfiguration()
+	if configuration == nil || configuration.Error() != nil {
+		return false
 	}
-	return true
+	servers := configuration.Configuration().Servers
+	ids := make([]string, 0, len(servers))
+	for _, server := range servers {
+		ids = append(ids, string(server.ID))
+	}
+	_, err := state.PartitionCommitActivationMembers(ids)
+	return err == nil
 }
 
 func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partitionReplicationTask) (partitionCommitResult, error) {
@@ -64,9 +69,17 @@ func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partiti
 	if !meta.LocalCommit {
 		// Seed the last Raft-authorized boundary on every eligible successor
 		// before making the one-way authority change for this partition.
+		isr := make([]partitioncommit.Replica, 0, len(meta.ISR))
+		for _, id := range meta.ISR {
+			broker := state.GetBroker(id)
+			if broker == nil || broker.IncarnationID == "" {
+				return result, partitioncommit.ErrFenced
+			}
+			isr = append(isr, partitioncommit.Replica{ID: id, Incarnation: broker.IncarnationID})
+		}
 		seed := task
 		seed.commitHWM = meta.CommittedHWM
-		if err := e.persistCommitEvidence(ctx, seed, false); err != nil {
+		if err := e.persistCommitEvidence(ctx, seed); err != nil {
 			return result, err
 		}
 		activationCtx, cancel := context.WithTimeout(ctx, DefaultFSMApplyTimeout)
@@ -78,6 +91,7 @@ func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partiti
 			"Leader":       meta.Leader,
 			"Generation":   fsm.PartitionCommitGeneration(meta),
 			"CommittedHWM": meta.CommittedHWM,
+			"ISR":          isr,
 		})
 		if err != nil {
 			return result, err
@@ -87,6 +101,17 @@ func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partiti
 		for {
 			applied, _ := state.GetLeaderElectionState(task.topic, task.partition)
 			if applied != nil && applied.LocalCommit {
+				if applied.Leader != meta.Leader || applied.LeaderEpoch != meta.LeaderEpoch ||
+					applied.LifecycleEpoch != meta.LifecycleEpoch || !sameBrokerSet(applied.ISR, meta.ISR) {
+					return result, partitioncommit.ErrFenced
+				}
+				for _, member := range isr {
+					b := state.GetBroker(member.ID)
+					if b == nil || b.IncarnationID != member.Incarnation {
+						return result, partitioncommit.ErrFenced
+					}
+				}
+				task.snapshot.ISRRevision = applied.ISRRevision
 				break
 			}
 			select {
@@ -96,7 +121,7 @@ func (e clusterPartitionReplicationExecutor) commitPartitionLocally(task partiti
 			}
 		}
 	}
-	if err := e.persistCommitEvidence(ctx, task, false); err != nil {
+	if err := e.persistCommitEvidence(ctx, task); err != nil {
 		return result, err
 	}
 	result.accepted = true

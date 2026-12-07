@@ -943,6 +943,17 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 	if err := ch.verifyPartitionCommitLeadership(ctx, topicName, p); err != nil {
 		return fail(fmt.Errorf("verify partition commit evidence for leadership: %w", err))
 	}
+	if metadata.LocalCommit && p.GetHWM() > metadata.CommittedHWM {
+		updated, err := ch.Cluster.GetPartitionReplicationSnapshot(topicName, partitionID)
+		if err != nil {
+			return fail(err)
+		}
+		if !sameReplicationFence(snapshot, updated) || !sameReplicationISR(snapshot, updated) {
+			return fail(clusterController.ErrPartitionLeaderFenced)
+		}
+		snapshot = updated
+		metadata.CommittedHWM = updated.CommittedHWM
+	}
 	if recoveryErr := p.RecoveryError(); recoveryErr != nil {
 		return fail(fmt.Errorf("partition recovery pending: %w", recoveryErr))
 	}

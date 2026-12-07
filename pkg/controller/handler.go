@@ -303,7 +303,10 @@ func (ch *CommandHandler) logCommandResult(cmd, response string) {
 		status = "FAILURE"
 	}
 	cleanCmd := redactCommandSecrets(cmd)
-	cleanResponse := redactCommandSecrets(strings.ReplaceAll(response, "\n", " "))
+	cleanResponse := "<redacted recovery response>"
+	if !strings.HasPrefix(cmd, "REPLICATE_COMMIT_EVIDENCE ") || !strings.HasPrefix(response, "{") {
+		cleanResponse = redactCommandSecrets(strings.ReplaceAll(response, "\n", " "))
+	}
 	util.Debug("status: '%s', command: '%s' to Response '%s'", status, cleanCmd, cleanResponse)
 }
 

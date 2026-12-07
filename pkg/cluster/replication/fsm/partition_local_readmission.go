@@ -37,11 +37,6 @@ func (f *BrokerFSM) applyPartitionLocalReadmission(data string) interface{} {
 		!containsString(meta.ISR, cmd.Source.ID) {
 		return ErrPartitionCommitFenced
 	}
-	for _, broker := range f.brokers {
-		if broker != nil && !broker.PartitionLocalReadmission {
-			return ErrUnsupportedRecoveryProtocol
-		}
-	}
 	if cmd.Cancel {
 		meta.LocalISRChanged = true
 		// Invalidate any delayed admission submitted under this revision.

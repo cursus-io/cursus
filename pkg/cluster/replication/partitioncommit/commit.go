@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/cursus-io/cursus/pkg/types"
 )
 
 var ErrCommitUncertain = errors.New("partition commit outcome is uncertain")
@@ -40,6 +42,27 @@ type WitnessRequest struct {
 	SourceIncarnation string
 	Target            Replica
 	Evidence          Evidence
+	Recovery          *RecoveryExchange `json:",omitempty"`
+}
+
+const (
+	RecoveryProbe  = "probe"
+	RecoveryFetch  = "fetch"
+	RecoveryAppend = "append"
+)
+
+// RecoveryExchange is carried by the internal witness command. Every page is
+// bound to the exact leader, ISR revision, topic instance and target process.
+type RecoveryExchange struct {
+	Operation string
+	Prefix    Boundary
+	Messages  []types.Message `json:",omitempty"`
+}
+
+type RecoveryReply struct {
+	Evidence Evidence
+	Offset   uint64
+	Messages []types.Message `json:",omitempty"`
 }
 
 type InstallWitness func(context.Context, Replica, Partition, Evidence) (WitnessReceipt, error)

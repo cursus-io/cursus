@@ -202,7 +202,7 @@ func TestCommitEvidenceStopsBeforeWorkWhenContextIsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	executor := clusterPartitionReplicationExecutor{}
-	require.ErrorIs(t, executor.persistCommitEvidence(ctx, partitionReplicationTask{}, true), context.Canceled)
+	require.ErrorIs(t, executor.persistCommitEvidence(ctx, partitionReplicationTask{}), context.Canceled)
 }
 
 func TestAllAcknowledgementWaitsForISRAndCommit(t *testing.T) {

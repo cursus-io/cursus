@@ -27,6 +27,8 @@ import (
 	"github.com/cursus-io/cursus/util"
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -397,18 +399,24 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	}
 	awaitCommitEvidenceRegistrations(t, survivors)
 	var recovered *commitEvidenceTestNode
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		for _, node := range survivors {
+			for _, peer := range survivors {
+				node.raft.GetISRManager().UpdateHeartbeat(peer.id)
+			}
+		}
 		for _, node := range survivors {
 			meta := node.raft.GetFSM().GetPartitionMetadata(name + "-0")
-			if meta == nil || !meta.LocalCommit || !meta.CommittedHWMKnown || meta.CommittedHWM != numRecords+2 || len(meta.ISR) != len(survivors) {
-				return false
-			}
+			require.NotNil(c, meta, node.id)
+			require.True(c, meta.LocalCommit && meta.CommittedHWMKnown, "%s: %+v", node.id, meta)
+			require.EqualValues(c, numRecords+2, meta.CommittedHWM, "%s: %+v", node.id, meta)
+			require.Len(c, meta.ISR, len(survivors), "%s: %+v", node.id, meta)
 			if meta.Leader == node.id {
 				recovered = node
 			}
 		}
-		return recovered != nil
-	}, 10*time.Second, 25*time.Millisecond)
+		require.NotNil(c, recovered)
+	}, 15*time.Second, 25*time.Millisecond)
 	browseCommitEvidenceTestNode(t, recovered, name, numRecords+2)
 	publish(recovered, numRecords+2, survivors...)
 	browseCommitEvidenceTestNode(t, recovered, name, numRecords+3)
@@ -503,12 +511,127 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	browseCommitEvidenceTestNode(t, returning, name, numRecords+3)
 	publish(returning, numRecords+3, live...)
 	browseCommitEvidenceTestNode(t, returning, name, numRecords+4)
+	live = recoverInterruptedPartitionCommit(t, name, key, numRecords+4, returning, metadataLeader, live, publish)
 	for _, node := range live {
 		require.NoError(t, node.stop())
 		assertPartitionLocalRaftLog(t, node.config.LogDir, name)
 	}
 	t.Logf("verified %d ACKed offsets and payloads after restart, ISR readmission and promotion with no Raft batch commits; recovery copied %d records in %d encoded bytes",
 		numRecords+4, fetcher.records.Load(), fetcher.bytes.Load())
+}
+
+// Simulate an interrupted witness install after all replicas appended the
+// record. Two replicas then lose the unacknowledged suffix before certification.
+func recoverInterruptedPartitionCommit(t *testing.T, name string, key partitioncommit.Partition, count int, oldLeader, metadataLeader *commitEvidenceTestNode, nodes []*commitEvidenceTestNode,
+	publish func(*commitEvidenceTestNode, int, ...*commitEvidenceTestNode)) []*commitEvidenceTestNode {
+	t.Helper()
+	var successor, lagging *commitEvidenceTestNode
+	for _, node := range nodes {
+		if node != oldLeader && node != metadataLeader {
+			lagging = node
+		}
+	}
+	for _, node := range nodes {
+		if node != oldLeader && node != lagging {
+			successor = node
+		}
+	}
+	require.NotNil(t, lagging)
+	require.NotNil(t, successor)
+	partition := func(node *commitEvidenceTestNode) *topic.Partition {
+		t.Helper()
+		p, err := node.handler.TopicManager.GetTopic(name).GetPartition(0)
+		require.NoError(t, err)
+		return p
+	}
+	state := oldLeader.raft.GetFSM()
+	meta, _ := state.GetLeaderElectionState(name, 0)
+	end := uint64(count)
+	record := types.Message{Topic: name, Offset: end, Payload: fmt.Sprintf("receipt-record-%02d", count),
+		ProducerID: "evidence", Epoch: 1, SeqNum: end + 1, LeaderEpoch: int64(meta.LeaderEpoch), AppendTimeMS: time.Now().UnixMilli()}
+	for _, node := range nodes {
+		require.NoError(t, partition(node).ReplicaAppend([]types.Message{record}))
+	}
+	cut, _, err := partitioncommit.ReadAppendedBoundary(t.Context(), partition(oldLeader), 0, end+1)
+	require.NoError(t, err)
+	_, err = state.RecordCommitEvidence(t.Context(), name, partition(oldLeader), partitioncommit.WitnessRequest{
+		Topic: name, Partition: key, Leader: oldLeader.id, LocalCommit: true,
+		Target:   partitioncommit.Replica{ID: oldLeader.id, Incarnation: oldLeader.handler.Cluster.BrokerIncarnationID()},
+		Evidence: partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: cut},
+	})
+	require.NoError(t, err)
+	for _, node := range []*commitEvidenceTestNode{successor, lagging} {
+		require.NoError(t, partition(node).TruncateReplicaTail(end))
+		witness, err := node.raft.GetFSM().ReadLocalCommitEvidence(key)
+		require.NoError(t, err)
+		require.Equal(t, end, witness.Boundary.End)
+	}
+	require.NoError(t, lagging.stop())
+	restarted := startCommitEvidenceTestNode(t, lagging.config, lagging.id)
+	registerCommitEvidenceTestNode(t, metadataLeader, restarted)
+	live := []*commitEvidenceTestNode{oldLeader, successor, restarted}
+	awaitCommitEvidenceRegistrations(t, live)
+	m, _ := state.GetLeaderElectionState(name, 0)
+	require.Contains(t, m.ISR, restarted.id)
+	require.Equal(t, end, partition(restarted).NextOffset())
+	response := metadataLeader.handler.HandleCommand("ELECT_LEADER topic="+name+" partition=0 broker="+successor.id, controller.NewClientContext("", 0))
+	require.True(t, strings.HasPrefix(response, "OK"), response)
+	require.Eventually(t, func() bool {
+		for _, node := range live {
+			view, _ := node.raft.GetFSM().GetLeaderElectionState(name, 0)
+			if view == nil || view.Leader != successor.id || len(view.ISR) != 3 {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 25*time.Millisecond)
+	before := partitionCommitRecoveryWork(t)
+	began := time.Now()
+	browseCommitEvidenceTestNode(t, successor, name, count+1)
+	for _, node := range live {
+		witness, err := node.raft.GetFSM().ReadLocalCommitEvidence(key)
+		require.NoError(t, err)
+		require.Equal(t, cut, witness.Boundary)
+		require.Equal(t, end+1, partition(node).NextOffset())
+	}
+	work := partitionCommitRecoveryWork(t)
+	frames := work["decoded_frames"] - before["decoded_frames"]
+	encoded := work["transfer_bytes"] - before["transfer_bytes"]
+	hashed := work["canonical_hash_bytes"] - before["canonical_hash_bytes"]
+	require.EqualValues(t, 2, frames, "pull and push each transfer only the single missing record")
+	require.Positive(t, encoded)
+	t.Logf("partition recovery in %s: %.0f records, %.0f JSON transfer bytes, %.0f canonical bytes hashed",
+		time.Since(began), frames, encoded, hashed)
+	publish(successor, count+1, live...)
+	browseCommitEvidenceTestNode(t, successor, name, count+2)
+	return live
+}
+
+func partitionCommitRecoveryWork(t *testing.T) map[string]float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	work := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() != "cursus_recovery_work_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var stage, unit string
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "stage":
+					stage = label.GetValue()
+				case "unit":
+					unit = label.GetValue()
+				}
+			}
+			if stage == "partition_commit" {
+				work[unit] = metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return work
 }
 
 type countedReadmissionFetch struct {

@@ -367,7 +367,7 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 	case strings.HasPrefix(data, "PARTITION:"):
 		res = f.applyPartitionCommand(strings.TrimPrefix(data, "PARTITION:"))
 	case strings.HasPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"):
-		res = f.applyPartitionLocalCommitActivation(strings.TrimPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"))
+		res = f.applyPartitionLocalCommitActivation(strings.TrimPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"), log.Index)
 	case strings.HasPrefix(data, "PARTITION_LOCAL_ISR_READMIT:"):
 		res = f.applyPartitionLocalReadmission(strings.TrimPrefix(data, "PARTITION_LOCAL_ISR_READMIT:"))
 	case strings.HasPrefix(data, "PARTITION_COMMIT:"):
@@ -436,7 +436,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot: %v", err)
 		return fmt.Errorf("failed to restore snapshot: %w", err)
 	}
-	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement {
+	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement && header.Version != SnapshotVersionPartitionLocalCommits {
 		return fmt.Errorf("%w: snapshot version %d is not supported; remove all Cursus persistent state and clean bootstrap version %d", ErrUnsupportedRecoveryProtocol, header.Version, SnapshotVersionCurrent)
 	}
 	var state BrokerFSMState
@@ -444,7 +444,18 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot version %d: %v", header.Version, err)
 		return fmt.Errorf("failed to restore snapshot version %d: %w", header.Version, err)
 	}
-	if state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
+	var localCommit bool
+	for _, meta := range state.PartitionMetadata {
+		if meta != nil && meta.LocalCommit {
+			localCommit = true
+			break
+		}
+	}
+	if (state.Version == SnapshotVersionPartitionLocalCommits && !localCommit) ||
+		(localCommit && !f.HasPartitionCommitStore()) {
+		return fmt.Errorf("%w: partition-local snapshot authority or commit store unavailable", ErrUnsupportedRecoveryProtocol)
+	}
+	if state.Version != SnapshotVersionPartitionLocalCommits && state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
 		return fmt.Errorf("invalid failure domain placement snapshot activation")
 	}
 	if state.FailureDomainPlacementActivated {
@@ -961,6 +972,11 @@ func (f *BrokerFSM) ValidateLocalLeaderLogs(brokerID string) error {
 			}
 		}
 		if partition.NextOffset() < meta.CommittedHWM {
+			if meta.LocalCommit {
+				// Open the recovery RPC runtime. Client operations on this
+				// partition still require a certified, synchronized ISR cut.
+				continue
+			}
 			return fmt.Errorf("local leader %s is missing committed data for %s: leo=%d hwm=%d", brokerID, key, partition.NextOffset(), meta.CommittedHWM)
 		}
 		if meta.LocalCommit {
@@ -986,6 +1002,7 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 		entryCopy := *v
 		logsCopy[k] = &entryCopy
 	}
+	partitionLocalCommits := f.hasPartitionLocalCommitAuthorityLocked("")
 	brokersCopy := make(map[string]*BrokerInfo, len(f.brokers))
 	for k, v := range f.brokers {
 		brokerCopy := *v
@@ -994,6 +1011,13 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 		// again after a legacy restore.
 		if !f.failureDomainPlacementActivated {
 			brokerCopy.FailureDomain = ""
+		}
+		if !partitionLocalCommits {
+			// Live processes re-register after a legacy snapshot. The activation
+			// record also supplies the exact attested registrations on replay.
+			brokerCopy.PartitionCommitEvidence = false
+			brokerCopy.PartitionLocalCommit = false
+			brokerCopy.PartitionLocalReadmission = false
 		}
 		brokersCopy[k] = &brokerCopy
 	}
@@ -1066,6 +1090,7 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 	util.Debug("Creating FSM snapshot")
 	metrics.ConsumerSnapshotBusyConsecutive.Set(0)
 	return &BrokerFSMSnapshot{
+		partitionLocalCommits:               partitionLocalCommits,
 		failureDomainPlacementActivated:     f.failureDomainPlacementActivated,
 		consumerTransactionHistoryActivated: f.consumerTransactionHistoryActivated,
 		topicCleanupBoundaries:              f.snapshotTopicCleanupBoundariesLocked(),

@@ -52,11 +52,6 @@ func (ch *CommandHandler) readmitPartitionReplica(ctx context.Context, cmd fsm.P
 		source.IncarnationID != ch.Cluster.BrokerIncarnationID() || target.IncarnationID != cmd.Target.Incarnation {
 		return partitioncommit.ErrFenced
 	}
-	for _, broker := range state.GetBrokers() {
-		if !broker.PartitionLocalReadmission {
-			return fsm.ErrUnsupportedRecoveryProtocol
-		}
-	}
 	local := ch.TopicManager.GetTopic(cmd.Topic)
 	if local == nil || local.InstanceID != definition.InstanceID {
 		return partitioncommit.ErrFenced

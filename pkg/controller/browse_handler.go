@@ -78,7 +78,7 @@ func (ch *CommandHandler) HandleBrowseMessagesCommandContext(ctx context.Context
 		return
 	}
 	if ch.isDistributed() {
-		if err := ch.verifyPartitionCommitLeadership(ctx, topicName, p); err != nil {
+		if err := ch.verifyPartitionCommitReadLeadership(ctx, topicName, p); err != nil {
 			writeBrowseError(conn, "partition_recovery_pending")
 			return
 		}

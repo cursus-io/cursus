@@ -97,6 +97,17 @@ func (p *Partition) CommitPrefixContext(ctx context.Context, start, end uint64) 
 	return storage.CommitPrefixContext(ctx, start, end)
 }
 
+// MeasureCommitPrefixContext returns hash work separately from proof identity.
+func (p *Partition) MeasureCommitPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, uint64, error) {
+	if storage, ok := p.dh.(interface {
+		MeasureCommitPrefixContext(context.Context, uint64, uint64) (disk.RetainedPrefixResult, uint64, error)
+	}); ok {
+		return storage.MeasureCommitPrefixContext(ctx, start, end)
+	}
+	proof, err := p.CommitPrefixContext(ctx, start, end)
+	return proof, 0, err
+}
+
 // These optional accessors never hold p.mu across disk maintenance. Compaction
 // may call GetHWM while holding maintenanceMu, so reversing that order deadlocks.
 // The FSM caller fences partition replacement; disk tokens fence prefix rewrites.

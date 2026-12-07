@@ -125,6 +125,7 @@ type RaftReplicationManager struct {
 	localAddr   string
 	peers       map[string]string // brokerID -> addr
 	mu          sync.RWMutex
+	membership  sync.Mutex
 	raftStore   *raftboltdb.BoltStore
 	commitStore *partitioncommit.Store
 	snapshots   raft.SnapshotStore
@@ -652,6 +653,9 @@ func (rm *RaftReplicationManager) GetConfiguration() raft.ConfigurationFuture {
 }
 
 func (rm *RaftReplicationManager) ApplyCommand(prefix string, data []byte) error {
+	if prefix == "PARTITION_LOCAL_COMMIT_ACTIVATE" {
+		return rm.applyPartitionCommitActivation(context.Background(), data)
+	}
 	fullCmd := []byte(fmt.Sprintf("%s:%s", prefix, string(data)))
 	timeout := raftApplyTimeoutForCommand(prefix)
 	future := rm.raft.Apply(fullCmd, timeout)
@@ -670,6 +674,9 @@ func (rm *RaftReplicationManager) ApplyCommand(prefix string, data []byte) error
 // ApplyCommandContext waits for an FSM decision on a raw command without
 // changing its payload. Canceling the wait does not revoke an admitted entry.
 func (rm *RaftReplicationManager) ApplyCommandContext(ctx context.Context, prefix string, data []byte) error {
+	if prefix == "PARTITION_LOCAL_COMMIT_ACTIVATE" {
+		return rm.applyPartitionCommitActivation(ctx, data)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -682,6 +689,54 @@ func (rm *RaftReplicationManager) ApplyCommandContext(ctx context.Context, prefi
 	}
 	future := rm.raft.Apply([]byte(prefix+":"+string(data)), timeout)
 	return applyCommandResult(future, waitForApplyFutureContext(ctx, future))
+}
+
+func (rm *RaftReplicationManager) applyPartitionCommitActivation(ctx context.Context, data []byte) error {
+	rm.membership.Lock()
+	defer rm.membership.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !rm.IsLeader() {
+		return raft.ErrNotLeader
+	}
+	barrier, ok := rm.raft.(interface {
+		Barrier(time.Duration) raft.Future
+	})
+	if !ok {
+		return errors.New("partition commit activation barrier is unavailable")
+	}
+	if err := barrier.Barrier(defaultRaftApplyTimeout).Error(); err != nil {
+		return err
+	}
+	configuration := rm.raft.GetConfiguration()
+	if err := configuration.Error(); err != nil {
+		return err
+	}
+	var cmd fsm.PartitionLocalCommitActivation
+	if err := json.Unmarshal(data, &cmd); err != nil {
+		return err
+	}
+	servers := configuration.Configuration().Servers
+	ids := make([]string, 0, len(servers))
+	for _, server := range servers {
+		ids = append(ids, string(server.ID))
+	}
+	members, err := rm.fsm.PartitionCommitActivationMembers(ids)
+	if err != nil {
+		return err
+	}
+	cmd.Members = members
+	payload, err := json.Marshal(cmd)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep membership ordered until the admitted activation has an outcome.
+	future := rm.raft.Apply(append([]byte("PARTITION_LOCAL_COMMIT_ACTIVATE:"), payload...), defaultRaftApplyTimeout)
+	return applyCommandResult(future, future.Error())
 }
 
 func applyCommandResult(future raft.ApplyFuture, err error) error {
@@ -732,6 +787,15 @@ func (rm *RaftReplicationManager) AddVoter(id string, addr string) error {
 }
 
 func (rm *RaftReplicationManager) AddVoterAtIndex(id string, addr string, configurationIndex uint64) error {
+	rm.membership.Lock()
+	defer rm.membership.Unlock()
+	if rm.fsm != nil && rm.fsm.HasPartitionLocalCommitAuthority() {
+		broker := rm.fsm.GetBroker(id)
+		if broker == nil || broker.Addr != addr || broker.Status != "active" ||
+			!broker.PartitionCommitEvidence || !broker.PartitionLocalCommit || !broker.PartitionLocalReadmission {
+			return fmt.Errorf("voter %s requires a current partition-local commit registration", id)
+		}
+	}
 	future := rm.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(addr), configurationIndex, 10*time.Second)
 	if err := future.Error(); err != nil {
 		return err
@@ -744,6 +808,8 @@ func (rm *RaftReplicationManager) AddVoterAtIndex(id string, addr string, config
 }
 
 func (rm *RaftReplicationManager) RemoveServer(id string) error {
+	rm.membership.Lock()
+	defer rm.membership.Unlock()
 	future := rm.raft.RemoveServer(raft.ServerID(id), 0, 10*time.Second)
 	if err := future.Error(); err == nil {
 		rm.mu.Lock()

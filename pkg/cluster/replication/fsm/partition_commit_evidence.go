@@ -53,7 +53,7 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 		if definition.InstanceID == request.Partition.TopicInstanceID &&
 			(generation.LifecycleEpoch < request.Evidence.Generation.LifecycleEpoch ||
 				generation.LeaderEpoch < request.Evidence.Generation.LeaderEpoch ||
-				generation.ISRRevision < request.Evidence.Generation.ISRRevision) {
+				(meta.LocalCommit && generation.ISRRevision < request.Evidence.Generation.ISRRevision)) {
 			return partitioncommit.ErrAuthorityPending
 		}
 		inISR := containsString(meta.ISR, request.Target.ID)
@@ -67,7 +67,9 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 		}
 		if request.Partition.ID != p.ID() ||
 			definition.InstanceID == "" || definition.InstanceID != request.Partition.TopicInstanceID ||
-			meta.Leader != request.Leader || generation != request.Evidence.Generation ||
+			meta.Leader != request.Leader || generation.LifecycleEpoch != request.Evidence.Generation.LifecycleEpoch ||
+			generation.LeaderEpoch != request.Evidence.Generation.LeaderEpoch ||
+			(meta.LocalCommit && generation.ISRRevision != request.Evidence.Generation.ISRRevision) ||
 			!meta.CommittedHWMKnown || (!inISR && !request.Readmission) ||
 			!containsString(meta.Replicas, request.Target.ID) {
 			return partitioncommit.ErrFenced
@@ -95,9 +97,9 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 	var cut partitioncommit.Boundary
 	var content disk.ContentGeneration
 	var err error
-	if request.Readmission {
-		// Admission certifies a synced copy even when regular ACKs can use
-		// buffered writes. Compare the complete retained prefix and anchor.
+	if request.Readmission || request.RequireExact {
+		// Recovery and admission certify synced data even when regular ACKs
+		// are allowed to use buffered writes.
 		cut, content, err = partitioncommit.ReadBoundary(ctx, partitionRetainedLog{p}, start, request.Evidence.Boundary.End)
 	} else {
 		cut, content, err = partitioncommit.ReadAppendedBoundary(ctx, p, start, request.Evidence.Boundary.End)
@@ -161,6 +163,76 @@ func (f *BrokerFSM) StageReplicaCatchupCommitEvidence(ctx context.Context, reque
 		partitioncommit.Partition{TopicInstanceID: authority.definition.InstanceID, ID: request.Partition},
 		partitioncommit.Evidence{Generation: PartitionCommitGeneration(&authority.meta), Boundary: boundary},
 	)
+}
+
+// CheckCommitRecovery fences a recovery operation to both registered process
+// incarnations and the partition's current authority.
+func (f *BrokerFSM) CheckCommitRecovery(request partitioncommit.WitnessRequest) error {
+	key := fmt.Sprintf("%s-%d", request.Topic, request.Partition.ID)
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	meta, def := f.partitionMetadata[key], f.topicState[request.Topic]
+	leader, target := f.brokers[request.Leader], f.brokers[request.Target.ID]
+	if meta != nil && def != nil && def.InstanceID == request.Partition.TopicInstanceID {
+		current := PartitionCommitGeneration(meta)
+		if current.LifecycleEpoch < request.Evidence.Generation.LifecycleEpoch ||
+			current.LeaderEpoch < request.Evidence.Generation.LeaderEpoch ||
+			current.ISRRevision < request.Evidence.Generation.ISRRevision {
+			return partitioncommit.ErrAuthorityPending
+		}
+	}
+	if f.partitionCommitStore == nil || !request.LocalCommit || request.Readmission || request.Recovery == nil || meta == nil || def == nil ||
+		!meta.LocalCommit || !meta.CommittedHWMKnown || def.InstanceID != request.Partition.TopicInstanceID ||
+		meta.Leader != request.Leader || PartitionCommitGeneration(meta) != request.Evidence.Generation ||
+		leader == nil || target == nil || leader.Status != "active" || target.Status != "active" ||
+		!leader.PartitionLocalCommit || !target.PartitionLocalCommit ||
+		request.SourceIncarnation == "" || leader.IncarnationID != request.SourceIncarnation ||
+		request.Target.Incarnation == "" || target.IncarnationID != request.Target.Incarnation ||
+		!containsString(meta.Replicas, request.Leader) || !containsString(meta.Replicas, request.Target.ID) ||
+		!containsString(meta.ISR, request.Leader) || !containsString(meta.ISR, request.Target.ID) {
+		return partitioncommit.ErrFenced
+	}
+	return nil
+}
+
+// WithCommitRecoveryAppend prevents an old recovery page from changing a
+// partition after a Raft transition or local replacement.
+func (f *BrokerFSM) WithCommitRecoveryAppend(ctx context.Context, request partitioncommit.WitnessRequest, p *topic.Partition, appendPage func() error) error {
+	unlock, err := lockSourceContext(ctx, &f.transitionMu, &f.materializationMu)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := f.CheckCommitRecovery(request); err != nil {
+		return err
+	}
+	current, err := f.replicaRecoveryPartition(request.Topic, request.Partition.ID)
+	if err != nil || current != p {
+		return partitioncommit.ErrFenced
+	}
+	return appendPage()
+}
+
+// FenceCommitRecovery returns the saved cut only after fencing any older
+// witness writer. Its compare-and-set preserves concurrent higher evidence.
+func (f *BrokerFSM) FenceCommitRecovery(request partitioncommit.WitnessRequest) (partitioncommit.Evidence, error) {
+	if err := f.CheckCommitRecovery(request); err != nil {
+		return partitioncommit.Evidence{}, err
+	}
+	saved, err := f.partitionCommitStore.Read(request.Partition)
+	if err != nil {
+		return partitioncommit.Evidence{}, err
+	}
+	if saved.Generation != request.Evidence.Generation {
+		if err := f.partitionCommitStore.Fence(request.Partition, saved, request.Evidence.Generation); err != nil {
+			return partitioncommit.Evidence{}, err
+		}
+		saved.Generation = request.Evidence.Generation
+	}
+	if err := f.CheckCommitRecovery(request); err != nil {
+		return partitioncommit.Evidence{}, err
+	}
+	return saved, nil
 }
 
 type partitionRetainedLog struct{ *topic.Partition }
