@@ -35,6 +35,7 @@ import (
 type commitEvidenceTestNode struct {
 	id       string
 	config   *config.Config
+	disk     *disk.DiskManager
 	raft     *replication.RaftReplicationManager
 	discover clustercontroller.ServiceDiscovery
 	handler  *controller.CommandHandler
@@ -89,7 +90,7 @@ func startCommitEvidenceTestNode(t *testing.T, cfg *config.Config, id string) *c
 		return stopErr
 	}
 	t.Cleanup(func() { require.NoError(t, stop()) })
-	return &commitEvidenceTestNode{id: id, config: cfg, raft: raft, discover: discovery, handler: handler, stop: stop}
+	return &commitEvidenceTestNode{id: id, config: cfg, disk: dm, raft: raft, discover: discovery, handler: handler, stop: stop}
 }
 
 func reserveCommitEvidencePort(t *testing.T, host string) int {
@@ -166,6 +167,117 @@ func browseCommitEvidenceTestNode(t *testing.T, node *commitEvidenceTestNode, na
 	}
 }
 
+func publishCommitEvidenceRecord(t *testing.T, node *commitEvidenceTestNode, name string, index int, live ...*commitEvidenceTestNode) {
+	t.Helper()
+	for _, observer := range live {
+		for _, member := range live {
+			observer.raft.GetISRManager().UpdateHeartbeat(member.id)
+		}
+	}
+	request := fmt.Sprintf("PUBLISH topic=%s partition=0 acks=all producerId=evidence epoch=1 seqNum=%d isIdempotent=true message=receipt-record-%02d", name, index+1, index)
+	response := node.handler.HandleCommand(request, controller.NewClientContext("", 0))
+	var ack types.AckResponse
+	require.NoError(t, json.Unmarshal([]byte(response), &ack), response)
+	require.Equal(t, "OK", ack.Status, response)
+	require.Equal(t, uint64(index), ack.LastOffset)
+}
+
+func TestClusterCommitEvidenceSurvivesRetention(t *testing.T) {
+	for _, syncData := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sync_data=%t", syncData), func(t *testing.T) {
+			testClusterCommitEvidenceSurvivesRetention(t, syncData)
+		})
+	}
+}
+
+func testClusterCommitEvidenceSurvivesRetention(t *testing.T, syncData bool) {
+	t.Helper()
+	const name = "retained-receipts"
+	nodes := startCommitEvidenceTestCluster(t, syncData)
+	response := nodes[0].handler.HandleCommand("CREATE topic="+name+" partitions=1 replication_factor=3 min_in_sync_replicas=2 idempotent=true", controller.NewClientContext("", 0))
+	require.True(t, strings.HasPrefix(response, "OK"), response)
+	var leader, candidate *commitEvidenceTestNode
+	var key partitioncommit.Partition
+	require.Eventually(t, func() bool {
+		for _, node := range nodes {
+			meta, definition := node.raft.GetFSM().GetLeaderElectionState(name, 0)
+			if meta == nil || definition == nil || definition.InstanceID == "" || len(meta.ISR) != 3 || node.handler.TopicManager.GetTopic(name) == nil {
+				return false
+			}
+			key = partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: 0}
+			if meta.Leader == node.id {
+				leader = node
+			} else {
+				candidate = node
+			}
+		}
+		return leader != nil && candidate != nil
+	}, 10*time.Second, 25*time.Millisecond)
+
+	leaderPartition, err := leader.handler.TopicManager.GetTopic(name).GetPartition(0)
+	require.NoError(t, err)
+	candidatePartition, err := candidate.handler.TopicManager.GetTopic(name).GetPartition(0)
+	require.NoError(t, err)
+	storage, err := leader.disk.GetHandler(name, 0)
+	require.NoError(t, err)
+	dh := storage.(*disk.DiskHandler)
+
+	publishCommitEvidenceRecord(t, leader, name, 0, nodes...)
+	require.NoError(t, dh.RollSegmentAt(1))
+	publishCommitEvidenceRecord(t, leader, name, 1, nodes...)
+	before, err := leader.raft.GetFSM().ReadLocalCommitEvidence(key)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), before.Boundary.Start)
+	require.Equal(t, uint64(2), before.Boundary.End)
+
+	dh.SetRetentionPolicy(-1, 1)
+	dh.EnforceRetention(leader.config)
+	require.Equal(t, uint64(1), leaderPartition.GetFirstOffset(), "retention must remove the first segment")
+	require.Equal(t, uint64(0), candidatePartition.GetFirstOffset(), "followers retain their original segment layout")
+	require.Equal(t, uint64(2), leaderPartition.GetHWM())
+	publishCommitEvidenceRecord(t, leader, name, 2, nodes...)
+	require.NoError(t, dh.RollSegmentAt(3))
+
+	response = nodes[0].handler.HandleCommand("ELECT_LEADER topic="+name+" partition=0 broker="+candidate.id, controller.NewClientContext("", 0))
+	require.True(t, strings.HasPrefix(response, "OK"), response)
+	require.Eventually(t, func() bool {
+		for _, node := range nodes {
+			meta, _ := node.raft.GetFSM().GetLeaderElectionState(name, 0)
+			if meta == nil || meta.Leader != candidate.id {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 25*time.Millisecond)
+	publishCommitEvidenceRecord(t, candidate, name, 3, nodes...)
+
+	// Now only a follower deletes another segment. The leader can learn the
+	// new start from its witness response without failing the producer ACK.
+	dh.EnforceRetention(leader.config)
+	require.Equal(t, uint64(3), leaderPartition.GetFirstOffset())
+	require.Equal(t, uint64(0), candidatePartition.GetFirstOffset())
+	publishCommitEvidenceRecord(t, candidate, name, 4, nodes...)
+
+	retained, err := candidatePartition.ReadMessages(1, 4)
+	require.NoError(t, err)
+	require.Len(t, retained, 4)
+	for i, record := range retained {
+		offset := i + 1
+		require.EqualValues(t, offset, record.Offset)
+		require.Equal(t, fmt.Sprintf("receipt-record-%02d", offset), record.Payload)
+	}
+	for _, node := range nodes {
+		saved, err := node.raft.GetFSM().ReadLocalCommitEvidence(key)
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), saved.Boundary.Start)
+		require.Equal(t, uint64(5), saved.Boundary.End)
+	}
+	for _, node := range nodes {
+		require.NoError(t, node.stop())
+		assertPartitionLocalRaftLog(t, node.config.LogDir, name, 0)
+	}
+}
+
 func TestClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T) {
 	for _, syncData := range []bool{true, false} {
 		t.Run(fmt.Sprintf("sync_data=%t", syncData), func(t *testing.T) {
@@ -174,10 +286,8 @@ func TestClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T) 
 	}
 }
 
-func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, syncData bool) {
+func startCommitEvidenceTestCluster(t *testing.T, syncData bool) []*commitEvidenceTestNode {
 	t.Helper()
-	const name = "receipt-events"
-	const numRecords = 8
 	commandPort := reserveCommitEvidencePort(t, "127.0.0.21")
 	discoveryPort := reserveCommitEvidencePort(t, "127.0.0.21")
 	nodes := make([]*commitEvidenceTestNode, 3)
@@ -206,6 +316,14 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 		registerCommitEvidenceTestNode(t, nodes[0], nodes[index])
 	}
 	awaitCommitEvidenceRegistrations(t, nodes)
+	return nodes
+}
+
+func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, syncData bool) {
+	t.Helper()
+	const name = "receipt-events"
+	const numRecords = 8
+	nodes := startCommitEvidenceTestCluster(t, syncData)
 	commandCtx := controller.NewClientContext("", 0)
 	response := nodes[0].handler.HandleCommand("CREATE topic="+name+" partitions=1 replication_factor=3 min_in_sync_replicas=2 idempotent=true", commandCtx)
 	require.True(t, strings.HasPrefix(response, "OK"), response)
@@ -227,17 +345,7 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 
 	publish := func(node *commitEvidenceTestNode, index int, live ...*commitEvidenceTestNode) {
 		t.Helper()
-		for _, observer := range live {
-			for _, member := range live {
-				observer.raft.GetISRManager().UpdateHeartbeat(member.id)
-			}
-		}
-		request := fmt.Sprintf("PUBLISH topic=%s partition=0 acks=all producerId=evidence epoch=1 seqNum=%d isIdempotent=true message=receipt-record-%02d", name, index+1, index)
-		response := node.handler.HandleCommand(request, controller.NewClientContext("", 0))
-		var ack types.AckResponse
-		require.NoError(t, json.Unmarshal([]byte(response), &ack), response)
-		require.Equal(t, "OK", ack.Status, response)
-		require.Equal(t, uint64(index), ack.LastOffset)
+		publishCommitEvidenceRecord(t, node, name, index, live...)
 	}
 	for i := 0; i < numRecords; i++ {
 		publish(active, i, nodes...)
@@ -514,7 +622,7 @@ func testClusterCommitEvidenceSurvivesRestartAndLeaderReplacement(t *testing.T, 
 	live = recoverInterruptedPartitionCommit(t, name, key, numRecords+4, returning, metadataLeader, live, publish)
 	for _, node := range live {
 		require.NoError(t, node.stop())
-		assertPartitionLocalRaftLog(t, node.config.LogDir, name)
+		assertPartitionLocalRaftLog(t, node.config.LogDir, name, 1)
 	}
 	t.Logf("verified %d ACKed offsets and payloads after restart, ISR readmission and promotion with no Raft batch commits; recovery copied %d records in %d encoded bytes",
 		numRecords+4, fetcher.records.Load(), fetcher.bytes.Load())
@@ -651,7 +759,7 @@ func (f *countedReadmissionFetch) FetchReplicaCatchup(ctx context.Context, addr 
 	return batch, err
 }
 
-func assertPartitionLocalRaftLog(t *testing.T, logDir, topicName string) {
+func assertPartitionLocalRaftLog(t *testing.T, logDir, topicName string, expectedReadmissions int) {
 	t.Helper()
 	store, err := raftboltdb.NewBoltStore(filepath.Join(logDir, "raft", "raft.db"))
 	require.NoError(t, err)
@@ -682,6 +790,6 @@ func assertPartitionLocalRaftLog(t *testing.T, logDir, topicName string) {
 			readmissions++
 		}
 	}
-	require.Equal(t, 1, readmissions, "only the verified readmission reaches Raft")
+	require.Equal(t, expectedReadmissions, readmissions, "only verified readmissions reach Raft")
 	require.Equal(t, 1, activations, "only one authority change belongs in the metadata Raft log")
 }

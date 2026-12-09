@@ -20,6 +20,8 @@ const (
 	ErrorClassValidation    ErrorClass = "validation"
 )
 
+const CommitEvidencePrefixRetired = "commit_evidence_prefix_retired"
+
 type ErrorClassification struct {
 	Class     ErrorClass
 	Retryable bool
@@ -84,7 +86,7 @@ func buildErrorRegistry() map[string]ErrorClassification {
 		"group_epoch_mismatch", "missing_topic_lifecycle_epoch", "producer_fenced", "stale_producer_epoch",
 	)
 	register(ErrorClassConflict, false,
-		"OFFSET_OUT_OF_RANGE", "leader_election_rejected", "offset_regression", "snapshot_version_exceeds_stream",
+		CommitEvidencePrefixRetired, "OFFSET_OUT_OF_RANGE", "leader_election_rejected", "offset_regression", "snapshot_version_exceeds_stream",
 		"aggregate_identity_conflict",
 		"producer_reinitialization_required", "replica_reassignment_rejected", "topic_delete_blocked", "topic_lifecycle_pending", "topic_revision_conflict", "topic_truncate_blocked",
 		"topic_not_assigned_to_group", "transaction_aborted", "transaction_already_committed",

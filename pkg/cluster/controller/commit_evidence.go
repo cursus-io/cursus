@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/metrics"
+	"github.com/cursus-io/cursus/pkg/protocol"
 )
 
 func (cc *ClusterController) BrokerIncarnationID() string {
@@ -32,6 +34,11 @@ func (cc *ClusterController) ForwardCommitEvidence(ctx context.Context, address 
 	reply, err := cc.exchangeCommitEvidence(ctx, address, request)
 	if err != nil {
 		return fmt.Errorf("replicate commit evidence to %s: %w", request.Target.ID, err)
+	}
+	if rejected, ok := protocol.ParseErrorResponse(reply); ok && rejected.Code == protocol.CommitEvidencePrefixRetired {
+		if start, err := strconv.ParseUint(rejected.Fields["first_offset"], 10, 64); err == nil && start > request.Evidence.Boundary.Start {
+			return &partitioncommit.RetiredPrefixError{FirstOffset: start}
+		}
 	}
 	if reply != "OK" {
 		return fmt.Errorf("replica %s rejected commit evidence: %s", request.Target.ID, reply)

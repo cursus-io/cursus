@@ -97,6 +97,16 @@ func (p *Partition) CommitPrefixContext(ctx context.Context, start, end uint64) 
 	return storage.CommitPrefixContext(ctx, start, end)
 }
 
+// SyncCommitPrefixContext certifies a shared commit range and syncs its data.
+func (p *Partition) SyncCommitPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, error) {
+	if storage, ok := p.dh.(interface {
+		SyncCommitPrefixContext(context.Context, uint64, uint64) (disk.RetainedPrefixResult, error)
+	}); ok {
+		return storage.SyncCommitPrefixContext(ctx, start, end)
+	}
+	return p.ReplicaRetainedPrefixContext(ctx, start, end)
+}
+
 // MeasureCommitPrefixContext returns hash work separately from proof identity.
 func (p *Partition) MeasureCommitPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, uint64, error) {
 	if storage, ok := p.dh.(interface {

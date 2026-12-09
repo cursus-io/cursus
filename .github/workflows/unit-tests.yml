@@ -40,9 +40,9 @@ jobs:
       - name: Measure Wire integration coverage
         run: >-
           go test -race -covermode=atomic
-          -coverpkg=./pkg/controller,./pkg/coordinator,./pkg/protocol,./sdk,./pkg/cluster/controller,./pkg/cluster/replication,./pkg/cluster/replication/fsm,./pkg/cluster/replication/partitioncommit
+          -coverpkg=./pkg/controller,./pkg/coordinator,./pkg/protocol,./sdk,./pkg/cluster/controller,./pkg/cluster/replication,./pkg/cluster/replication/fsm,./pkg/cluster/replication/partitioncommit,./pkg/topic,./pkg/disk
           -coverprofile=wire-runtime-coverage.out
-          ./pkg/server -run '^(TestCooperative|TestBrokerSagaPartitionedWire|TestClusterCommitEvidenceSurvivesRestartAndLeaderReplacement)' -count=1 -timeout 180s
+          ./pkg/server -run '^(TestCooperative|TestBrokerSagaPartitionedWire|TestClusterCommitEvidenceSurvives)' -count=1 -timeout 180s
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v7
         with:

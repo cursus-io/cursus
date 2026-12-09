@@ -66,15 +66,26 @@ func (ch *CommandHandler) readmitPartitionReplica(ctx context.Context, cmd fsm.P
 	if p.RecoveryError() != nil || p.GetHWM() != cmd.HWM || p.NextOffset() != cmd.HWM {
 		return fmt.Errorf("partition leader boundary changed during catch-up")
 	}
-	cut, content, err := partitioncommit.ReadAppendedBoundary(ctx, p, p.GetFirstOffset(), cmd.HWM)
+	partitionKey := partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: cmd.Partition}
+	saved, err := state.ReadLocalCommitEvidence(partitionKey)
 	if err != nil {
 		return err
+	}
+	if saved.Generation != cmd.Generation || saved.Boundary.End != cmd.HWM {
+		return partitioncommit.ErrFenced
+	}
+	cut, content, err := partitioncommit.ReadAppendedBoundary(ctx, p, saved.Boundary.Start, cmd.HWM)
+	if err != nil {
+		return err
+	}
+	if cut != saved.Boundary {
+		return partitioncommit.ErrConflict
 	}
 	cmd.Source = partitioncommit.Replica{ID: sourceID, Incarnation: source.IncarnationID}
 	cmd.InstanceID = definition.InstanceID
 	cmd.Cancel = false
 	if err := ch.Cluster.ForwardCommitEvidence(ctx, target.Addr, partitioncommit.WitnessRequest{
-		Topic: cmd.Topic, Partition: partitioncommit.Partition{TopicInstanceID: cmd.InstanceID, ID: cmd.Partition},
+		Topic: cmd.Topic, Partition: partitionKey,
 		Leader: sourceID, SourceIncarnation: cmd.Source.Incarnation, LocalCommit: true, Readmission: true, Target: cmd.Target,
 		Evidence: partitioncommit.Evidence{Generation: cmd.Generation, Boundary: cut},
 	}); err != nil {

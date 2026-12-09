@@ -10,6 +10,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/topic"
+	"github.com/cursus-io/cursus/pkg/types"
 	"github.com/hashicorp/raft"
 	"github.com/stretchr/testify/require"
 )
@@ -164,6 +165,52 @@ func TestPartitionLocalCommitRecoveryFencesOldEpochAndProcess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, generation, fenced.Generation)
 	require.ErrorIs(t, store.InstallCommitted(key, old), partitioncommit.ErrFenced)
+}
+
+func TestPartitionLocalCatchupPreservesCertifiedStart(t *testing.T) {
+	const name, leader, receiver = "orders", "node-1", "node-2"
+	state, p := indexedRecoveryFSM(t, []types.Message{
+		{Offset: 0, Payload: "expired"},
+		{Offset: 1, Payload: "retained"},
+		{Offset: 2, Payload: "catch-up"},
+	})
+	meta := state.partitionMetadata[name+"-0"]
+	meta.LocalCommit, meta.ISRRevision, meta.CommittedHWM = true, 9, 2
+	for _, id := range []string{leader, receiver} {
+		state.brokers[id].RecoveryProtocol = BootstrapRecoveryProtocolVersion
+		state.brokers[id].PartitionLocalReadmission = true
+	}
+	definition := state.tm.GetTopic(name).Definition()
+	definition.InstanceID = "891405ce-f7a4-47c2-8bfd-255e764c83a3"
+	require.NoError(t, state.tm.ApplyDefinition(definition))
+	state.topicState[name] = &definition
+	authority, ok := state.replicaRequestState(receiver, name, 0)
+	require.True(t, ok)
+	require.NotEmpty(t, authority.definition.InstanceID)
+	require.Zero(t, p.GetFirstOffset())
+
+	store, err := partitioncommit.Open(filepath.Join(t.TempDir(), "witness.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	state.SetPartitionCommitStore(receiver, store)
+	generation := PartitionCommitGeneration(meta)
+	key := partitioncommit.Partition{TopicInstanceID: authority.definition.InstanceID, ID: 0}
+	saved, _, err := partitioncommit.ReadBoundary(t.Context(), partitionRetainedLog{p}, 1, 2)
+	require.NoError(t, err)
+	require.NoError(t, store.InstallCommitted(key, partitioncommit.Evidence{Generation: generation, Boundary: saved}))
+
+	request := ReplicaCatchupRequest{
+		Topic: name, Partition: 0, Leader: leader, BrokerID: receiver,
+		LocalCommit: true, ISRRevision: meta.ISRRevision, localAuthority: &authority,
+	}
+	batch := ReplicaCatchupBatch{Topic: name, Partition: 0, SourceBroker: leader, BrokerID: receiver, Verified: true, CommittedHWM: 3}
+	require.NoError(t, state.StageReplicaCatchupCommitEvidence(t.Context(), request, batch))
+
+	evidence, err := state.ReadLocalCommitEvidence(key)
+	require.NoError(t, err)
+	expected, _, err := partitioncommit.ReadBoundary(t.Context(), partitionRetainedLog{p}, 1, 3)
+	require.NoError(t, err)
+	require.Equal(t, partitioncommit.Evidence{Generation: generation, Boundary: expected}, evidence)
 }
 
 func TestPartitionLocalCommitActivationKeepsCompactedTopicOnRaft(t *testing.T) {

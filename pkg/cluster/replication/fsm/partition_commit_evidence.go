@@ -94,6 +94,12 @@ func (f *BrokerFSM) RecordCommitEvidence(ctx context.Context, name string, p *to
 		return empty, err
 	}
 	start := p.GetFirstOffset()
+	if request.LocalCommit {
+		if request.Evidence.Boundary.Start < start {
+			return empty, &partitioncommit.RetiredPrefixError{FirstOffset: start}
+		}
+		start = request.Evidence.Boundary.Start
+	}
 	var cut partitioncommit.Boundary
 	var content disk.ContentGeneration
 	var err error
@@ -152,17 +158,24 @@ func (f *BrokerFSM) StageReplicaCatchupCommitEvidence(ctx context.Context, reque
 		return err
 	}
 	p := authority.partition
-	boundary, content, err := partitioncommit.ReadBoundary(ctx, partitionRetainedLog{p}, p.GetFirstOffset(), batch.CommittedHWM)
+	key := partitioncommit.Partition{TopicInstanceID: authority.definition.InstanceID, ID: request.Partition}
+	generation := PartitionCommitGeneration(&authority.meta)
+	start := p.GetFirstOffset()
+	saved, err := f.partitionCommitStore.Read(key)
+	if err != nil && !errors.Is(err, partitioncommit.ErrUnknown) {
+		return err
+	}
+	if err == nil && saved.Generation.LifecycleEpoch == generation.LifecycleEpoch {
+		start = max(start, saved.Boundary.Start)
+	}
+	boundary, content, err := partitioncommit.ReadBoundary(ctx, partitionRetainedLog{p}, start, batch.CommittedHWM)
 	if err != nil {
 		return err
 	}
 	if err := p.CheckReplicaContentGeneration(ctx, content); err != nil {
 		return err
 	}
-	return f.partitionCommitStore.InstallCommitted(
-		partitioncommit.Partition{TopicInstanceID: authority.definition.InstanceID, ID: request.Partition},
-		partitioncommit.Evidence{Generation: PartitionCommitGeneration(&authority.meta), Boundary: boundary},
-	)
+	return f.partitionCommitStore.InstallCommitted(key, partitioncommit.Evidence{Generation: generation, Boundary: boundary})
 }
 
 // CheckCommitRecovery fences a recovery operation to both registered process
@@ -238,7 +251,7 @@ func (f *BrokerFSM) FenceCommitRecovery(request partitioncommit.WitnessRequest) 
 type partitionRetainedLog struct{ *topic.Partition }
 
 func (p partitionRetainedLog) RetainedPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, error) {
-	return p.ReplicaRetainedPrefixContext(ctx, start, end)
+	return p.SyncCommitPrefixContext(ctx, start, end)
 }
 
 // VerifyLocalCommitEvidence checks the retained portion of a stored boundary

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	clusterController "github.com/cursus-io/cursus/pkg/cluster/controller"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
@@ -32,8 +33,8 @@ func (p measuredCommitPrefix) CommitPrefixContext(ctx context.Context, start, en
 	return proof, err
 }
 
-func commitRecoveryPrefix(ctx context.Context, p *topic.Partition, end uint64) (partitioncommit.Boundary, error) {
-	cut, content, err := partitioncommit.ReadAppendedBoundary(ctx, measuredCommitPrefix{p}, p.GetFirstOffset(), end)
+func commitRecoveryPrefix(ctx context.Context, p *topic.Partition, start, end uint64) (partitioncommit.Boundary, error) {
+	cut, content, err := partitioncommit.ReadAppendedBoundary(ctx, measuredCommitPrefix{p}, start, end)
 	if err != nil {
 		return cut, err
 	}
@@ -50,17 +51,28 @@ func handleCommitRecovery(ctx context.Context, state *fsm.BrokerFSM, p *topic.Pa
 	switch operation.Operation {
 	case partitioncommit.RecoveryProbe:
 		result.Evidence = evidence
-		result.Offset = p.NextOffset()
+		result.FirstOffset, result.Offset = p.GetFirstOffset(), p.NextOffset()
+		// Compare the original digest wherever its full interval still
+		// exists. A replica missing data may report its durable obligation.
+		if saved := evidence.Boundary; result.FirstOffset <= saved.Start && saved.End <= result.Offset {
+			actual, err := commitRecoveryPrefix(ctx, p, saved.Start, saved.End)
+			if err != nil {
+				return result, err
+			}
+			if actual != saved {
+				return result, partitioncommit.ErrConflict
+			}
+		}
 	case partitioncommit.RecoveryFetch:
 		target := request.Evidence.Boundary
-		actual, err := commitRecoveryPrefix(ctx, p, target.End)
+		actual, err := commitRecoveryPrefix(ctx, p, target.Start, target.End)
 		if err != nil {
 			return result, err
 		}
 		if actual != target {
 			return result, partitioncommit.ErrConflict
 		}
-		prefix, err := commitRecoveryPrefix(ctx, p, operation.Prefix.End)
+		prefix, err := commitRecoveryPrefix(ctx, p, operation.Prefix.Start, operation.Prefix.End)
 		if err != nil {
 			return result, err
 		}
@@ -120,7 +132,7 @@ func appendCommitRecoveryPage(ctx context.Context, state *fsm.BrokerFSM, p *topi
 	if prefix.End != p.NextOffset() || !validCommitRecoveryPage(request.Recovery.Messages, prefix.End, request.Evidence.Boundary.End) {
 		return partitioncommit.ErrConflict
 	}
-	actual, content, err := partitioncommit.ReadAppendedBoundary(ctx, measuredCommitPrefix{p}, p.GetFirstOffset(), prefix.End)
+	actual, content, err := partitioncommit.ReadAppendedBoundary(ctx, measuredCommitPrefix{p}, prefix.Start, prefix.End)
 	if err != nil {
 		return err
 	}
@@ -159,6 +171,8 @@ func (ch *CommandHandler) recoverPartitionCommitBoundary(ctx context.Context, st
 		Recovery: &partitioncommit.RecoveryExchange{Operation: partitioncommit.RecoveryProbe},
 	}
 	replicas := make([]recoveryReplica, 0, len(snapshot.ISR))
+	var commonStart uint64
+	minimumEnd := uint64(math.MaxUint64)
 	for _, id := range snapshot.ISR {
 		broker := state.GetBroker(id)
 		if broker == nil {
@@ -175,9 +189,13 @@ func (ch *CommandHandler) recoverPartitionCommitBoundary(ctx context.Context, st
 		if err != nil {
 			return highest, err
 		}
-		if reply.Evidence.Generation != generation || reply.Evidence.Boundary.End < meta.CommittedHWM {
+		cut := reply.Evidence.Boundary
+		if reply.Evidence.Generation != generation || cut.End < meta.CommittedHWM ||
+			reply.FirstOffset > reply.Offset || reply.FirstOffset > cut.End {
 			return highest, partitioncommit.ErrFenced
 		}
+		commonStart = max(commonStart, reply.FirstOffset, cut.Start)
+		minimumEnd = min(minimumEnd, cut.End)
 		if highest.Generation == (partitioncommit.Generation{}) || reply.Evidence.Boundary.End > highest.Boundary.End {
 			highest = reply.Evidence
 		}
@@ -186,27 +204,51 @@ func (ch *CommandHandler) recoverPartitionCommitBoundary(ctx context.Context, st
 	if highest.Generation != generation || highest.Boundary.End < p.GetHWM() {
 		return highest, partitioncommit.ErrRegression
 	}
+	// Retention may retire an already committed prefix, but may not move the
+	// proof's start past any outstanding durable commit obligation or the
+	// contiguous local data needed to repair a short replica.
+	if commonStart > minimumEnd || commonStart < p.GetFirstOffset() {
+		return highest, partitioncommit.ErrRetiredPrefix
+	}
+	for _, replica := range replicas {
+		if replica.reply.Offset < commonStart {
+			return highest, partitioncommit.ErrConflict
+		}
+	}
 	if p.NextOffset() < highest.Boundary.End {
-		if err := ch.fetchCommitRecoverySuffix(ctx, state, p, highest, replicas); err != nil {
+		if err := ch.fetchCommitRecoverySuffix(ctx, state, p, highest, commonStart, replicas); err != nil {
 			return highest, err
 		}
 	}
 
-	// Check all saved prefixes, including lower cuts. A larger offset alone
-	// is insufficient when retention or a divergent log changed the prefix.
+	// Recheck every old receipt that the leader can still reconstruct.
+	// Retired prefixes are replaced only by exact, synced agreement from
+	// the entire current ISR, at the original maximum committed end.
+	localStart := p.GetFirstOffset()
+	if localStart > commonStart {
+		return highest, partitioncommit.ErrRetiredPrefix
+	}
 	verified := make(map[partitioncommit.Boundary]bool, len(replicas))
 	for _, replica := range replicas {
 		cut := replica.reply.Evidence.Boundary
-		if !verified[cut] {
-			actual, err := commitRecoveryPrefix(ctx, p, cut.End)
-			if err != nil {
-				return highest, err
-			}
-			if actual != cut {
-				return highest, partitioncommit.ErrConflict
-			}
-			verified[cut] = true
+		if cut.Start < localStart || verified[cut] {
+			continue
 		}
+		actual, err := commitRecoveryPrefix(ctx, p, cut.Start, cut.End)
+		if err != nil {
+			return highest, err
+		}
+		if actual != cut {
+			return highest, partitioncommit.ErrConflict
+		}
+		verified[cut] = true
+	}
+	if highest.Boundary.Start != commonStart {
+		reanchored, err := commitRecoveryPrefix(ctx, p, commonStart, highest.Boundary.End)
+		if err != nil {
+			return highest, err
+		}
+		highest.Boundary = reanchored
 	}
 	for _, replica := range replicas {
 		if replica.broker.ID != leaderID && replica.reply.Offset < highest.Boundary.End {
@@ -231,10 +273,10 @@ func (ch *CommandHandler) recoverPartitionCommitBoundary(ctx context.Context, st
 	return highest, err
 }
 
-func (ch *CommandHandler) fetchCommitRecoverySuffix(ctx context.Context, state *fsm.BrokerFSM, p *topic.Partition, target partitioncommit.Evidence, replicas []recoveryReplica) error {
+func (ch *CommandHandler) fetchCommitRecoverySuffix(ctx context.Context, state *fsm.BrokerFSM, p *topic.Partition, target partitioncommit.Evidence, commonStart uint64, replicas []recoveryReplica) error {
 	for p.NextOffset() < target.Boundary.End {
 		start := p.NextOffset()
-		prefix, err := commitRecoveryPrefix(ctx, p, start)
+		prefix, err := commitRecoveryPrefix(ctx, p, commonStart, start)
 		if err != nil {
 			return err
 		}
@@ -271,7 +313,7 @@ func (ch *CommandHandler) fetchCommitRecoverySuffix(ctx context.Context, state *
 
 func (ch *CommandHandler) repairCommitRecoveryReplica(ctx context.Context, p *topic.Partition, target partitioncommit.Evidence, replica recoveryReplica) error {
 	for start := replica.reply.Offset; start < target.Boundary.End; {
-		prefix, err := commitRecoveryPrefix(ctx, p, start)
+		prefix, err := commitRecoveryPrefix(ctx, p, target.Boundary.Start, start)
 		if err != nil {
 			return err
 		}

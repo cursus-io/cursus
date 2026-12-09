@@ -11,6 +11,17 @@ import (
 
 var ErrCommitUncertain = errors.New("partition commit outcome is uncertain")
 var ErrAuthorityPending = errors.New("partition commit authority has not applied")
+var ErrRetiredPrefix = errors.New("partition commit proof starts before the retained log")
+
+// RetiredPrefixError reports the first locally retained offset for a witness
+// whose requested proof starts before the log.
+type RetiredPrefixError struct{ FirstOffset uint64 }
+
+func (e *RetiredPrefixError) Error() string {
+	return fmt.Sprintf("%s (first offset %d)", ErrRetiredPrefix, e.FirstOffset)
+}
+
+func (e *RetiredPrefixError) Unwrap() error { return ErrRetiredPrefix }
 
 // Replica identifies an ISR member's current process. A restarted process
 // cannot use receipts issued by the previous incarnation of the same broker.
@@ -60,9 +71,10 @@ type RecoveryExchange struct {
 }
 
 type RecoveryReply struct {
-	Evidence Evidence
-	Offset   uint64
-	Messages []types.Message `json:",omitempty"`
+	Evidence    Evidence
+	Offset      uint64
+	FirstOffset uint64          `json:",omitempty"`
+	Messages    []types.Message `json:",omitempty"`
 }
 
 type InstallWitness func(context.Context, Replica, Partition, Evidence) (WitnessReceipt, error)

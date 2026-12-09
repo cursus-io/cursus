@@ -12,6 +12,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/disk"
+	"github.com/cursus-io/cursus/pkg/protocol"
 	"github.com/cursus-io/cursus/pkg/topic"
 )
 
@@ -46,19 +47,43 @@ func (e clusterPartitionReplicationExecutor) persistCommitEvidence(ctx context.C
 
 	ctx, cancel := context.WithTimeout(ctx, DefaultFSMApplyTimeout)
 	defer cancel()
+	key := partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition}
 	start := task.partitionRef.GetFirstOffset()
-	boundary, _, err := partitioncommit.ReadAppendedBoundary(ctx, task.partitionRef, start, task.commitHWM)
-	if err != nil {
-		return err
+	if meta.LocalCommit {
+		saved, err := state.ReadLocalCommitEvidence(key)
+		if err != nil {
+			return err
+		}
+		if start > saved.Boundary.End {
+			return partitioncommit.ErrRetiredPrefix
+		}
+		start = max(start, saved.Boundary.Start)
 	}
 	request := partitioncommit.WitnessRequest{
 		Topic:       task.topic,
-		Partition:   partitioncommit.Partition{TopicInstanceID: definition.InstanceID, ID: task.partition},
+		Partition:   key,
 		Leader:      task.snapshot.Leader,
 		LocalCommit: meta.LocalCommit,
-		Evidence:    partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta), Boundary: boundary},
+		Evidence:    partitioncommit.Evidence{Generation: fsm.PartitionCommitGeneration(meta)},
 	}
-	return ch.replicateCommitEvidence(ctx, state, task, request)
+	certify := func(start uint64) error {
+		boundary, _, err := partitioncommit.ReadAppendedBoundary(ctx, task.partitionRef, start, task.commitHWM)
+		if err != nil {
+			return err
+		}
+		request.Evidence.Boundary = boundary
+		return ch.replicateCommitEvidence(ctx, state, task, request)
+	}
+	err := certify(start)
+	var retired *partitioncommit.RetiredPrefixError
+	if !meta.LocalCommit || !errors.As(err, &retired) || retired.FirstOffset <= start ||
+		retired.FirstOffset > min(task.partitionRef.GetHWM(), task.commitHWM) {
+		return err
+	}
+	// A follower might independently retire a segment while the leader's
+	// cached proof is current. Retry against the reported committed floor
+	// and require matching evidence from the same ISR before ACK.
+	return certify(retired.FirstOffset)
 }
 
 func (ch *CommandHandler) replicateCommitEvidence(ctx context.Context, state *fsm.BrokerFSM, task partitionReplicationTask, request partitioncommit.WitnessRequest) error {
@@ -95,8 +120,21 @@ func (ch *CommandHandler) replicateCommitEvidence(ctx context.Context, state *fs
 	}
 	installs.Wait()
 	close(failures)
+	var firstFailure error
+	var retainedStart uint64
 	for err := range failures {
-		return errors.Join(partitioncommit.ErrCommitUncertain, err)
+		var retired *partitioncommit.RetiredPrefixError
+		if errors.As(err, &retired) {
+			retainedStart = max(retainedStart, retired.FirstOffset)
+		} else if firstFailure == nil {
+			firstFailure = err
+		}
+	}
+	if firstFailure != nil {
+		return errors.Join(partitioncommit.ErrCommitUncertain, firstFailure)
+	}
+	if retainedStart != 0 {
+		return errors.Join(partitioncommit.ErrCommitUncertain, &partitioncommit.RetiredPrefixError{FirstOffset: retainedStart})
 	}
 	return ctx.Err()
 }
@@ -158,6 +196,10 @@ func (ch *CommandHandler) handleReplicateCommitEvidence(command string, client *
 			if err == nil {
 				return "OK"
 			}
+		}
+		var retired *partitioncommit.RetiredPrefixError
+		if errors.As(err, &retired) {
+			return fmt.Sprintf("ERROR: %s first_offset=%d", protocol.CommitEvidencePrefixRetired, retired.FirstOffset)
 		}
 		if !errors.Is(err, partitioncommit.ErrAuthorityPending) {
 			return fmt.Sprintf("ERROR: commit_evidence_failed reason=%q", err.Error())
