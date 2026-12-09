@@ -20,6 +20,8 @@ const (
 	ErrorClassValidation    ErrorClass = "validation"
 )
 
+const CommitEvidencePrefixRetired = "commit_evidence_prefix_retired"
+
 type ErrorClassification struct {
 	Class     ErrorClass
 	Retryable bool
@@ -64,6 +66,7 @@ func buildErrorRegistry() map[string]ErrorClassification {
 	register(ErrorClassAvailability, true,
 		"principal_quota_exceeded",
 		"recovery_busy",
+		"commit_evidence_authority_pending", "commit_evidence_unavailable", "partition_recovery_pending",
 		"snapshot_generation_changed",
 		"consumer_metadata_recovering",
 		"replica_offset_conflict",
@@ -74,16 +77,16 @@ func buildErrorRegistry() map[string]ErrorClassification {
 		"snapshot_catalog_revision_changed", "transaction_offset_materialization_failed", "transaction_offset_prepare_failed", "unstable_offset_commit",
 	)
 	register(ErrorClassAvailability, false,
-		"replica_reassignment_outcome_unknown",
+		"replica_reassignment_outcome_unknown", "commit_evidence_failed", "partition_readmission_failed",
 	)
 	register(ErrorClassFencing, false,
-		"consumer_route_fenced",
+		"consumer_route_fenced", "commit_evidence_fenced",
 		"snapshot_lifecycle_changed",
 		"GEN_MISMATCH", "NOT_OWNER", "PARTITION_LEADER_FENCED", "STALE_LEADER_EPOCH", "STALE_TOPIC_LIFECYCLE_EPOCH", "member_not_found",
 		"group_epoch_mismatch", "missing_topic_lifecycle_epoch", "producer_fenced", "stale_producer_epoch",
 	)
 	register(ErrorClassConflict, false,
-		"OFFSET_OUT_OF_RANGE", "leader_election_rejected", "offset_regression", "snapshot_version_exceeds_stream",
+		CommitEvidencePrefixRetired, "OFFSET_OUT_OF_RANGE", "leader_election_rejected", "offset_regression", "snapshot_version_exceeds_stream",
 		"aggregate_identity_conflict",
 		"producer_reinitialization_required", "replica_reassignment_rejected", "topic_delete_blocked", "topic_lifecycle_pending", "topic_revision_conflict", "topic_truncate_blocked",
 		"topic_not_assigned_to_group", "transaction_aborted", "transaction_already_committed",
@@ -103,7 +106,7 @@ func buildErrorRegistry() map[string]ErrorClassification {
 		"cooperative_protocol_required",
 		"cooperative_fenced",
 		"cooperative_not_enabled",
-		"invalid_cooperative_payload",
+		"invalid_cooperative_payload", "invalid_commit_evidence", "invalid_partition_readmission",
 		"invalid_expected_instance", "truncate_receipt_unsupported",
 		"UNSUPPORTED_FEATURE", "UNSUPPORTED_PROTOCOL_VERSION", "batch_decode_failed", "decode_failed",
 		"consumer_group_subscriptions_feature_required", "distribution_not_enabled", "distribution_required", "duplicate_partition", "empty_command", "empty_messages", "invalid_aggregate_version", "invalid_expected_version", "missing_min_in_sync_replicas",

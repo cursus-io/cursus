@@ -396,6 +396,18 @@ func (h *ClusterServer) handleJoinCluster(payload wire.CommandPayload) (any, *wi
 			}
 			info.FailureDomain = domain
 		}
+		for name, capability := range map[string]*bool{
+			"partition_commit_evidence":   &info.PartitionCommitEvidence,
+			"partition_local_commit":      &info.PartitionLocalCommit,
+			"partition_local_readmission": &info.PartitionLocalReadmission,
+		} {
+			if value := payload.Fields[name]; value != "" {
+				if value != "true" {
+					return nil, validationError("invalid JOIN capability " + name)
+				}
+				*capability = true
+			}
+		}
 		extended, ok := h.sd.(interface {
 			AddNodeWithRegistration(string, string, int, *fsm.BrokerInfo) (string, error)
 		})

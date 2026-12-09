@@ -67,7 +67,8 @@ func (f *BrokerFSM) replicaRequestState(brokerID, name string, id int) (replicaR
 	var state replicaRequestState
 	f.mu.RLock()
 	meta := f.partitionMetadata[fmt.Sprintf("%s-%d", name, id)]
-	if meta == nil || !meta.CommittedHWMKnown || !containsString(meta.Replicas, brokerID) {
+	if meta == nil || !meta.CommittedHWMKnown || !containsString(meta.Replicas, brokerID) ||
+		(meta.LocalCommit && containsString(meta.ISR, brokerID)) {
 		f.mu.RUnlock()
 		return state, false
 	}
@@ -87,6 +88,11 @@ func (f *BrokerFSM) replicaRequestState(brokerID, name string, id int) (replicaR
 	var ok bool
 	state.source, ok = selectReplicaCatchupSource(state.meta, brokerID, brokers)
 	state.receiver = brokers[brokerID]
+	if state.meta.LocalCommit && (state.source.ID != state.meta.Leader || !state.source.PartitionLocalReadmission ||
+		!state.receiver.PartitionLocalReadmission || state.source.RecoveryProtocol < BootstrapRecoveryProtocolVersion ||
+		state.receiver.RecoveryProtocol < BootstrapRecoveryProtocolVersion) {
+		return state, false
+	}
 	if !ok || tm == nil || state.definition == nil {
 		return state, false
 	}
@@ -110,7 +116,8 @@ func sameRequestBroker(a, b BrokerInfo) bool {
 func (s replicaRequestState) same(current replicaRequestState, exactHWM bool) bool {
 	hwmOK := s.meta.CommittedHWM == current.meta.CommittedHWM || (!exactHWM && s.meta.CommittedHWM < current.meta.CommittedHWM)
 	return s.partition == current.partition && reflect.DeepEqual(s.definition, current.definition) &&
-		s.meta.Leader == current.meta.Leader && s.meta.LeaderEpoch == current.meta.LeaderEpoch && s.meta.LifecycleEpoch == current.meta.LifecycleEpoch && hwmOK &&
+		s.meta.Leader == current.meta.Leader && s.meta.LeaderEpoch == current.meta.LeaderEpoch && s.meta.LifecycleEpoch == current.meta.LifecycleEpoch &&
+		s.meta.LocalCommit == current.meta.LocalCommit && (!s.meta.LocalCommit || s.meta.ISRRevision == current.meta.ISRRevision) && hwmOK &&
 		reflect.DeepEqual(s.meta.Replicas, current.meta.Replicas) && reflect.DeepEqual(s.meta.ISR, current.meta.ISR) &&
 		sameRequestBroker(s.source, current.source) && sameRequestBroker(s.receiver, current.receiver)
 }
@@ -134,9 +141,12 @@ func (f *BrokerFSM) BuildReplicaCatchupRequestContext(ctx context.Context, broke
 	p := state.partition
 	leo := p.NextOffset()
 	inISR := containsString(state.meta.ISR, brokerID)
-	r := ReplicaCatchupRequest{localAuthority: &state, Topic: name, Partition: id, BrokerID: brokerID, NextOffset: leo, CommittedHWM: state.meta.CommittedHWM,
+	r := ReplicaCatchupRequest{localAuthority: &state, LocalCommit: state.meta.LocalCommit, Topic: name, Partition: id, BrokerID: brokerID, NextOffset: leo, CommittedHWM: state.meta.CommittedHWM,
 		Leader: state.meta.Leader, SourceBroker: state.source.ID, LeaderEpoch: state.meta.LeaderEpoch, LifecycleEpoch: state.meta.LifecycleEpoch,
 		MaxRecords: MaxReplicaCatchupRecords, SourceAddress: state.source.Addr, SnapshotCatchup: state.snapshot}
+	if r.LocalCommit {
+		r.ISRRevision = state.meta.ISRRevision
+	}
 	proof := func() error {
 		return addReplicaRecoveryProofContext(ctx, p, &r, state.receiver, state.source, inISR, state.definition)
 	}
@@ -167,7 +177,7 @@ func (f *BrokerFSM) BuildReplicaCatchupRequestContext(ctx context.Context, broke
 			return empty, false, err
 		}
 	}
-	if leo > r.CommittedHWM && r.RecoveryProtocol != BootstrapRecoveryProtocolVersion {
+	if !r.LocalCommit && leo > r.CommittedHWM && r.RecoveryProtocol != BootstrapRecoveryProtocolVersion {
 		prepared, err := p.PrepareReplicaRollbackContext(ctx, r.CommittedHWM, leo, nil, 0)
 		if err != nil {
 			return empty, false, err

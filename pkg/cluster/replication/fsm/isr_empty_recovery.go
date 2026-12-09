@@ -52,6 +52,9 @@ func (f *BrokerFSM) validateEmptyISRRecoveryProofLocked(proof ISRCatchupProof) e
 	if metadata == nil {
 		return fmt.Errorf("partition metadata %s not found", key)
 	}
+	if metadata.LocalCommit {
+		return ErrPartitionCommitFenced
+	}
 	if len(metadata.ISR) != 0 {
 		return fmt.Errorf("partition %s ISR is no longer empty", key)
 	}
@@ -250,6 +253,9 @@ func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand)
 			return fmt.Errorf("empty ISR proofs are not in replica assignment order for %s", key)
 		}
 	}
+	if metadata.LocalCommit {
+		return fmt.Errorf("%w for %s: missing local commit election witnesses", ErrPartitionCommitFenced, key)
+	}
 	targetLeader := selected[0]
 	if command.ExpectedLeaderEpoch == math.MaxInt {
 		return fmt.Errorf("leader epoch overflow for %s", key)
@@ -274,7 +280,7 @@ func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand)
 			return err
 		}
 	}
-	metadata.ISR = append([]string(nil), selected...)
+	metadata.setISR(append([]string(nil), selected...))
 	metadata.Leader = targetLeader
 	metadata.LeaderEpoch++
 	for _, brokerID := range selected {

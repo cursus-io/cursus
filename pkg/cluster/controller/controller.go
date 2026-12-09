@@ -119,6 +119,7 @@ type PartitionReplicationSnapshot struct {
 	LifecycleEpoch   uint64
 	CommittedHWM     uint64
 	ISR              []string
+	ISRRevision      uint64
 	Replicas         []string
 	RecoveryReplicas []string
 }
@@ -343,6 +344,7 @@ func (cc *ClusterController) GetPartitionReplicationSnapshot(topic string, parti
 		LifecycleEpoch:   lifecycleEpoch,
 		CommittedHWM:     meta.CommittedHWM,
 		ISR:              append([]string(nil), meta.ISR...),
+		ISRRevision:      meta.ISRRevision,
 		Replicas:         append([]string(nil), meta.Replicas...),
 		RecoveryReplicas: append([]string(nil), meta.RecoveryReplicas...),
 	}, nil

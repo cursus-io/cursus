@@ -14,6 +14,8 @@ import (
 const raftFormatMarkerName = ".cursus-raft-format"
 const raftFormatVersionTransactionHistory = 15
 const raftFormatVersionCurrent = 16
+const raftFormatVersionPartitionLocalCommit = 17
+const raftFormatVersionPartitionLocalReadmission = 18
 
 var syncRaftDirectoryFn = syncRaftDirectory
 
@@ -92,7 +94,7 @@ func readRaftFormatMarker(dataDir string) (int, error) {
 		return 0, fmt.Errorf("read Raft format marker: %w", err)
 	}
 	version, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || (version != raftFormatVersionCurrent && version != raftFormatVersionTransactionHistory && version != 14 && version != 13 && version != fsm.SnapshotVersionCooperative && version != fsm.SnapshotVersionCurrent && version != fsm.SnapshotVersionProducerEpoch && version != fsm.SnapshotVersionLegacyEpoch) {
+	if err != nil || (version != raftFormatVersionPartitionLocalReadmission && version != raftFormatVersionPartitionLocalCommit && version != raftFormatVersionCurrent && version != raftFormatVersionTransactionHistory && version != 14 && version != 13 && version != fsm.SnapshotVersionCooperative && version != fsm.SnapshotVersionCurrent && version != fsm.SnapshotVersionProducerEpoch && version != fsm.SnapshotVersionLegacyEpoch) {
 		return 0, fmt.Errorf(
 			"%w: Raft format marker %q is not supported by version %d; clean bootstrap required",
 			fsm.ErrUnsupportedRecoveryProtocol, strings.TrimSpace(string(data)), raftFormatVersionCurrent,
@@ -105,12 +107,16 @@ func readRaftFormatMarker(dataDir string) (int, error) {
 // recovered by the current binary. It is called only after Raft has opened and
 // replayed the persisted state successfully, so a failed upgrade leaves the
 // legacy marker intact and remains rollback-safe.
-func upgradeRaftRecoveryFormat(dataDir string) (err error) {
+func upgradeRaftRecoveryFormat(dataDir string) error {
+	return upgradeRaftRecoveryFormatTo(dataDir, raftFormatVersionCurrent)
+}
+
+func upgradeRaftRecoveryFormatTo(dataDir string, target int) (err error) {
 	version, err := readRaftFormatMarker(dataDir)
 	if err != nil {
 		return err
 	}
-	if version == raftFormatVersionCurrent {
+	if version >= target {
 		return nil
 	}
 
@@ -128,7 +134,7 @@ func upgradeRaftRecoveryFormat(dataDir string) (err error) {
 			err = errors.Join(err, fmt.Errorf("remove upgraded Raft format marker temp file: %w", removeErr))
 		}
 	}()
-	if _, err := temp.WriteString(strconv.Itoa(raftFormatVersionCurrent) + "\n"); err != nil {
+	if _, err := temp.WriteString(strconv.Itoa(target) + "\n"); err != nil {
 		return fmt.Errorf("write upgraded Raft format marker: %w", err)
 	}
 	if err := temp.Sync(); err != nil {

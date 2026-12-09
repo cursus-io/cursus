@@ -23,7 +23,7 @@ func (d *DiskHandler) RetainedPrefixWorkSnapshot() RetainedPrefixWork {
 	return d.retainedPrefixWork
 }
 
-func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation ContentGeneration, start, end uint64) (retainedPrefixCheckpoint, uint64, error) {
+func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation ContentGeneration, start, end uint64, syncData, allowLaterStart bool) (retainedPrefixCheckpoint, uint64, error) {
 	unlock, err := d.lockRetainedPageStorage(ctx)
 	if err != nil {
 		return retainedPrefixCheckpoint{}, 0, err
@@ -36,23 +36,28 @@ func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation Con
 		return retainedPrefixCheckpoint{}, 0, ErrStaleContentGeneration
 	}
 	tail := atomic.LoadUint64(&d.FlushedOffset)
-	if len(d.segments) == 0 || start != d.segments[0] || start > end || end > tail || d.file == nil {
+	if len(d.segments) == 0 || start < d.segments[0] || (!allowLaterStart && start != d.segments[0]) || start > end || end > tail || d.file == nil {
 		return retainedPrefixCheckpoint{}, 0, fmt.Errorf("retained prefix outside durable retained anchor")
 	}
-	d.retainedPrefixWork.SyncCalls++
-	if err := d.syncFile(d.file); err != nil {
-		return retainedPrefixCheckpoint{}, 0, d.markWriteUnavailable(fmt.Errorf("sync retained prefix: %w", err))
+	if syncData {
+		d.retainedPrefixWork.SyncCalls++
+		if err := d.syncFile(d.file); err != nil {
+			return retainedPrefixCheckpoint{}, 0, d.markWriteUnavailable(fmt.Errorf("sync retained prefix: %w", err))
+		}
 	}
+	// Replicas may roll segments at different offsets. Validate the physical
+	// frames from the containing segment and hash only the requested range.
+	segment := d.segments[sort.Search(len(d.segments), func(i int) bool { return d.segments[i] > start })-1]
 	checkpoint := retainedPrefixCheckpoint{
-		cursor: rawFrameCursor{Generation: generation, Anchor: start, End: start, Segment: start},
-		chain:  retainedPrefixSeed(start), complete: start < tail,
+		cursor: rawFrameCursor{Generation: generation, Anchor: d.segments[0], End: segment, Segment: segment},
+		start:  start, chain: retainedPrefixSeed(start), complete: segment == start && start < tail,
 	}
-	if len(d.retainedPrefixes) != 0 && (d.retainedPrefixes[0].cursor.Generation != generation || d.retainedPrefixes[0].cursor.Anchor != start) {
+	if len(d.retainedPrefixes) != 0 && d.retainedPrefixes[0].cursor.Generation != generation {
 		d.retainedPrefixes = nil
 	}
 	best := -1
 	for i, candidate := range d.retainedPrefixes {
-		if candidate.cursor.End <= end && candidate.cursor.End >= checkpoint.cursor.End {
+		if candidate.start == start && candidate.cursor.End <= end && candidate.cursor.End >= checkpoint.cursor.End {
 			checkpoint, best = candidate, i
 		}
 	}
@@ -110,7 +115,7 @@ func (d *DiskHandler) commitRetainedPrefix(ctx context.Context, checkpoint retai
 // requests may rescan; no payloads or unbounded checkpoint history are retained.
 func (d *DiskHandler) rememberRetainedPrefix(checkpoint retainedPrefixCheckpoint) {
 	for i, old := range d.retainedPrefixes {
-		if old.cursor.End == checkpoint.cursor.End {
+		if old.start == checkpoint.start && old.cursor.End == checkpoint.cursor.End {
 			copy(d.retainedPrefixes[i:], d.retainedPrefixes[i+1:])
 			d.retainedPrefixes = d.retainedPrefixes[:len(d.retainedPrefixes)-1]
 			break

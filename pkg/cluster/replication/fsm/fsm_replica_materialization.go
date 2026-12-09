@@ -80,6 +80,9 @@ func (f *BrokerFSM) ReconcileReplicaMaterializations(brokerID string) error {
 		if !ok {
 			continue
 		}
+		if current.LocalCommit {
+			f.projectPartitionCommitHWM(key, &current)
+		}
 		issue := ReplicaMaterializationIssue{
 			Topic: topicName, Partition: partitionID, CommittedHWM: current.CommittedHWM,
 			LeaderEpoch: current.LeaderEpoch, LifecycleEpoch: current.LifecycleEpoch,
@@ -91,6 +94,8 @@ func (f *BrokerFSM) ReconcileReplicaMaterializations(brokerID string) error {
 		definition := definitions[topicName]
 		var issueErr error
 		switch {
+		case current.LocalCommit && !current.CommittedHWMKnown:
+			issueErr = fmt.Errorf("local partition commit evidence is unavailable")
 		case definition == nil:
 			issueErr = fmt.Errorf("authoritative topic definition is unavailable")
 		case definition.LifecycleEpoch != current.LifecycleEpoch:
@@ -110,7 +115,7 @@ func (f *BrokerFSM) ReconcileReplicaMaterializations(brokerID string) error {
 				} else {
 					issue.LocalLEO = partition.NextOffset()
 					issue.LocalHWM = partition.GetHWM()
-					if pending, ok := partition.PendingPartitionCommitState(); ok &&
+					if pending, ok := partition.PendingPartitionCommitState(); ok && !current.LocalCommit &&
 						uncertainCommitResolvedByMetadata(pending, current) &&
 						issue.LocalLEO >= current.CommittedHWM {
 						if err := partition.ReconcilePendingPartitionCommit(pending, current.CommittedHWM); err != nil {
@@ -130,7 +135,7 @@ func (f *BrokerFSM) ReconcileReplicaMaterializations(brokerID string) error {
 						issueErr = fmt.Errorf("local HWM %d is ahead of committed HWM %d", issue.LocalHWM, current.CommittedHWM)
 					case issue.LocalLEO < current.CommittedHWM:
 						issueErr = fmt.Errorf("local replica has not reached committed HWM")
-					case issue.LocalHWM < current.CommittedHWM:
+					case issue.LocalHWM < current.CommittedHWM && !current.LocalCommit:
 						issueErr = fmt.Errorf("local committed HWM has not been applied")
 					}
 				}

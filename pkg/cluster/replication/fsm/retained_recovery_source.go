@@ -55,10 +55,16 @@ func (f *BrokerFSM) retainedSourceState(ctx context.Context, r ReplicaCatchupReq
 	definition := copyTopicDefinition(f.topicState[r.Topic])
 	tm := f.tm
 	valid := meta != nil && definition != nil && source != nil && receiver != nil &&
-		meta.CommittedHWMKnown && meta.CommittedHWM >= r.CommittedHWM && meta.Leader == r.Leader && meta.LeaderEpoch == r.LeaderEpoch && meta.LifecycleEpoch == r.LifecycleEpoch &&
+		meta.CommittedHWMKnown && meta.LocalCommit == r.LocalCommit && (r.LocalCommit || meta.CommittedHWM >= r.CommittedHWM) &&
+		meta.Leader == r.Leader && meta.LeaderEpoch == r.LeaderEpoch && meta.LifecycleEpoch == r.LifecycleEpoch &&
 		definition.Name == r.Topic && definition.LifecycleEpoch == r.LifecycleEpoch && meta.PartitionCount == definition.Partitions &&
 		containsString(meta.Replicas, sourceID) && containsString(meta.ISR, sourceID) && containsString(meta.Replicas, r.BrokerID) && !containsString(meta.ISR, r.BrokerID) &&
 		source.ID == sourceID && receiver.ID == r.BrokerID && source.Status == "active" && receiver.Status == "active" && source.RecoveryProtocol >= BootstrapRecoveryProtocolVersion && receiver.RecoveryProtocol >= BootstrapRecoveryProtocolVersion
+	if valid && r.LocalCommit {
+		valid = r.ISRRevision == meta.ISRRevision && sourceID == r.Leader && sourceID == f.partitionCommitBroker &&
+			source.PartitionLocalReadmission && receiver.PartitionLocalReadmission &&
+			(r.RecoveryProtocol == IndexedRecoveryProtocolVersion || r.RecoveryProtocol == BootstrapRecoveryProtocolVersion)
+	}
 	var modeErr error
 	if valid {
 		modeErr = validateReplicaRecoveryRequest(r, *source, *receiver, *meta)
@@ -72,9 +78,6 @@ func (f *BrokerFSM) retainedSourceState(ctx context.Context, r ReplicaCatchupReq
 	}
 	if modeErr != nil {
 		return retainedSourceState{}, modeErr
-	}
-	if r.RecoveryProtocol == IndexedRecoveryProtocolVersion && r.NextOffset > state.cut {
-		return retainedSourceState{}, fmt.Errorf("indexed offset exceeds committed HWM")
 	}
 	if tm == nil {
 		return retainedSourceState{}, fmt.Errorf("source topic manager unavailable")
@@ -90,6 +93,15 @@ func (f *BrokerFSM) retainedSourceState(ctx context.Context, r ReplicaCatchupReq
 	hwm, err := p.ReplicaSourceHWMContext(ctx)
 	if err != nil {
 		return retainedSourceState{}, err
+	}
+	if r.LocalCommit {
+		if hwm < r.CommittedHWM || hwm < state.cut {
+			return retainedSourceState{}, fmt.Errorf("partition leader HWM is behind recovery cut")
+		}
+		state.cut = hwm
+	}
+	if !r.LocalCommit && r.RecoveryProtocol == IndexedRecoveryProtocolVersion && r.NextOffset > state.cut {
+		return retainedSourceState{}, fmt.Errorf("indexed offset exceeds committed HWM")
 	}
 	minimum := state.cut
 	if fixedCut != nil {

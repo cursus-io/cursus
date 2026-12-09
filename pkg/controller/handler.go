@@ -54,6 +54,8 @@ type CommandHandler struct {
 	transactionStateLocks      [transactionStateLockStripes]sync.Mutex
 	partitionWriteLocks        sync.Map // map[string]*contextMutex
 	partitionPreparedEpochs    sync.Map // map[string]partitionLeadershipFence
+	verifiedPartitionCommits   sync.Map
+	pendingISRReadmissions     sync.Map
 	replication                *partitionReplicationCoordinator
 	bootstrapMu                sync.Mutex
 	recoveryBudget             *recovery.Budget
@@ -278,6 +280,8 @@ func NewCommandHandler(
 		{prefix: "METADATA ", exact: false, helpOrder: 32, permissions: []string{PermissionTopicRead}, handler: func(cmd string, ctx *ClientContext) string { return ch.handleMetadata(cmd) }},
 		{prefix: "FIND_COORDINATOR ", exact: false, helpOrder: 33, permissions: []string{PermissionGroup}, handler: func(cmd string, ctx *ClientContext) string { return ch.handleFindCoordinator(cmd) }},
 		{prefix: "REPLICATE_MESSAGE ", exact: false, internal: true, handler: func(cmd string, ctx *ClientContext) string { return ch.handleReplicateMessage(cmd) }},
+		{prefix: "REPLICATE_COMMIT_EVIDENCE ", internal: true, handler: ch.handleReplicateCommitEvidence},
+		{prefix: "PARTITION_LOCAL_READMIT ", internal: true, handler: ch.handlePartitionLocalReadmission},
 		{prefix: "REPLICATE_SNAPSHOT ", exact: false, internal: true, handler: func(cmd string, ctx *ClientContext) string { return ch.handleReplicateSnapshot(cmd) }},
 		{prefix: "LIST_SNAPSHOTS ", exact: false, internal: true, handler: func(cmd string, ctx *ClientContext) string {
 			return ch.handleBudgetedSnapshotRead(ctx.RequestContext(), cmd, ch.handleListSnapshots)
@@ -299,7 +303,10 @@ func (ch *CommandHandler) logCommandResult(cmd, response string) {
 		status = "FAILURE"
 	}
 	cleanCmd := redactCommandSecrets(cmd)
-	cleanResponse := redactCommandSecrets(strings.ReplaceAll(response, "\n", " "))
+	cleanResponse := "<redacted recovery response>"
+	if !strings.HasPrefix(cmd, "REPLICATE_COMMIT_EVIDENCE ") || !strings.HasPrefix(response, "{") {
+		cleanResponse = redactCommandSecrets(strings.ReplaceAll(response, "\n", " "))
+	}
 	util.Debug("status: '%s', command: '%s' to Response '%s'", status, cleanCmd, cleanResponse)
 }
 
@@ -467,7 +474,7 @@ func (ch *CommandHandler) authorizeInternalCommand(name string, input commandInp
 	if ch == nil || ch.Config == nil {
 		return fmt.Sprintf("ERROR: internal_auth_not_configured command=%s", name)
 	}
-	if name == "REPLICATE_MESSAGE" && !ch.Config.EnabledDistribution {
+	if (name == "REPLICATE_MESSAGE" || name == "REPLICATE_COMMIT_EVIDENCE") && !ch.Config.EnabledDistribution {
 		return fmt.Sprintf("ERROR: distribution_required command=%s", name)
 	}
 	activeToken := ch.Config.InternalAuthToken

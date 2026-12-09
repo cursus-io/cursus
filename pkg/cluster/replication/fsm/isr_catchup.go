@@ -29,6 +29,8 @@ var errReplicaEpochBoundaryUnavailable = errors.New("replica epoch boundary unav
 type ReplicaCatchupRequest struct {
 	localAuthority       *replicaRequestState
 	LocalWitness         *topic.ReplicaRequestWitness `json:"-"`
+	LocalCommit          bool                         `json:"local_commit,omitempty"`
+	ISRRevision          uint64                       `json:"isr_revision,omitempty"`
 	Topic                string                       `json:"topic"`
 	Partition            int                          `json:"partition"`
 	BrokerID             string                       `json:"broker_id"`
@@ -194,6 +196,9 @@ func (f *BrokerFSM) validateISRCatchupProofLocked(proof ISRCatchupProof) (bool, 
 	if !containsString(metadata.Replicas, proof.BrokerID) {
 		return false, fmt.Errorf("broker %s is not a configured replica for %s", proof.BrokerID, key)
 	}
+	if metadata.LocalCommit {
+		return false, ErrPartitionCommitFenced
+	}
 	if !metadata.CommittedHWMKnown {
 		return false, fmt.Errorf("%w: partition %s has no authoritative committed HWM", ErrUnsupportedRecoveryProtocol, key)
 	}
@@ -264,7 +269,7 @@ func (f *BrokerFSM) applyISRCatchupCommand(jsonData string) interface{} {
 			ordered = append(ordered, brokerID)
 		}
 	}
-	metadata.ISR = ordered
+	metadata.setISR(ordered)
 	metadata.RecoveryReplicas = removeString(metadata.RecoveryReplicas, proof.BrokerID)
 	return nil
 }
@@ -342,7 +347,7 @@ func (f *BrokerFSM) buildISRCatchupProofsPrelocked(brokerID, onlyKey string) []I
 
 	proofs := make([]ISRCatchupProof, 0)
 	for key, partitionMetadata := range metadata {
-		if !partitionMetadata.CommittedHWMKnown ||
+		if partitionMetadata.LocalCommit || !partitionMetadata.CommittedHWMKnown ||
 			!containsString(partitionMetadata.Replicas, brokerID) ||
 			containsString(partitionMetadata.ISR, brokerID) {
 			continue
@@ -418,7 +423,8 @@ func (f *BrokerFSM) MarkReplicaCatchupVerifiedContext(ctx context.Context, reque
 	meta := f.partitionMetadata[key]
 	topicManager := f.tm
 	if meta == nil || meta.Leader != request.Leader || meta.LeaderEpoch != request.LeaderEpoch ||
-		meta.LifecycleEpoch != request.LifecycleEpoch || meta.CommittedHWM != request.CommittedHWM {
+		meta.LifecycleEpoch != request.LifecycleEpoch || meta.LocalCommit != request.LocalCommit ||
+		(!request.LocalCommit && meta.CommittedHWM != request.CommittedHWM) {
 		f.mu.RUnlock()
 		return fmt.Errorf("replica catch-up fence changed for %s", key)
 	}
@@ -539,7 +545,7 @@ func (f *BrokerFSM) FetchReplicaCatchupContext(ctx context.Context, request Repl
 	if ctx == nil {
 		return ReplicaCatchupBatch{}, fmt.Errorf("catch-up requires context")
 	}
-	if request.RecoveryProtocol == BootstrapRecoveryProtocolVersion || f.retainedSourceAvailable(request) {
+	if request.LocalCommit || request.RecoveryProtocol == BootstrapRecoveryProtocolVersion || f.retainedSourceAvailable(request) {
 		return f.fetchRetainedRecovery(ctx, request)
 	}
 	unlock, err := lockSourceContext(ctx, &f.transitionMu, &f.materializationMu)
@@ -582,7 +588,7 @@ func (f *BrokerFSM) fetchReplicaCatchup(ctx context.Context, request ReplicaCatc
 	if !containsString(current.Replicas, request.BrokerID) {
 		return ReplicaCatchupBatch{}, fmt.Errorf("broker %s is not a configured replica for %s", request.BrokerID, key)
 	}
-	if !current.CommittedHWMKnown {
+	if current.LocalCommit || !current.CommittedHWMKnown {
 		return ReplicaCatchupBatch{}, fmt.Errorf("%w: partition %s has no authoritative committed HWM", ErrUnsupportedRecoveryProtocol, key)
 	}
 	if !containsString(current.Replicas, sourceBroker) || !containsString(current.ISR, sourceBroker) {

@@ -109,6 +109,9 @@ func (sd *serviceDiscovery) LocalRegistrationPayload() ([]byte, error) {
 		LifecycleProtocol:            fsm.BrokerProtocolVersionCurrent,
 		RecoveryProtocol:             version,
 		ConsumerRoutingReady:         ready,
+		PartitionCommitEvidence:      sd.fsm != nil && sd.fsm.HasPartitionCommitStore(),
+		PartitionLocalCommit:         sd.fsm != nil && sd.fsm.PartitionLocalCommitReady(),
+		PartitionLocalReadmission:    sd.fsm != nil && sd.fsm.PartitionLocalCommitReady(),
 	}
 	return json.Marshal(broker)
 }
@@ -309,6 +312,9 @@ func (sd *serviceDiscovery) AddNodeWithRegistration(nodeID string, addr string, 
 		registration.IncarnationID == "" || registration.RecoveryProtocol != fsm.RecoveryProtocolVersionCurrent ||
 		registration.LifecycleProtocol != fsm.BrokerProtocolVersionCurrent || registration.TransactionCoordinatorShards != shardCount {
 		return leaderAddr, fmt.Errorf("new voter requires current process registration and installed recovery runtime")
+	}
+	if sd.fsm.HasPartitionLocalCommitAuthority() && (!registration.PartitionCommitEvidence || !registration.PartitionLocalCommit || !registration.PartitionLocalReadmission) {
+		return leaderAddr, fmt.Errorf("new voter requires the partition-local commit recovery format")
 	}
 	membership, ok := sd.rm.(interface {
 		AddVoterAtIndex(string, string, uint64) error

@@ -24,11 +24,23 @@ func (f *BrokerFSM) UpdatePartitionISR(key string, isr []string) {
 	}
 
 	oldISR := metadata.ISR
-	f.partitionMetadata[key].ISR = isr
-
-	if isrMembershipChanged(oldISR, isr) {
+	if metadata.setISR(isr) {
 		util.Debug("FSM: ISR updated for %s: %v -> %v", key, oldISR, isr)
 	}
+}
+
+// setISR runs under the metadata lock and distinguishes A-to-B-to-A changes.
+func (m *PartitionMetadata) setISR(isr []string) bool {
+	changed := isrMembershipChanged(m.ISR, isr)
+	if changed {
+		m.bumpISRRevision()
+	}
+	m.ISR = isr
+	return changed
+}
+
+func (m *PartitionMetadata) bumpISRRevision() {
+	m.ISRRevision = max(1, m.ISRRevision) + 1
 }
 
 // isrMembershipChanged returns true if the two ISR slices differ in length or membership.

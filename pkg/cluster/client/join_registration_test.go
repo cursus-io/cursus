@@ -36,6 +36,14 @@ func TestJoinCarriesLabelOutsideLegacyRegistration(t *testing.T) {
 	require.Equal(t, "rack-2", payload.Fields["failure_domain"])
 }
 
+func TestJoinCarriesPartitionCommitCapabilitiesOutsideLegacyRegistration(t *testing.T) {
+	payload := receiveJoinRegistration(t, `{"id":"new","incarnation_id":"process-now","recovery_protocol":2,"partition_commit_evidence":true,"partition_local_commit":true,"partition_local_readmission":true}`)
+	require.JSONEq(t, `{"id":"new","incarnation_id":"process-now","recovery_protocol":2}`, payload.Fields["registration"])
+	for _, name := range []string{"partition_commit_evidence", "partition_local_commit", "partition_local_readmission"} {
+		require.Equal(t, "true", payload.Fields[name])
+	}
+}
+
 func receiveJoinRegistration(t *testing.T, registration string) wire.CommandPayload {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

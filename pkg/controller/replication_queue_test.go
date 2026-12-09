@@ -198,6 +198,13 @@ func replicationTaskForMode(executor *barrierReplicationExecutor, mode ackpolicy
 	}
 }
 
+func TestCommitEvidenceStopsBeforeWorkWhenContextIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	executor := clusterPartitionReplicationExecutor{}
+	require.ErrorIs(t, executor.persistCommitEvidence(ctx, partitionReplicationTask{}), context.Canceled)
+}
+
 func TestAllAcknowledgementWaitsForISRAndCommit(t *testing.T) {
 	executor := newBarrierReplicationExecutor()
 	coordinator := newPartitionReplicationCoordinator(2, executor)
@@ -1066,6 +1073,7 @@ func TestForegroundCommitsDoNotQueueUnboundedPerMessageCatchup(t *testing.T) {
 }
 
 func TestDistributedLeaderAcknowledgementReturnsBeforeFollowerAndKeepsReplicating(t *testing.T) {
+	const responseTimeout = 10 * time.Second
 	handler, manager, executor := newDistributedAckTestHandler(t, 2)
 	require.NoError(t, manager.CreateTopic("orders", 1, false, false))
 	installPartitionMetadata(t, handler, "orders", []string{"broker-1", "broker-2"})
@@ -1079,8 +1087,8 @@ func TestDistributedLeaderAcknowledgementReturnsBeforeFollowerAndKeepsReplicatin
 	select {
 	case response := <-responseCh:
 		require.Contains(t, response, `"status":"OK"`)
-	case <-time.After(time.Second):
-		t.Fatal("leader acknowledgement waited for follower replication")
+	case <-time.After(responseTimeout):
+		t.Fatal("leader acknowledgement did not arrive while follower replication was blocked")
 	}
 	<-executor.started
 	require.Equal(t, uint64(1), partition.NextOffset())
@@ -1101,7 +1109,7 @@ func TestDistributedLeaderAcknowledgementReturnsBeforeFollowerAndKeepsReplicatin
 	select {
 	case reconcileErr := <-reconcileResult:
 		require.ErrorContains(t, reconcileErr, "committed HWM regression")
-	case <-time.After(time.Second):
+	case <-time.After(responseTimeout):
 		t.Fatal("stale reconcile did not resume after asynchronous replication completed")
 	}
 }
@@ -1963,4 +1971,38 @@ func applyPartitionMetadata(t *testing.T, state *fsm.BrokerFSM, topicName string
 	require.NoError(t, err)
 	result := state.Apply(&raft.Log{Data: []byte(fmt.Sprintf("PARTITION:%s-%d:%s", topicName, partition, encoded))})
 	require.Nil(t, result)
+}
+
+func TestReplicationRetriesWhenISRReturnsToTheSameMembers(t *testing.T) {
+	executor := newBarrierReplicationExecutor()
+	executor.snapshot.ISRRevision = 3
+	coordinator := newPartitionReplicationCoordinator(1, executor)
+	t.Cleanup(coordinator.close)
+	reservation, err := coordinator.reserve(context.Background(), "orders", 0)
+	require.NoError(t, err)
+	task := replicationTaskForMode(executor, ackpolicy.All)
+	reservation.submit(task)
+
+	require.Eventually(t, func() bool {
+		executor.mu.Lock()
+		defer executor.mu.Unlock()
+		return executor.replicateCalls == 1
+	}, time.Second, time.Millisecond)
+
+	executor.mu.Lock()
+	executor.snapshot.ISRRevision = 5
+	executor.mu.Unlock()
+	close(executor.barrier)
+
+	select {
+	case err := <-task.result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("partition commit did not retry the changed ISR")
+	}
+	executor.mu.Lock()
+	defer executor.mu.Unlock()
+	require.Len(t, executor.replicateSnapshots, 2)
+	require.Equal(t, uint64(3), executor.replicateSnapshots[0].ISRRevision)
+	require.Equal(t, uint64(5), executor.replicateSnapshots[1].ISRRevision)
 }

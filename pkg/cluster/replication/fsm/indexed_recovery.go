@@ -256,7 +256,11 @@ func (f *BrokerFSM) withReplicaRecoveryFence(request *ReplicaCatchupRequest, bat
 	meta := f.partitionMetadata[fmt.Sprintf("%s-%d", batch.Topic, batch.Partition)]
 	source := f.brokers[batch.SourceBroker]
 	receiver := f.brokers[batch.BrokerID]
-	valid := meta != nil && meta.CommittedHWMKnown && meta.Leader == batch.Leader && meta.LeaderEpoch == batch.LeaderEpoch && meta.LifecycleEpoch == batch.LifecycleEpoch && meta.CommittedHWM >= batch.CommittedHWM && containsString(meta.Replicas, batch.BrokerID) && containsString(meta.Replicas, batch.SourceBroker) && containsString(meta.ISR, batch.SourceBroker) && source != nil && source.Status == "active" && receiver != nil && receiver.Status == "active"
+	valid := meta != nil && meta.CommittedHWMKnown && meta.Leader == batch.Leader && meta.LeaderEpoch == batch.LeaderEpoch && meta.LifecycleEpoch == batch.LifecycleEpoch && (meta.LocalCommit || meta.CommittedHWM >= batch.CommittedHWM) && containsString(meta.Replicas, batch.BrokerID) && containsString(meta.Replicas, batch.SourceBroker) && containsString(meta.ISR, batch.SourceBroker) && source != nil && source.Status == "active" && receiver != nil && receiver.Status == "active"
+	localCommit := valid && meta.LocalCommit
+	if localCommit {
+		valid = request != nil && request.LocalCommit && batch.SourceBroker == meta.Leader && !containsString(meta.ISR, batch.BrokerID)
+	}
 	inISR := valid && containsString(meta.ISR, batch.BrokerID)
 	if inISR {
 		// A restarted follower can retain ISR membership while missing a
@@ -272,6 +276,9 @@ func (f *BrokerFSM) withReplicaRecoveryFence(request *ReplicaCatchupRequest, bat
 		valid = source.RecoveryProtocol >= BootstrapRecoveryProtocolVersion && receiver.RecoveryProtocol >= BootstrapRecoveryProtocolVersion
 	}
 	f.mu.RUnlock()
+	if valid && localCommit {
+		valid = f.validateReplicaRequestAuthority(*request) == nil
+	}
 	if valid && inISR {
 		current, exists := f.replicaRequestState(batch.BrokerID, batch.Topic, batch.Partition)
 		valid = exists && containsString(request.localAuthority.meta.ISR, batch.BrokerID) &&

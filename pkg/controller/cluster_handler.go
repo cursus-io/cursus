@@ -897,6 +897,9 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 	if fsmRef == nil {
 		return fail(fmt.Errorf("cluster metadata unavailable"))
 	}
+	if err := ch.settlePartitionReadmission(ctx, topicName, partitionID); err != nil {
+		return fail(err)
+	}
 	metadata := fsmRef.GetPartitionMetadata(fmt.Sprintf("%s-%d", topicName, partitionID))
 	if metadata == nil {
 		return fail(fmt.Errorf("partition metadata not found"))
@@ -936,6 +939,20 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 			return fail(fmt.Errorf("stream reconciliation fence changed after commit"))
 		}
 		snapshot = updated
+	}
+	if err := ch.verifyPartitionCommitLeadership(ctx, topicName, p); err != nil {
+		return fail(fmt.Errorf("verify partition commit evidence for leadership: %w", err))
+	}
+	if metadata.LocalCommit && p.GetHWM() > metadata.CommittedHWM {
+		updated, err := ch.Cluster.GetPartitionReplicationSnapshot(topicName, partitionID)
+		if err != nil {
+			return fail(err)
+		}
+		if !sameReplicationFence(snapshot, updated) || !sameReplicationISR(snapshot, updated) {
+			return fail(clusterController.ErrPartitionLeaderFenced)
+		}
+		snapshot = updated
+		metadata.CommittedHWM = updated.CommittedHWM
 	}
 	if recoveryErr := p.RecoveryError(); recoveryErr != nil {
 		return fail(fmt.Errorf("partition recovery pending: %w", recoveryErr))

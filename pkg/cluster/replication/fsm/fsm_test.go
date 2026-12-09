@@ -1266,3 +1266,48 @@ func TestBrokerFSMGroupExpirationIsGenerationFenced(t *testing.T) {
 		t.Fatalf("expiration retry changed state: generation=%d members=%d", status.Generation, status.MemberCount)
 	}
 }
+
+func TestISRRevisionDistinguishesRejoinedMembership(t *testing.T) {
+	state := NewBrokerFSM(nil, nil)
+	metadata := PartitionMetadata{
+		Leader: "leader", LeaderEpoch: 1, LifecycleEpoch: 1,
+		Replicas: []string{"leader", "follower"}, ISR: []string{"leader", "follower"},
+	}
+	apply := func(index uint64, isr []string) *PartitionMetadata {
+		t.Helper()
+		metadata.ISR = isr
+		payload, err := json.Marshal(metadata)
+		require.NoError(t, err)
+		log := &raft.Log{Index: index, Data: append([]byte("PARTITION:orders-0:"), payload...)}
+		require.Nil(t, state.Apply(log))
+		return state.GetPartitionMetadata("orders-0")
+	}
+	initial := apply(1, []string{"leader", "follower"})
+	removed := apply(2, []string{"leader"})
+	rejoined := apply(3, []string{"leader", "follower"})
+	require.Equal(t, initial.ISR, rejoined.ISR)
+	require.Equal(t, initial.ISRRevision+1, removed.ISRRevision)
+	require.Equal(t, removed.ISRRevision+1, rejoined.ISRRevision)
+	require.Equal(t, rejoined.ISRRevision, apply(4, []string{"follower", "leader"}).ISRRevision)
+
+	payload, err := json.Marshal(rejoined)
+	require.NoError(t, err)
+	var restored PartitionMetadata
+	require.NoError(t, json.Unmarshal(payload, &restored))
+	require.Equal(t, rejoined.ISRRevision, restored.ISRRevision)
+
+	register := func(index uint64, incarnation string) {
+		t.Helper()
+		payload, err := json.Marshal(BrokerInfo{
+			ID: "follower", Addr: "localhost:9001", Status: "active", IncarnationID: incarnation,
+		})
+		require.NoError(t, err)
+		log := &raft.Log{Index: index, Data: append([]byte("REGISTER:"), payload...)}
+		require.Nil(t, state.Apply(log))
+	}
+	register(5, "before")
+	register(6, "before")
+	require.Equal(t, rejoined.ISRRevision, state.GetPartitionMetadata("orders-0").ISRRevision)
+	register(7, "after")
+	require.Equal(t, rejoined.ISRRevision+1, state.GetPartitionMetadata("orders-0").ISRRevision)
+}

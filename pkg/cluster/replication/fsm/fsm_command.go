@@ -23,6 +23,9 @@ type PartitionMetadata struct {
 	Leader           string   `json:"leader"`
 	Replicas         []string `json:"replicas"`
 	ISR              []string `json:"isr"`
+	ISRRevision      uint64   `json:"isr_revision,omitempty"`
+	LocalCommit      bool     `json:"local_commit,omitempty"`
+	LocalISRChanged  bool     `json:"local_isr_changed,omitempty"`
 	RecoveryReplicas []string `json:"recovery_replicas,omitempty"`
 	LeaderEpoch      int      `json:"leader_epoch"`
 	CommittedHWM     uint64   `json:"-"`
@@ -38,6 +41,9 @@ type partitionMetadataJSON struct {
 	Leader              string   `json:"leader"`
 	Replicas            []string `json:"replicas"`
 	ISR                 []string `json:"isr"`
+	ISRRevision         uint64   `json:"isr_revision,omitempty"`
+	LocalCommit         bool     `json:"local_commit,omitempty"`
+	LocalISRChanged     bool     `json:"local_isr_changed,omitempty"`
 	RecoveryReplicas    []string `json:"recovery_replicas,omitempty"`
 	LeaderEpoch         int      `json:"leader_epoch"`
 	CommittedHWMVersion *int     `json:"committed_hwm_version,omitempty"`
@@ -54,6 +60,9 @@ func (m PartitionMetadata) MarshalJSON() ([]byte, error) {
 		Leader:              m.Leader,
 		Replicas:            m.Replicas,
 		ISR:                 m.ISR,
+		ISRRevision:         m.ISRRevision,
+		LocalCommit:         m.LocalCommit,
+		LocalISRChanged:     m.LocalISRChanged,
 		RecoveryReplicas:    m.RecoveryReplicas,
 		LeaderEpoch:         m.LeaderEpoch,
 		CommittedHWMVersion: &version,
@@ -85,6 +94,9 @@ func (m *PartitionMetadata) UnmarshalJSON(data []byte) error {
 		Leader:            decoded.Leader,
 		Replicas:          decoded.Replicas,
 		ISR:               decoded.ISR,
+		ISRRevision:       decoded.ISRRevision,
+		LocalCommit:       decoded.LocalCommit,
+		LocalISRChanged:   decoded.LocalISRChanged,
 		RecoveryReplicas:  decoded.RecoveryReplicas,
 		LeaderEpoch:       decoded.LeaderEpoch,
 		PartitionCount:    decoded.PartitionCount,
@@ -315,6 +327,7 @@ func (f *BrokerFSM) applyTopicCommand(jsonData string) interface{} {
 				LifecycleEpoch:    definition.LifecycleEpoch,
 				Replicas:          replicas,
 				ISR:               isrCopy,
+				ISRRevision:       1,
 			}
 			util.Info("FSM: Assigned leader %s to partition %s (replicas=%v)", assignedLeader, key, replicas)
 		}
@@ -443,6 +456,10 @@ func (f *BrokerFSM) applyTopicDeleteCommand(jsonData string) interface{} {
 	}
 
 	f.mu.RLock()
+	if f.hasPartitionLocalCommitAuthorityLocked(payload.Topic) {
+		f.mu.RUnlock()
+		return fmt.Errorf("%w for %s: deleting a local commit topic requires a fenced handoff", ErrPartitionCommitFenced, payload.Topic)
+	}
 	found := f.topicState[payload.Topic] != nil
 	for key := range f.partitionMetadata {
 		if idx := strings.LastIndex(key, "-"); idx != -1 && key[:idx] == payload.Topic {
@@ -495,6 +512,10 @@ func (f *BrokerFSM) applyTopicTruncateCommand(jsonData string) interface{} {
 	}
 
 	f.mu.RLock()
+	if f.hasPartitionLocalCommitAuthorityLocked(payload.Topic) {
+		f.mu.RUnlock()
+		return fmt.Errorf("%w for %s: truncating a local commit topic requires a fenced handoff", ErrPartitionCommitFenced, payload.Topic)
+	}
 	current := copyTopicDefinition(f.topicState[payload.Topic])
 	if payload.ExpectedInstance != "" && !f.supportsTruncateReceiptsLocked() {
 		f.mu.RUnlock()
@@ -594,6 +615,17 @@ func (f *BrokerFSM) applyPartitionCommand(jsonData string) interface{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if current := f.partitionMetadata[key]; current != nil {
+		if current.LocalCommit {
+			if !sameStringSet(current.Replicas, metadata.Replicas) || !containsAllStrings(current.ISR, metadata.ISR) ||
+				(metadata.Leader != current.Leader && !containsString(current.ISR, metadata.Leader)) {
+				return fmt.Errorf("%w for %s: local commit ISR expansion requires a fenced handoff", ErrPartitionCommitFenced, key)
+			}
+			metadata.LocalCommit = true
+			metadata.LocalISRChanged = current.LocalISRChanged
+			metadata.CommittedHWM = current.CommittedHWM
+		} else if metadata.LocalCommit || metadata.LocalISRChanged {
+			return ErrPartitionCommitFenced
+		}
 		if metadata.LeaderEpoch < current.LeaderEpoch {
 			return fmt.Errorf("stale leader epoch for %s: current=%d requested=%d", key, current.LeaderEpoch, metadata.LeaderEpoch)
 		}
@@ -606,6 +638,15 @@ func (f *BrokerFSM) applyPartitionCommand(jsonData string) interface{} {
 		if metadata.LifecycleEpoch != current.LifecycleEpoch {
 			return fmt.Errorf("stale topic lifecycle epoch for %s: current=%d requested=%d", key, current.LifecycleEpoch, metadata.LifecycleEpoch)
 		}
+		metadata.ISRRevision = current.ISRRevision
+		if isrMembershipChanged(current.ISR, metadata.ISR) {
+			metadata.bumpISRRevision()
+		}
+	} else {
+		if metadata.LocalCommit || metadata.LocalISRChanged {
+			return ErrPartitionCommitFenced
+		}
+		metadata.ISRRevision = 1
 	}
 	f.partitionMetadata[key] = &metadata
 	util.Debug("FSM: Updated partition metadata for %s", key)
@@ -642,6 +683,10 @@ func (f *BrokerFSM) applyPartitionCommitCommand(jsonData string) interface{} {
 	if metadata == nil {
 		f.mu.Unlock()
 		return fmt.Errorf("partition metadata %s not found", key)
+	}
+	if metadata.LocalCommit {
+		f.mu.Unlock()
+		return fmt.Errorf("%w for %s: partition owns commit authority", ErrPartitionCommitFenced, key)
 	}
 	if cmd.Leader != metadata.Leader {
 		f.mu.Unlock()
@@ -811,6 +856,10 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
+	if (!info.PartitionCommitEvidence || !info.PartitionLocalCommit || !info.PartitionLocalReadmission) && f.hasPartitionLocalCommitAuthorityLocked("") {
+		f.mu.Unlock()
+		return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_commit_authority", info.ID)
+	}
 	if f.failureDomainPlacementActivated && (info.LifecycleProtocol < FailureDomainPlacementProtocolVersion ||
 		info.RecoveryProtocol < BootstrapRecoveryProtocolVersion || info.IncarnationID == "" || info.FailureDomain == "") {
 		f.mu.Unlock()
@@ -916,6 +965,14 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 		clusterShardCount := f.transactionCoordinatorShardCount
 		f.mu.Unlock()
 		return fmt.Errorf("transaction coordinator shard count mismatch: broker=%s configured=%d cluster=%d", info.ID, shardCount, clusterShardCount)
+	}
+	if previous := f.brokers[info.ID]; previous != nil &&
+		(previous.IncarnationID != info.IncarnationID || previous.IncarnationEpoch != info.IncarnationEpoch) {
+		for _, metadata := range f.partitionMetadata {
+			if metadata != nil && containsString(metadata.ISR, info.ID) {
+				metadata.bumpISRRevision()
+			}
+		}
 	}
 	f.brokers[info.ID] = &info
 	changed := f.reconcileTransactionCoordinatorShardsLocked()

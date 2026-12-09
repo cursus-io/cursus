@@ -15,6 +15,7 @@ import (
 
 	"github.com/cursus-io/cursus/pkg/cluster/client"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
+	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/coordinator"
 	"github.com/cursus-io/cursus/pkg/topic"
@@ -120,12 +121,14 @@ type RaftReplicationManager struct {
 	fsm        *fsm.BrokerFSM
 	isrManager ISRManagerInterface
 
-	brokerID  string
-	localAddr string
-	peers     map[string]string // brokerID -> addr
-	mu        sync.RWMutex
-	raftStore *raftboltdb.BoltStore
-	snapshots raft.SnapshotStore
+	brokerID    string
+	localAddr   string
+	peers       map[string]string // brokerID -> addr
+	mu          sync.RWMutex
+	membership  sync.Mutex
+	raftStore   *raftboltdb.BoltStore
+	commitStore *partitioncommit.Store
+	snapshots   raft.SnapshotStore
 
 	isLeader          atomic.Bool
 	leaderCh          chan bool
@@ -173,6 +176,11 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 	if err := ensureRaftRecoveryFormat(dataDir); err != nil {
 		return nil, err
 	}
+	existingFormat, err := readRaftFormatMarker(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	localCommitConfigured := cfg.PartitionLocalCommits || existingFormat >= raftFormatVersionPartitionLocalCommit
 
 	raftStore, err := newDurableRaftStore(dataDir)
 	if err != nil {
@@ -211,6 +219,22 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		return nil, fmt.Errorf("failed to create transport: %w", err)
 	}
 
+	var commitStore *partitioncommit.Store
+	if localCommitConfigured {
+		commitStore, err = partitioncommit.Open(filepath.Join(dataDir, "partition-commits.db"))
+		if err != nil {
+			_ = raftStore.Close()
+			_ = transport.Close()
+			return nil, err
+		}
+	}
+	keepCommitStore := false
+	defer func() {
+		if commitStore != nil && !keepCommitStore {
+			_ = commitStore.Close()
+		}
+	}()
+	brokerFSM.SetPartitionCommitStore(brokerID, commitStore)
 	r, err := raft.NewRaft(raftCfg, brokerFSM, raftStore, raftStore, snapshots, transport)
 	if err != nil {
 		_ = raftStore.Close()
@@ -262,22 +286,29 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		_ = transport.Close()
 		return nil, err
 	}
-	if err := upgradeRaftRecoveryFormat(dataDir); err != nil {
+	format := raftFormatVersionCurrent
+	if localCommitConfigured {
+		format = raftFormatVersionPartitionLocalReadmission
+	}
+	if err := upgradeRaftRecoveryFormatTo(dataDir, format); err != nil {
 		_ = r.Shutdown().Error()
 		_ = raftStore.Close()
 		_ = transport.Close()
 		return nil, err
 	}
 
+	brokerFSM.SetPartitionLocalCommitReady(format >= raftFormatVersionPartitionLocalReadmission)
+
 	rm := &RaftReplicationManager{
-		raft:      r,
-		fsm:       brokerFSM,
-		brokerID:  brokerID,
-		localAddr: localAddr,
-		peers:     make(map[string]string),
-		leaderCh:  make(chan bool, 10),
-		raftStore: raftStore,
-		snapshots: snapshots,
+		raft:        r,
+		fsm:         brokerFSM,
+		brokerID:    brokerID,
+		localAddr:   localAddr,
+		peers:       make(map[string]string),
+		leaderCh:    make(chan bool, 10),
+		raftStore:   raftStore,
+		commitStore: commitStore,
+		snapshots:   snapshots,
 	}
 
 	ctx, rm.backgroundCancel = context.WithCancel(ctx)
@@ -297,6 +328,7 @@ func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID
 		rm.reconcileTopicMaterializations(ctx, 5*time.Second)
 	}()
 
+	keepCommitStore = true
 	return rm, nil
 }
 
@@ -621,6 +653,9 @@ func (rm *RaftReplicationManager) GetConfiguration() raft.ConfigurationFuture {
 }
 
 func (rm *RaftReplicationManager) ApplyCommand(prefix string, data []byte) error {
+	if prefix == "PARTITION_LOCAL_COMMIT_ACTIVATE" {
+		return rm.applyPartitionCommitActivation(context.Background(), data)
+	}
 	fullCmd := []byte(fmt.Sprintf("%s:%s", prefix, string(data)))
 	timeout := raftApplyTimeoutForCommand(prefix)
 	future := rm.raft.Apply(fullCmd, timeout)
@@ -639,6 +674,9 @@ func (rm *RaftReplicationManager) ApplyCommand(prefix string, data []byte) error
 // ApplyCommandContext waits for an FSM decision on a raw command without
 // changing its payload. Canceling the wait does not revoke an admitted entry.
 func (rm *RaftReplicationManager) ApplyCommandContext(ctx context.Context, prefix string, data []byte) error {
+	if prefix == "PARTITION_LOCAL_COMMIT_ACTIVATE" {
+		return rm.applyPartitionCommitActivation(ctx, data)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -651,6 +689,54 @@ func (rm *RaftReplicationManager) ApplyCommandContext(ctx context.Context, prefi
 	}
 	future := rm.raft.Apply([]byte(prefix+":"+string(data)), timeout)
 	return applyCommandResult(future, waitForApplyFutureContext(ctx, future))
+}
+
+func (rm *RaftReplicationManager) applyPartitionCommitActivation(ctx context.Context, data []byte) error {
+	rm.membership.Lock()
+	defer rm.membership.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !rm.IsLeader() {
+		return raft.ErrNotLeader
+	}
+	barrier, ok := rm.raft.(interface {
+		Barrier(time.Duration) raft.Future
+	})
+	if !ok {
+		return errors.New("partition commit activation barrier is unavailable")
+	}
+	if err := barrier.Barrier(defaultRaftApplyTimeout).Error(); err != nil {
+		return err
+	}
+	configuration := rm.raft.GetConfiguration()
+	if err := configuration.Error(); err != nil {
+		return err
+	}
+	var cmd fsm.PartitionLocalCommitActivation
+	if err := json.Unmarshal(data, &cmd); err != nil {
+		return err
+	}
+	servers := configuration.Configuration().Servers
+	ids := make([]string, 0, len(servers))
+	for _, server := range servers {
+		ids = append(ids, string(server.ID))
+	}
+	members, err := rm.fsm.PartitionCommitActivationMembers(ids)
+	if err != nil {
+		return err
+	}
+	cmd.Members = members
+	payload, err := json.Marshal(cmd)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep membership ordered until the admitted activation has an outcome.
+	future := rm.raft.Apply(append([]byte("PARTITION_LOCAL_COMMIT_ACTIVATE:"), payload...), defaultRaftApplyTimeout)
+	return applyCommandResult(future, future.Error())
 }
 
 func applyCommandResult(future raft.ApplyFuture, err error) error {
@@ -701,6 +787,15 @@ func (rm *RaftReplicationManager) AddVoter(id string, addr string) error {
 }
 
 func (rm *RaftReplicationManager) AddVoterAtIndex(id string, addr string, configurationIndex uint64) error {
+	rm.membership.Lock()
+	defer rm.membership.Unlock()
+	if rm.fsm != nil && rm.fsm.HasPartitionLocalCommitAuthority() {
+		broker := rm.fsm.GetBroker(id)
+		if broker == nil || broker.Addr != addr || broker.Status != "active" ||
+			!broker.PartitionCommitEvidence || !broker.PartitionLocalCommit || !broker.PartitionLocalReadmission {
+			return fmt.Errorf("voter %s requires a current partition-local commit registration", id)
+		}
+	}
 	future := rm.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(addr), configurationIndex, 10*time.Second)
 	if err := future.Error(); err != nil {
 		return err
@@ -713,6 +808,8 @@ func (rm *RaftReplicationManager) AddVoterAtIndex(id string, addr string, config
 }
 
 func (rm *RaftReplicationManager) RemoveServer(id string) error {
+	rm.membership.Lock()
+	defer rm.membership.Unlock()
 	future := rm.raft.RemoveServer(raft.ServerID(id), 0, 10*time.Second)
 	if err := future.Error(); err == nil {
 		rm.mu.Lock()
@@ -810,9 +907,13 @@ func newDurableRaftStore(dataDir string) (*raftboltdb.BoltStore, error) {
 	return raftboltdb.NewBoltStore(filepath.Join(dataDir, "raft.db"))
 }
 
-func (rm *RaftReplicationManager) Shutdown() error {
+func (rm *RaftReplicationManager) Shutdown() (shutdownErr error) {
 	rm.StopBackgroundWork()
-	var shutdownErr error
+	if rm.commitStore != nil {
+		defer func() {
+			shutdownErr = errors.Join(shutdownErr, rm.commitStore.Close())
+		}()
+	}
 	if rm.raft != nil {
 		if err := rm.raft.Shutdown().Error(); err != nil {
 			shutdownErr = err

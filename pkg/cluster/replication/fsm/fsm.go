@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/cluster/replication/partitioncommit"
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/coordinator"
 	"github.com/cursus-io/cursus/pkg/metrics"
@@ -64,7 +66,10 @@ type BrokerInfo struct {
 	RecoveryProtocol  int       `json:"recovery_protocol,omitempty"`
 	// Process-owned readiness for new strict routing activation. Missing legacy
 	// registrations are false. This is not a consumer checkpoint or authority.
-	ConsumerRoutingReady bool `json:"consumer_routing_ready,omitempty"`
+	ConsumerRoutingReady      bool `json:"consumer_routing_ready,omitempty"`
+	PartitionCommitEvidence   bool `json:"partition_commit_evidence,omitempty"`
+	PartitionLocalCommit      bool `json:"partition_local_commit,omitempty"`
+	PartitionLocalReadmission bool `json:"partition_local_readmission,omitempty"`
 	// IncarnationID identifies one broker process lifetime. IncarnationEpoch is
 	// assigned durably when that lifetime is first registered, so an older
 	// process cannot keep a newer registration alive with heartbeats.
@@ -156,6 +161,9 @@ type BrokerFSM struct {
 	topicMaterialization                       map[string]TopicMaterializationIssue
 	topicMaterializationRuns                   map[string]TopicMaterializationAttempts
 	replicaMaterialization                     map[string]ReplicaMaterializationIssue
+	partitionCommitStore                       *partitioncommit.Store
+	partitionCommitBroker                      string
+	partitionLocalCommitReady                  atomic.Bool
 }
 
 func NewBrokerFSM(tm *topic.TopicManager, cd *coordinator.Coordinator) *BrokerFSM {
@@ -358,6 +366,10 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyTopicTruncateCommand(strings.TrimPrefix(data, "TOPIC_TRUNCATE:"))
 	case strings.HasPrefix(data, "PARTITION:"):
 		res = f.applyPartitionCommand(strings.TrimPrefix(data, "PARTITION:"))
+	case strings.HasPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"):
+		res = f.applyPartitionLocalCommitActivation(strings.TrimPrefix(data, "PARTITION_LOCAL_COMMIT_ACTIVATE:"), log.Index)
+	case strings.HasPrefix(data, "PARTITION_LOCAL_ISR_READMIT:"):
+		res = f.applyPartitionLocalReadmission(strings.TrimPrefix(data, "PARTITION_LOCAL_ISR_READMIT:"))
 	case strings.HasPrefix(data, "PARTITION_COMMIT:"):
 		res = f.applyPartitionCommitCommand(strings.TrimPrefix(data, "PARTITION_COMMIT:"))
 	case strings.HasPrefix(data, "REPLICA_REASSIGN:"):
@@ -424,7 +436,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot: %v", err)
 		return fmt.Errorf("failed to restore snapshot: %w", err)
 	}
-	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement {
+	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement && header.Version != SnapshotVersionPartitionLocalCommits {
 		return fmt.Errorf("%w: snapshot version %d is not supported; remove all Cursus persistent state and clean bootstrap version %d", ErrUnsupportedRecoveryProtocol, header.Version, SnapshotVersionCurrent)
 	}
 	var state BrokerFSMState
@@ -432,7 +444,18 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot version %d: %v", header.Version, err)
 		return fmt.Errorf("failed to restore snapshot version %d: %w", header.Version, err)
 	}
-	if state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
+	var localCommit bool
+	for _, meta := range state.PartitionMetadata {
+		if meta != nil && meta.LocalCommit {
+			localCommit = true
+			break
+		}
+	}
+	if (state.Version == SnapshotVersionPartitionLocalCommits && !localCommit) ||
+		(localCommit && !f.HasPartitionCommitStore()) {
+		return fmt.Errorf("%w: partition-local snapshot authority or commit store unavailable", ErrUnsupportedRecoveryProtocol)
+	}
+	if state.Version != SnapshotVersionPartitionLocalCommits && state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
 		return fmt.Errorf("invalid failure domain placement snapshot activation")
 	}
 	if state.FailureDomainPlacementActivated {
@@ -784,6 +807,12 @@ func (f *BrokerFSM) FinalizeRecoveredPartitions() error {
 	}
 	tm := f.tm
 	f.mu.RUnlock()
+	for key, meta := range metadata {
+		if meta.LocalCommit {
+			f.projectPartitionCommitHWM(key, &meta)
+			metadata[key] = meta
+		}
+	}
 	if tm == nil {
 		f.mu.Lock()
 		f.partitionRecoveryPending = false
@@ -936,8 +965,24 @@ func (f *BrokerFSM) ValidateLocalLeaderLogs(brokerID string) error {
 		if err != nil {
 			continue
 		}
+		if meta.LocalCommit {
+			f.projectPartitionCommitHWM(key, &meta)
+			if !meta.CommittedHWMKnown {
+				return fmt.Errorf("%w: local leader %s lacks commit evidence for %s", ErrRecoveredPartitionAuthorityPending, brokerID, key)
+			}
+		}
 		if partition.NextOffset() < meta.CommittedHWM {
+			if meta.LocalCommit {
+				// Open the recovery RPC runtime. Client operations on this
+				// partition still require a certified, synchronized ISR cut.
+				continue
+			}
 			return fmt.Errorf("local leader %s is missing committed data for %s: leo=%d hwm=%d", brokerID, key, partition.NextOffset(), meta.CommittedHWM)
+		}
+		if meta.LocalCommit {
+			if _, err := f.VerifyLocalCommitEvidence(context.Background(), key[:idx], partition); err != nil {
+				return fmt.Errorf("verify recovered leader partition %s: %w", key, err)
+			}
 		}
 	}
 	return nil
@@ -957,6 +1002,7 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 		entryCopy := *v
 		logsCopy[k] = &entryCopy
 	}
+	partitionLocalCommits := f.hasPartitionLocalCommitAuthorityLocked("")
 	brokersCopy := make(map[string]*BrokerInfo, len(f.brokers))
 	for k, v := range f.brokers {
 		brokerCopy := *v
@@ -965,6 +1011,13 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 		// again after a legacy restore.
 		if !f.failureDomainPlacementActivated {
 			brokerCopy.FailureDomain = ""
+		}
+		if !partitionLocalCommits {
+			// Live processes re-register after a legacy snapshot. The activation
+			// record also supplies the exact attested registrations on replay.
+			brokerCopy.PartitionCommitEvidence = false
+			brokerCopy.PartitionLocalCommit = false
+			brokerCopy.PartitionLocalReadmission = false
 		}
 		brokersCopy[k] = &brokerCopy
 	}
@@ -1037,6 +1090,7 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 	util.Debug("Creating FSM snapshot")
 	metrics.ConsumerSnapshotBusyConsecutive.Set(0)
 	return &BrokerFSMSnapshot{
+		partitionLocalCommits:               partitionLocalCommits,
 		failureDomainPlacementActivated:     f.failureDomainPlacementActivated,
 		consumerTransactionHistoryActivated: f.consumerTransactionHistoryActivated,
 		topicCleanupBoundaries:              f.snapshotTopicCleanupBoundariesLocked(),
@@ -1064,8 +1118,12 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 
 func (f *BrokerFSM) GetPartitionMetadata(key string) *PartitionMetadata {
 	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.getPartitionMetadataLocked(key)
+	metadata := f.getPartitionMetadataLocked(key)
+	f.mu.RUnlock()
+	if metadata != nil && metadata.LocalCommit {
+		f.projectPartitionCommitHWM(key, metadata)
+	}
+	return metadata
 }
 
 func (f *BrokerFSM) getPartitionMetadataLocked(key string) *PartitionMetadata {

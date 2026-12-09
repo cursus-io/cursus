@@ -35,18 +35,18 @@ jobs:
           cache: true
       - name: Run tests with coverage
         run: make coverage
-      # The TCP fixtures live in pkg/server; default package coverage omits
-      # the SDK and controller code exercised through those Wire connections.
-      - name: Measure cooperative and Saga Wire integration coverage
+      # The TCP fixtures live in pkg/server; instrument the feature packages
+      # exercised through those Wire connections.
+      - name: Measure Wire integration coverage
         run: >-
           go test -race -covermode=atomic
-          -coverpkg=./pkg/controller,./pkg/coordinator,./pkg/protocol,./sdk
-          -coverprofile=cooperative-runtime-coverage.out
-          ./pkg/server -run '^(TestCooperative|TestBrokerSagaPartitionedWire)' -count=1 -timeout 180s
+          -coverpkg=./pkg/controller,./pkg/coordinator,./pkg/protocol,./sdk,./pkg/cluster/controller,./pkg/cluster/replication,./pkg/cluster/replication/fsm,./pkg/cluster/replication/partitioncommit,./pkg/topic,./pkg/disk
+          -coverprofile=wire-runtime-coverage.out
+          ./pkg/server -run '^(TestCooperative|TestBrokerSagaPartitionedWire|TestClusterCommitEvidenceSurvives)' -count=1 -timeout 180s
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v7
         with:
-          files: ./coverage.out,./cooperative-runtime-coverage.out
+          files: ./coverage.out,./wire-runtime-coverage.out
           token: ${{ secrets.CODECOV_TOKEN }}
 
   supplemental-tests:

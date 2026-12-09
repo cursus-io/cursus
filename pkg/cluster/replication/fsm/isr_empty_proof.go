@@ -80,7 +80,8 @@ func (f *BrokerFSM) emptyISRProofCandidates(ctx context.Context, brokerID string
 	}
 	inputs := make([]input, 0)
 	for key, metadata := range f.partitionMetadata {
-		if metadata == nil || len(metadata.ISR) != 0 || !metadata.CommittedHWMKnown || !containsString(metadata.Replicas, brokerID) {
+		if metadata == nil || metadata.LocalCommit || len(metadata.ISR) != 0 || !metadata.CommittedHWMKnown ||
+			!containsString(metadata.Replicas, brokerID) {
 			continue
 		}
 		copy := *metadata

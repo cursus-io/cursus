@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -21,6 +22,10 @@ const (
 // from a partition. It deliberately never touches the coordinator, joins a
 // group, or commits an offset.
 func (ch *CommandHandler) HandleBrowseMessagesCommand(conn net.Conn, cmd string) {
+	ch.HandleBrowseMessagesCommandContext(context.Background(), conn, cmd)
+}
+
+func (ch *CommandHandler) HandleBrowseMessagesCommandContext(ctx context.Context, conn net.Conn, cmd string) {
 	args := parseKeyValueArgs(cmd[len("BROWSE_MESSAGES "):])
 	topicName := args["topic"]
 	if topicName == "" {
@@ -71,6 +76,12 @@ func (ch *CommandHandler) HandleBrowseMessagesCommand(conn net.Conn, cmd string)
 	if err != nil {
 		writeBrowseError(conn, fmt.Sprintf("partition_not_found partition=%d", partition))
 		return
+	}
+	if ch.isDistributed() {
+		if err := ch.verifyPartitionCommitReadLeadership(ctx, topicName, p); err != nil {
+			writeBrowseError(conn, "partition_recovery_pending")
+			return
+		}
 	}
 	readableEnd := p.LastStableOffset()
 	if requested := args["to_offset"]; requested != "" {

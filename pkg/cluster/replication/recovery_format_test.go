@@ -134,3 +134,21 @@ func TestEnsureRaftRecoveryFormatFailsWhenDirectorySyncFails(t *testing.T) {
 	require.ErrorIs(t, err, want)
 	require.Contains(t, err.Error(), "sync Raft format marker directory")
 }
+
+func TestPartitionLocalCommitFormatDoesNotDowngrade(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, ensureRaftRecoveryFormat(dir))
+	require.NoError(t, upgradeRaftRecoveryFormatTo(dir, raftFormatVersionPartitionLocalCommit))
+	require.NoError(t, ensureRaftRecoveryFormat(dir))
+	require.NoError(t, upgradeRaftRecoveryFormat(dir))
+	version, err := readRaftFormatMarker(dir)
+	require.NoError(t, err)
+	require.Equal(t, raftFormatVersionPartitionLocalCommit, version)
+
+	require.NoError(t, upgradeRaftRecoveryFormatTo(dir, raftFormatVersionPartitionLocalReadmission))
+	require.NoError(t, upgradeRaftRecoveryFormatTo(dir, raftFormatVersionPartitionLocalCommit))
+	require.NoError(t, upgradeRaftRecoveryFormat(dir))
+	version, err = readRaftFormatMarker(dir)
+	require.NoError(t, err)
+	require.Equal(t, raftFormatVersionPartitionLocalReadmission, version)
+}

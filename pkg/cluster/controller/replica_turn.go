@@ -66,6 +66,15 @@ func (cc *ClusterController) advanceReplicaTurn(ctx context.Context, candidate f
 			result.err = err
 			return
 		}
+		if r.LocalCommit {
+			phase = "partition_readmission"
+			result.err = cc.submitPartitionLocalReadmission(ctx, r, turn.witness)
+			result.done = result.err == nil
+			if result.err != nil {
+				*turn = replicaTurn{}
+			}
+			return
+		}
 		if r.SnapshotCatchup && !turn.snapshotDone {
 			phase = "snapshot_replay"
 			if cc.snapshotStep == nil {
@@ -129,7 +138,7 @@ func (cc *ClusterController) advanceReplicaTurn(ctx context.Context, candidate f
 	result.bytes = int64(len(encoded))
 	if err = validateReplicaCatchupBatch(r, batch); err != nil {
 		// Bootstrap retains its process-owned lifetime and storage admission.
-		if errors.Is(err, fsm.ErrReplicaBootstrapRequired) && cc.replicaBootstrap != nil {
+		if !r.LocalCommit && errors.Is(err, fsm.ErrReplicaBootstrapRequired) && cc.replicaBootstrap != nil {
 			phase = "bootstrap_required"
 			result.err = cc.replicaBootstrap.RecoverReplicaBootstrap(ctx, r, batch)
 			result.done = result.err == nil

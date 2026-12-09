@@ -37,8 +37,8 @@ const replicaCatchupTurnTimeout = 30 * time.Second
 const replicaCatchupTurnSteps = 64
 
 // StartReplicaCatchup periodically fills local replicas that are outside ISR.
-// ISR admission remains separate and happens only through the existing proof
-// emitted by a later heartbeat.
+// ISR admission uses the verified catch-up proof. Partition-local commits
+// submit it to the partition leader; legacy partitions use the metadata leader.
 func (cc *ClusterController) StartReplicaCatchupVerified(ctx context.Context, fetcher ReplicaCatchupFetcher, apply VerifiedReplicaCatchupApplier) {
 	if cc == nil || cc.RaftManager == nil || fetcher == nil || apply == nil {
 		return
@@ -171,7 +171,7 @@ func (cc *ClusterController) catchupReplicaTurn(ctx context.Context, fetcher Rep
 			return err
 		}
 		if err := validateReplicaCatchupBatch(request, batch); err != nil {
-			if errors.Is(err, fsm.ErrReplicaBootstrapRequired) && cc.replicaBootstrap != nil {
+			if !request.LocalCommit && errors.Is(err, fsm.ErrReplicaBootstrapRequired) && cc.replicaBootstrap != nil {
 				phase = "bootstrap_required"
 				return cc.replicaBootstrap.RecoverReplicaBootstrap(ctx, request, batch)
 			}
@@ -230,6 +230,10 @@ func (cc *ClusterController) catchupReplicaTurn(ctx context.Context, fetcher Rep
 		}
 		if witness == nil {
 			return fmt.Errorf("actual receiver verification witness is required")
+		}
+		if request.LocalCommit {
+			phase = "partition_readmission"
+			return cc.submitPartitionLocalReadmission(ctx, request, witness)
 		}
 		if request.SnapshotCatchup {
 			phase = "snapshot_replay"

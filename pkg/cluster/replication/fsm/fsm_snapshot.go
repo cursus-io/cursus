@@ -11,6 +11,7 @@ import (
 )
 
 type BrokerFSMSnapshot struct {
+	partitionLocalCommits               bool
 	failureDomainPlacementActivated     bool
 	consumerTransactionHistoryActivated bool
 	cooperativePartitionGrowthActivated bool
@@ -75,6 +76,9 @@ func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 }
 
 func (s *BrokerFSMSnapshot) writeVersion() int {
+	if s.partitionLocalCommits {
+		return SnapshotVersionPartitionLocalCommits
+	}
 	if s.failureDomainPlacementActivated {
 		return SnapshotVersionFailureDomainPlacement
 	}
