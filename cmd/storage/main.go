@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/cursus-io/cursus/pkg/cluster/replication"
 	"github.com/cursus-io/cursus/pkg/eventsource"
 	"github.com/cursus-io/cursus/pkg/topic"
 	"github.com/cursus-io/cursus/pkg/transaction"
@@ -102,6 +103,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 			Records  []topic.PersistedConsumerMetadataRecord `json:"records"`
 			Problems []topic.StorageProblem                  `json:"problems,omitempty"`
 		}{Records: records, Problems: inventory.Problems})
+
+	case "consumer-metadata stage-proof":
+		flags := flag.NewFlagSet("consumer-metadata stage-proof", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		legacy := flags.String("legacy-snapshot", "", "offline snapshot directory with unknown consumer recovery evidence")
+		proof := flags.String("proof-snapshot", "", "trusted complete snapshot directory at the identical Raft cut")
+		output := flags.String("output-dir", "", "new staging directory outside both source Raft directories")
+		if code := parseCommandFlags(flags, args[2:]); code >= 0 {
+			return code
+		}
+		if *legacy == "" || *proof == "" || *output == "" || flags.NArg() != 0 {
+			return usageError(stderr, "--legacy-snapshot, --proof-snapshot, and --output-dir are required and positional arguments are not accepted")
+		}
+		staged, err := replication.StageConsumerProofSnapshot(*legacy, *proof, *output)
+		if err != nil {
+			return operationError(stderr, err)
+		}
+		return writeJSON(stdout, stderr, staged)
 
 	case "orphan inspect":
 		flags := flag.NewFlagSet("orphan inspect", flag.ContinueOnError)
@@ -201,6 +220,7 @@ func printUsage(writer io.Writer) {
 	_, _ = fmt.Fprintln(writer, "  cursus-storage backup validate --log-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage manifest inspect --log-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage consumer-metadata inspect --log-dir DIR")
+	_, _ = fmt.Fprintln(writer, "  cursus-storage consumer-metadata stage-proof --legacy-snapshot DIR --proof-snapshot DIR --output-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage orphan inspect --log-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage orphan archive --log-dir DIR --archive-dir DIR --topic NAME [--dry-run]")
 }

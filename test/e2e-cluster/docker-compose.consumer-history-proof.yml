@@ -1,0 +1,10 @@
+services:
+  broker-1:
+    environment: &legacy-proof-environment
+      RAFT_SNAPSHOT_INTERVAL_MS: "200"
+      RAFT_SNAPSHOT_THRESHOLD: "1"
+      CONSUMER_HISTORY_COMPACTION_ENABLED: "${CURSUS_LEGACY_PROOF_COMPACTION:-false}"
+  broker-2:
+    environment: *legacy-proof-environment
+  broker-3:
+    environment: *legacy-proof-environment

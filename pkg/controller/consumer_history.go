@@ -32,6 +32,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 			outcome = "deferred"
 		} else if result.SkippedReason != "" {
 			outcome = "skipped"
+			metrics.ConsumerHistorySkips.WithLabelValues(result.SkippedReason).Inc()
 		}
 		metrics.ConsumerHistoryRuns.WithLabelValues(outcome).Inc()
 	}()
@@ -40,8 +41,8 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		return result, nil
 	}
 	state := ch.Cluster.RaftManager.GetFSM()
-	if state == nil || !state.ConsumerHistoryEnabled() || !state.ConsumerMetadataRoutingEnabled() {
-		result.SkippedReason = "activation_pending"
+	if reason := ch.consumerHistoryActivationBlock(state); reason != "" {
+		result.SkippedReason = reason
 		return result, nil
 	}
 	if err = ch.consumerReadinessError(); err != nil {
@@ -190,6 +191,19 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 // segment. Give requests and ownership recovery at least as much time as the
 // preceding publication used, with a floor above the ordinary retry interval.
 // The certificate is still validated after the pause; no lock or lease is held.
+func (ch *CommandHandler) consumerHistoryActivationBlock(state *fsm.BrokerFSM) string {
+	if state == nil {
+		return "cluster_metadata_unavailable"
+	}
+	if errors.Is(ch.Coordinator.ValidateConsumerMetadataBootstrapEligibility(0), coordinator.ErrConsumerMetadataBootstrapUnknown) {
+		return "unknown_recovery_authority"
+	}
+	if !state.ConsumerHistoryEnabled() || !state.ConsumerMetadataRoutingEnabled() {
+		return "activation_pending"
+	}
+	return ""
+}
+
 func waitConsumerHistoryPublication(ctx context.Context, previous time.Duration) error {
 	if previous == 0 {
 		return ctx.Err()
