@@ -740,8 +740,8 @@ jobs:
           printf '%s\n' "$baseline" > "$source_dir/.upgrade-source-revision"
           revision=$(git rev-parse HEAD)
           candidate="cursus-backup-upgrade-candidate:$revision"
-          docker build --label "org.opencontainers.image.revision=$revision" \
-            -f test/e2e-cluster/Dockerfile.ack-faults -t "$candidate" .
+          docker build --build-arg VERSION=backup-upgrade --build-arg "VCS_REF=$revision" \
+            -t "$candidate" .
           echo "CURSUS_BACKUP_UPGRADE_SOURCE=$source_dir" >> "$GITHUB_ENV"
           echo "CURSUS_BACKUP_UPGRADE_IMAGE=$candidate" >> "$GITHUB_ENV"
           echo "CURSUS_BACKUP_UPGRADE_REVISION=$revision" >> "$GITHUB_ENV"
