@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"sort"
@@ -45,19 +46,16 @@ func ParseCommandText(text string) (Command, CommandPayload, error) {
 	}
 
 	var trailing [][2]string
-	if messageIndex := strings.Index(rest, "message="); messageIndex >= 0 &&
-		(messageIndex == 0 || isCommandSpace(rest[messageIndex-1])) {
+	if messageIndex := commandFieldIndex(rest, "message="); messageIndex >= 0 {
 		message := strings.TrimSpace(rest[messageIndex+len("message="):])
 		rest = strings.TrimSpace(rest[:messageIndex])
-		if metadataIndex := strings.Index(rest, "metadata="); metadataIndex >= 0 &&
-			(metadataIndex == 0 || isCommandSpace(rest[metadataIndex-1])) {
+		if metadataIndex := commandFieldIndex(rest, "metadata="); metadataIndex >= 0 {
 			metadata := strings.TrimSpace(rest[metadataIndex+len("metadata="):])
 			rest = strings.TrimSpace(rest[:metadataIndex])
 			trailing = append(trailing, [2]string{"metadata", metadata})
 		}
 		trailing = append(trailing, [2]string{"message", message})
-	} else if payloadIndex := strings.Index(rest, "payload="); payloadIndex >= 0 &&
-		(payloadIndex == 0 || isCommandSpace(rest[payloadIndex-1])) {
+	} else if payloadIndex := commandFieldIndex(rest, "payload="); payloadIndex >= 0 {
 		value := strings.TrimSpace(rest[payloadIndex+len("payload="):])
 		rest = strings.TrimSpace(rest[:payloadIndex])
 		trailing = append(trailing, [2]string{"payload", value})
@@ -79,6 +77,21 @@ func ParseCommandText(text string) (Command, CommandPayload, error) {
 		}
 	}
 	return command, payload, nil
+}
+
+func commandFieldIndex(text, field string) int {
+	for offset := 0; offset < len(text); {
+		index := strings.Index(text[offset:], field)
+		if index < 0 {
+			break
+		}
+		index += offset
+		if index == 0 || isCommandSpace(text[index-1]) {
+			return index
+		}
+		offset = index + len(field)
+	}
+	return -1
 }
 
 // ValidPublishEventID reports whether an ID can be carried in a publish command.
@@ -217,8 +230,30 @@ func RenderCommand(command Command, payload CommandPayload) (string, error) {
 	parts := make([]string, 0, 1+len(payload.Positionals)+len(keys))
 	parts = append(parts, command.String())
 	parts = append(parts, payload.Positionals...)
+	tagged := command == CommandPublishEvent || command == CommandTxnPublishEvent
 	for _, key := range keys {
-		parts = append(parts, key+"="+payload.Fields[key])
+		value := payload.Fields[key]
+		if tagged {
+			switch key {
+			case "message":
+				continue
+			case "metadata":
+				if _, duplicate := payload.Fields["metadata_b64"]; duplicate {
+					return "", fmt.Errorf("event publish has two metadata fields")
+				}
+				parts = append(parts, "metadata_b64="+base64.RawURLEncoding.EncodeToString([]byte(value)))
+				continue
+			}
+			if strings.IndexAny(value, " \t\r\n") >= 0 {
+				return "", fmt.Errorf("invalid whitespace in event publish field %q", key)
+			}
+		}
+		parts = append(parts, key+"="+value)
+	}
+	if tagged {
+		if message, ok := payload.Fields["message"]; ok {
+			parts = append(parts, "message="+message)
+		}
 	}
 	return strings.Join(parts, " "), nil
 }

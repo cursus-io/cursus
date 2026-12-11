@@ -95,9 +95,17 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		clientCtx = ctx[0]
 	}
 	requestCtx := clientCtx.RequestContext()
-	command, arguments, _ := strings.Cut(cmd, " ")
-	args := parseKeyValueArgs(arguments)
-	tagged := command == "PUBLISH_EVENT"
+	input := decodeCommandInput(cmd)
+	if input.Err != nil {
+		return "ERROR: malformed_input"
+	}
+	args := input.Args
+	tagged := input.Name == "PUBLISH_EVENT"
+	if tagged {
+		if response := decodePublishEventMetadata(args); response != "" {
+			return response
+		}
+	}
 	eventCheck := args["event_check"] == "true"
 	if authResp := ch.authenticateInline(args, clientCtx); authResp != "" {
 		return authResp

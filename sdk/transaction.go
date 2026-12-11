@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -255,8 +256,11 @@ func (c *ConsumerClient) TransactionalPublish(transactionalID, topic string, par
 		if msg.SchemaVersion != 0 {
 			cmd += fmt.Sprintf(" schema_version=%d", msg.SchemaVersion)
 		}
+		if msg.AggregateVersion != 0 {
+			cmd += fmt.Sprintf(" aggregate_version=%d", msg.AggregateVersion)
+		}
 		if msg.Metadata != "" {
-			cmd += " metadata=" + msg.Metadata
+			cmd += " metadata_b64=" + base64.RawURLEncoding.EncodeToString([]byte(msg.Metadata))
 		}
 	}
 	cmd += " message=" + msg.Payload

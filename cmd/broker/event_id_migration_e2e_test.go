@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os/exec"
@@ -49,14 +50,14 @@ func beginMigrationTransaction(t *testing.T, port int, id string) *sdk.Transacti
 	return producer
 }
 
-func migrationPublishEvent(portableID, key, payload string) string {
-	return fmt.Sprintf("PUBLISH_EVENT topic=%s partition=0 producerId=migrator acks=all event_id=%s key=%s message=%s",
-		migrationEventTopic, portableID, key, payload)
+func migrationPublishEvent(record sdk.AdminMessage) string {
+	return fmt.Sprintf("PUBLISH_EVENT topic=%s partition=0 producerId=migrator acks=all event_id=%s key=%s event_type=%s metadata_b64=%s message=%s",
+		migrationEventTopic, record.EventID, record.Key, record.EventType, base64.RawURLEncoding.EncodeToString([]byte(record.Metadata)), record.Payload)
 }
 
 func migrationAck(t *testing.T, port int, record sdk.AdminMessage) types.AckResponse {
 	t.Helper()
-	reply := brokerCommand(t, port, migrationPublishEvent(record.EventID, record.Key, record.Payload))
+	reply := brokerCommand(t, port, migrationPublishEvent(record))
 	var ack types.AckResponse
 	require.NoError(t, json.Unmarshal([]byte(reply), &ack), reply)
 	require.Equal(t, "OK", ack.Status)
@@ -67,15 +68,16 @@ func TestEventIDMigrationAcrossBrokerRestart(t *testing.T) {
 	const transactionID = "application-tx"
 	source, _ := startMigrationBroker(t, t.TempDir())
 	require.Contains(t, brokerCommand(t, source, "CREATE topic="+migrationEventTopic+" partitions=1 min_in_sync_replicas=1"), "OK")
-	event := sdk.Message{Key: "logical-key", EventID: "stable-event-259", Payload: "single business effect", SeqNum: 1}
+	event := sdk.Message{Key: "logical-key", EventID: "stable-event-259", Payload: "single business effect", EventType: "message=paid", Metadata: "{\"source\": \"contains message=value and topic=other\"}", SeqNum: 1}
 	original := beginMigrationTransaction(t, source, transactionID)
 	require.NoError(t, original.Publish(migrationEventTopic, 0, event))
-	require.Contains(t, brokerCommand(t, source, migrationPublishEvent(event.EventID, event.Key, event.Payload)), "event_id_pending")
+	require.Contains(t, brokerCommand(t, source, migrationPublishEvent(sdk.AdminMessage{EventID: event.EventID, Key: event.Key, Payload: event.Payload, EventType: event.EventType, Metadata: event.Metadata})), "event_id_pending")
 	require.NoError(t, original.Publish(migrationEventTopic, 0, event), "retry of the owning open transaction")
 	require.NoError(t, original.Commit())
 	export := migrationEvents(t, source)
 	require.Len(t, export, 1)
 	require.Equal(t, event.EventID, export[0].EventID)
+	require.Equal(t, event.Metadata, export[0].Metadata)
 
 	targetRoot := t.TempDir()
 	target, process := startMigrationBroker(t, targetRoot)
@@ -89,7 +91,7 @@ func TestEventIDMigrationAcrossBrokerRestart(t *testing.T) {
 
 	require.Contains(t, brokerCommand(t, target, "TXN_STATUS transactional_id="+transactionID), "transaction_not_found")
 	require.Equal(t, copied.LastOffset, migrationAck(t, target, export[0]).LastOffset)
-	require.Contains(t, brokerCommand(t, target, migrationPublishEvent(event.EventID, event.Key, "changed payload")), "event_id_conflict")
+	require.Contains(t, brokerCommand(t, target, migrationPublishEvent(sdk.AdminMessage{EventID: event.EventID, Key: event.Key, Payload: "changed payload", EventType: event.EventType, Metadata: event.Metadata})), "event_id_conflict")
 
 	retry := beginMigrationTransaction(t, target, transactionID)
 	require.NoError(t, retry.Publish(migrationEventTopic, 0, event))
@@ -99,6 +101,8 @@ func TestEventIDMigrationAcrossBrokerRestart(t *testing.T) {
 	require.Len(t, got, 2)
 	require.Equal(t, event.EventID, got[1].EventID)
 	require.Equal(t, event.Payload, got[1].Payload)
+	require.Equal(t, event.Metadata, got[1].Metadata)
+	require.Equal(t, event.EventType, got[1].EventType)
 
 	// Recording a duplicate receipt must not consume the first broker sequence
 	// of the next new event in a mixed transaction.

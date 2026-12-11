@@ -384,6 +384,9 @@ func (ch *CommandHandler) HandleCommand(rawCmd string, ctx *ClientContext) (resp
 		return resp
 	}
 
+	if input.Err != nil {
+		return ch.fail(rawCmd, "ERROR: malformed_input")
+	}
 	if name, ok := ch.internalCommandName(input); ok {
 		if resp := ch.authorizeInternalCommand(name, input, ctx); resp != "" {
 			return ch.fail(rawCmd, resp)

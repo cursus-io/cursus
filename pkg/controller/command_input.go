@@ -1,12 +1,17 @@
 package controller
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/cursus-io/cursus/pkg/wire"
+)
 
 type commandInput struct {
 	Raw   string
 	Upper string
 	Name  string
 	Args  map[string]string
+	Err   error
 }
 
 func decodeCommandInput(raw string) commandInput {
@@ -22,6 +27,12 @@ func decodeCommandInput(raw string) commandInput {
 		return input
 	}
 	input.Name = strings.ToUpper(cmd[:separator])
-	input.Args = parseKeyValueArgs(strings.TrimSpace(cmd[separator+1:]))
+	switch input.Name {
+	case "PUBLISH_EVENT", "TXN_PUBLISH_EVENT":
+		_, payload, err := wire.ParseCommandText(cmd)
+		input.Args, input.Err = payload.Fields, err
+	default:
+		input.Args = parseKeyValueArgs(strings.TrimSpace(cmd[separator+1:]))
+	}
 	return input
 }

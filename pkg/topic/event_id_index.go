@@ -144,7 +144,7 @@ func (p *Partition) FindPublishEvent(ctx context.Context, eventID string) (messa
 
 		// An ID in the unresolved tail belongs to its current writer until the
 		// transaction or replication outcome is known. Never infer absence from LSO.
-		end := p.NextOffset()
+		end, committedEnd := p.NextOffset(), view.CommittedEnd()
 		for offset := stable; offset < end; {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -157,7 +157,7 @@ func (p *Partition) FindPublishEvent(ctx context.Context, eventID string) (messa
 				return fmt.Errorf("unresolved event ID scan made no progress")
 			}
 			for _, record := range records {
-				if record.Offset < end && record.EventID == eventID {
+				if record.Offset < end && record.EventID == eventID && !p.publishEventAborted(record, committedEnd) {
 					message = &record
 					return nil
 				}
@@ -167,4 +167,20 @@ func (p *Partition) FindPublishEvent(ctx context.Context, eventID string) (messa
 		return nil
 	})
 	return message, committed, err
+}
+
+func (p *Partition) publishEventAborted(record types.Message, committedEnd uint64) bool {
+	if record.TransactionalID == "" || record.Offset >= committedEnd {
+		return false
+	}
+	if record.TransactionState == types.TransactionStateAborted {
+		return true
+	}
+	p.txnMarkerMu.RLock()
+	defer p.txnMarkerMu.RUnlock()
+	key := messageTransactionMarkerKey(record)
+	marker, ok := p.txnMarkers[key]
+	return ok && marker.marker == types.TransactionMarkerAbort &&
+		marker.offset > record.Offset && marker.offset < committedEnd &&
+		transactionDecisionMatchesMarker(key, marker, p.txnResolver)
 }

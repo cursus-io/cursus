@@ -39,6 +39,7 @@ type transactionRequestFingerprint struct {
 	SchemaVersion      uint32 `json:"schema_version"`
 	Metadata           string `json:"metadata"`
 	EventID            string `json:"event_id,omitempty"`
+	AggregateVersion   uint64 `json:"aggregate_version,omitempty"`
 }
 
 func fingerprintTransactionRequest(request transactionRequestFingerprint) string {
@@ -161,9 +162,17 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 	if len(ctx) > 0 {
 		clientCtx = ctx[0]
 	}
-	command, arguments, _ := strings.Cut(cmd, " ")
-	args := parseKeyValueArgs(arguments)
-	tagged := command == "TXN_PUBLISH_EVENT"
+	input := decodeCommandInput(cmd)
+	if input.Err != nil {
+		return "ERROR: malformed_input"
+	}
+	args := input.Args
+	tagged := input.Name == "TXN_PUBLISH_EVENT"
+	if tagged {
+		if response := decodePublishEventMetadata(args); response != "" {
+			return response
+		}
+	}
 	if authResp := ch.authenticateInline(args, clientCtx); authResp != "" {
 		return authResp
 	}
@@ -228,6 +237,13 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 		msg.EventID = args["event_id"]
 		msg.EventType = args["event_type"]
 		msg.Metadata = args["metadata"]
+		if version := args["aggregate_version"]; version != "" {
+			value, err := parseRequiredPositiveUint64(version)
+			if err != nil {
+				return "ERROR: invalid_aggregate_version"
+			}
+			msg.AggregateVersion = value
+		}
 		if schema := args["schema_version"]; schema != "" {
 			value, err := strconv.ParseUint(schema, 10, 32)
 			if err != nil {
@@ -258,7 +274,7 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 	}
 	if current.Mode == transaction.ModeProcessingV1 {
 		fingerprint := fingerprintTransactionRequest(transactionRequestFingerprint{
-			Command:            command,
+			Command:            input.Name,
 			Topic:              topicName,
 			RequestedPartition: requestedPartition,
 			Key:                msg.Key,
@@ -267,6 +283,7 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 			SchemaVersion:      msg.SchemaVersion,
 			Metadata:           msg.Metadata,
 			EventID:            msg.EventID,
+			AggregateVersion:   msg.AggregateVersion,
 		})
 		var duplicateOffset *uint64
 		if tagged {
@@ -1480,7 +1497,11 @@ func publishTransactionMessageBody(command string, msg types.Message) string {
 		command += fmt.Sprintf(" schema_version=%d", msg.SchemaVersion)
 	}
 	if msg.Metadata != "" {
-		command += " metadata=" + msg.Metadata
+		if msg.EventID != "" {
+			command += " metadata_b64=" + base64.RawURLEncoding.EncodeToString([]byte(msg.Metadata))
+		} else {
+			command += " metadata=" + msg.Metadata
+		}
 	}
 	return command + " message=" + msg.Payload
 }

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,6 +10,20 @@ import (
 	"github.com/cursus-io/cursus/pkg/topic"
 	"github.com/cursus-io/cursus/pkg/types"
 )
+
+func decodePublishEventMetadata(args map[string]string) string {
+	if encoded, ok := args["metadata_b64"]; ok {
+		if _, duplicate := args["metadata"]; duplicate {
+			return "ERROR: invalid_event_metadata"
+		}
+		data, err := base64.RawURLEncoding.DecodeString(encoded)
+		if err != nil {
+			return "ERROR: invalid_event_metadata"
+		}
+		args["metadata"] = string(data)
+	}
+	return ""
+}
 
 func resolvePublishEvent(ctx context.Context, p *topic.Partition, incoming *types.Message, checkOnly bool) (*types.Message, string) {
 	previous, committed, err := p.FindPublishEvent(ctx, incoming.EventID)
@@ -23,7 +38,7 @@ func resolvePublishEvent(ctx context.Context, p *topic.Partition, incoming *type
 	}
 	if previous.Key != incoming.Key || previous.Payload != incoming.Payload ||
 		previous.EventType != incoming.EventType || previous.SchemaVersion != incoming.SchemaVersion ||
-		previous.Metadata != incoming.Metadata {
+		previous.AggregateVersion != incoming.AggregateVersion || previous.Metadata != incoming.Metadata {
 		return nil, fmt.Sprintf("ERROR: event_id_conflict offset=%d", previous.Offset)
 	}
 	if committed {

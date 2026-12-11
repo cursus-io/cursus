@@ -746,7 +746,9 @@ An event ID identifies one logical event within a topic partition. Use the same 
 for each retry and for the corresponding record when moving it to a new cluster.
 An ID contains 1–249 ASCII letters, digits, periods, underscores, colons or
 hyphens. Preserve the destination partition and the record's key, payload,
-event type, schema version and metadata. Upgrading only the client does not
+event type, schema version, aggregate version and metadata. Use `metadata_b64` with unpadded
+URL-safe Base64 when sending opaque metadata through the command interface.
+Upgrading only the client does not
 enable these commands on an older broker. Upgrade the full cluster before
 using event-ID publishing.
 
