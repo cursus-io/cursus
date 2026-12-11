@@ -28,13 +28,16 @@ func decodeCommandInput(raw string) commandInput {
 	}
 	input.Name = strings.ToUpper(cmd[:separator])
 	args := strings.TrimSpace(cmd[separator+1:])
-	if (input.Name == "PUBLISH" || input.Name == "TXN_PUBLISH") && strings.Contains(args, "event_id=") {
-		// Parse the field boundaries before opting in. The same token can
-		// appear inside metadata or the message body of a regular publish.
+	publish := input.Name == "PUBLISH" || input.Name == "TXN_PUBLISH"
+	if publish && wire.HasPublishEventID(args) {
 		_, payload, err := wire.ParseCommandText(input.Name + " " + args)
 		input.Args, input.Err = payload.Fields, err
 		return input
 	}
 	input.Args = parseKeyValueArgs(args)
+	if publish {
+		// Legacy parsing may read words in metadata as separate options.
+		delete(input.Args, "event_id")
+	}
 	return input
 }

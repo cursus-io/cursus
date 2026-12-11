@@ -921,6 +921,12 @@ func TestAcksZeroDoesNotLeaveTextResponseForNextRequest(t *testing.T) {
 	<-done
 }
 
+func TestPublishResponseSuppressionOnlyRecognizesHeaderEventID(t *testing.T) {
+	require.True(t, suppressPublishResponse("PUBLISH acks=0 trace-id=one message=literal event_id=body", nil))
+	require.True(t, suppressPublishResponse("PUBLISH acks=0 trace-id=one metadata=note event_id=metadata message=body", nil))
+	require.False(t, suppressPublishResponse("PUBLISH acks=0 trace-id=one event_id=header message=body", nil))
+}
+
 func TestPayloadAcksTokenDoesNotSuppressDefaultAcknowledgement(t *testing.T) {
 	client, server := newTestConnPair(t)
 	cmdHandler := newPublishTestHandler(t)

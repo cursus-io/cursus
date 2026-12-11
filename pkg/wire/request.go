@@ -45,21 +45,7 @@ func ParseCommandText(text string) (Command, CommandPayload, error) {
 		return nil
 	}
 
-	var trailing [][2]string
-	if messageIndex := commandFieldIndex(rest, "message="); messageIndex >= 0 {
-		message := strings.TrimSpace(rest[messageIndex+len("message="):])
-		rest = strings.TrimSpace(rest[:messageIndex])
-		if metadataIndex := commandFieldIndex(rest, "metadata="); metadataIndex >= 0 {
-			metadata := strings.TrimSpace(rest[metadataIndex+len("metadata="):])
-			rest = strings.TrimSpace(rest[:metadataIndex])
-			trailing = append(trailing, [2]string{"metadata", metadata})
-		}
-		trailing = append(trailing, [2]string{"message", message})
-	} else if payloadIndex := commandFieldIndex(rest, "payload="); payloadIndex >= 0 {
-		value := strings.TrimSpace(rest[payloadIndex+len("payload="):])
-		rest = strings.TrimSpace(rest[:payloadIndex])
-		trailing = append(trailing, [2]string{"payload", value})
-	}
+	rest, trailing := splitCommandTextArguments(rest)
 
 	for _, part := range strings.Fields(rest) {
 		key, value, field := strings.Cut(part, "=")
@@ -77,6 +63,40 @@ func ParseCommandText(text string) (Command, CommandPayload, error) {
 		}
 	}
 	return command, payload, nil
+}
+
+// HasPublishEventID reports whether command text contains an event_id header
+// option. Text in the metadata or message body does not count as a header.
+func HasPublishEventID(text string) bool {
+	if !strings.Contains(text, "event_id=") {
+		return false
+	}
+	header, _ := splitCommandTextArguments(text)
+	for _, field := range strings.Fields(header) {
+		if strings.HasPrefix(field, "event_id=") {
+			return true
+		}
+	}
+	return false
+}
+
+func splitCommandTextArguments(rest string) (string, [][2]string) {
+	var trailing [][2]string
+	if messageIndex := commandFieldIndex(rest, "message="); messageIndex >= 0 {
+		message := strings.TrimSpace(rest[messageIndex+len("message="):])
+		rest = strings.TrimSpace(rest[:messageIndex])
+		if metadataIndex := commandFieldIndex(rest, "metadata="); metadataIndex >= 0 {
+			metadata := strings.TrimSpace(rest[metadataIndex+len("metadata="):])
+			rest = strings.TrimSpace(rest[:metadataIndex])
+			trailing = append(trailing, [2]string{"metadata", metadata})
+		}
+		trailing = append(trailing, [2]string{"message", message})
+	} else if payloadIndex := commandFieldIndex(rest, "payload="); payloadIndex >= 0 {
+		value := strings.TrimSpace(rest[payloadIndex+len("payload="):])
+		rest = strings.TrimSpace(rest[:payloadIndex])
+		trailing = append(trailing, [2]string{"payload", value})
+	}
+	return rest, trailing
 }
 
 func commandFieldIndex(text, field string) int {
