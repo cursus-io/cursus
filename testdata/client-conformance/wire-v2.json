@@ -78,6 +78,7 @@
     "NEGOTIATE": 46,
     "PARTITION_LOCAL_READMIT": 63,
     "PUBLISH": 10,
+    "PUBLISH_EVENT": 64,
     "RAFT_APPLY": 43,
     "READ_SNAPSHOT": 35,
     "READ_STREAM": 33,
@@ -97,6 +98,7 @@
     "TRUNCATE_INSTANCE": 61,
     "TXN_APPEND_STREAM": 54,
     "TXN_PUBLISH": 28,
+    "TXN_PUBLISH_EVENT": 65,
     "TXN_STATUS": 31
   },
   "compression_ids": {
