@@ -230,7 +230,8 @@ func RenderCommand(command Command, payload CommandPayload) (string, error) {
 	parts := make([]string, 0, 1+len(payload.Positionals)+len(keys))
 	parts = append(parts, command.String())
 	parts = append(parts, payload.Positionals...)
-	tagged := command == CommandPublishEvent || command == CommandTxnPublishEvent
+	_, hasEventID := payload.Fields["event_id"]
+	tagged := hasEventID && (command == CommandPublish || command == CommandTxnPublish)
 	for _, key := range keys {
 		value := payload.Fields[key]
 		if tagged {

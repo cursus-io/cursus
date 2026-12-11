@@ -226,7 +226,6 @@ func (c *ConsumerClient) TransactionalPublish(transactionalID, topic string, par
 		return fmt.Errorf("transactional publish payload must not contain line breaks")
 	}
 
-	command := "TXN_PUBLISH"
 	if msg.EventID != "" {
 		if !wire.ValidPublishEventID(msg.EventID) {
 			return fmt.Errorf("invalid publish event ID")
@@ -234,9 +233,8 @@ func (c *ConsumerClient) TransactionalPublish(transactionalID, topic string, par
 		if partition < 0 {
 			return fmt.Errorf("event ID publish requires an explicit partition")
 		}
-		command = "TXN_PUBLISH_EVENT"
 	}
-	cmd := fmt.Sprintf("%s transactional_id=%s topic=%s partition=%d producerId=%s seqNum=%d epoch=%d", command, transactionalID, topic, partition, msg.ProducerID, msg.SeqNum, msg.Epoch)
+	cmd := fmt.Sprintf("TXN_PUBLISH transactional_id=%s topic=%s partition=%d producerId=%s seqNum=%d epoch=%d", transactionalID, topic, partition, msg.ProducerID, msg.SeqNum, msg.Epoch)
 	if msg.EventID != "" {
 		cmd += " event_id=" + msg.EventID
 	}

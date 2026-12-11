@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/cursus-io/cursus/pkg/types"
@@ -51,7 +52,7 @@ func beginMigrationTransaction(t *testing.T, port int, id string) *sdk.Transacti
 }
 
 func migrationPublishEvent(record sdk.AdminMessage) string {
-	return fmt.Sprintf("PUBLISH_EVENT topic=%s partition=0 producerId=migrator acks=all event_id=%s key=%s event_type=%s metadata_b64=%s message=%s",
+	return fmt.Sprintf("PUBLISH topic=%s partition=0 producerId=migrator acks=all event_id=%s key=%s event_type=%s metadata_b64=%s message=%s",
 		migrationEventTopic, record.EventID, record.Key, record.EventType, base64.RawURLEncoding.EncodeToString([]byte(record.Metadata)), record.Payload)
 }
 
@@ -85,6 +86,8 @@ func TestEventIDMigrationAcrossBrokerRestart(t *testing.T) {
 	migrationAck(t, target, sdk.AdminMessage{EventID: "earlier-destination-record", Key: "other", Payload: "filler"})
 	copied := migrationAck(t, target, export[0])
 	require.NotEqual(t, export[0].Offset, copied.LastOffset)
+	withoutAck := strings.Replace(migrationPublishEvent(export[0]), "acks=all", "acks=0", 1)
+	require.Contains(t, brokerCommand(t, target, withoutAck), "invalid_acks")
 	require.NoError(t, process.Process.Kill())
 	require.Error(t, process.Wait())
 	target, _ = startMigrationBroker(t, targetRoot)

@@ -61,7 +61,7 @@ func resolvePublishEvent(ctx context.Context, p *topic.Partition, incoming *type
 }
 
 func (ch *CommandHandler) checkTransactionPublishEvent(ctx context.Context, name string, partition int, msg types.Message) (*uint64, string) {
-	command := fmt.Sprintf("PUBLISH_EVENT topic=%s partition=%d producerId=%s acks=all event_id=%s event_check=true",
+	command := fmt.Sprintf("PUBLISH topic=%s partition=%d producerId=%s acks=all event_id=%s event_check=true",
 		name, partition, msg.ProducerID, msg.EventID)
 	command = publishTransactionMessageBody(command, msg)
 	internal := NewInternalClientContext("default-group", 0)

@@ -738,8 +738,8 @@ The marker uses Cursus control metadata (`control_batch_type=transaction`, `cont
 #### Event-ID publishing for ordinary topics
 
 ```text
-PUBLISH_EVENT topic=<name> partition=<N> producerId=<id> acks=all event_id=<id> [key=<key>] message=<payload>
-TXN_PUBLISH_EVENT transactional_id=<id> topic=<name> partition=<N> producerId=<id> seqNum=<N> epoch=<N> event_id=<id> [key=<key>] message=<payload>
+PUBLISH topic=<name> partition=<N> producerId=<id> acks=all event_id=<id> [key=<key>] message=<payload>
+TXN_PUBLISH transactional_id=<id> topic=<name> partition=<N> producerId=<id> seqNum=<N> epoch=<N> event_id=<id> [key=<key>] message=<payload>
 ```
 
 An event ID identifies one logical event within a topic partition. Use the same ID
@@ -748,13 +748,13 @@ An ID contains 1–249 ASCII letters, digits, periods, underscores, colons or
 hyphens. Preserve the destination partition and the record's key, payload,
 event type, schema version, aggregate version and metadata. Use `metadata_b64` with unpadded
 URL-safe Base64 when sending opaque metadata through the command interface.
-Upgrading only the client does not
-enable these commands on an older broker. Upgrade the full cluster before
-using event-ID publishing.
+Omitting `event_id` uses the ordinary publish rules. Event IDs apply to
+single-record commands on ordinary topics.
 
-`PUBLISH_EVENT` requires quorum acknowledgement and uses the event ID for retries
-without allocating a producer sequence. A retry of an identical retained record
-returns its original offset. `TXN_PUBLISH_EVENT` uses the processing transaction
+With `event_id`, `PUBLISH` requires quorum acknowledgement and an explicit
+partition. Omit `seqNum` because retries use the event ID. A retry of an
+identical retained record returns its original offset. `TXN_PUBLISH` with
+`event_id` requires an explicit partition and uses the processing transaction
 protocol. A retained match returns `duplicate=true` and the original offset,
 without consuming a partition sequence or appending another event. Other events
 in the transaction can still be published. A different record for the same ID
@@ -763,7 +763,7 @@ is rejected with `event_id_conflict`. An unresolved write returns a retryable
 lookup and append, abort the transaction and retry it from the start.
 
 `BROWSE_MESSAGES` includes the event ID in the record for an importer to reuse
-with `PUBLISH_EVENT`. The destination can recognize only records whose event ID
+with `PUBLISH event_id=...`. The destination can recognize only records whose event ID
 was present in the source and is still retained on the destination. Expiration,
 deletion or compaction can remove that evidence. Using this feature does not
 restore old transaction coordinator state, and it does not fence concurrent

@@ -74,8 +74,6 @@ const (
 	CommandTruncateInstance
 	CommandReplicateCommitEvidence
 	CommandPartitionLocalReadmit
-	CommandPublishEvent
-	CommandTxnPublishEvent
 )
 
 var commandNames = [...]string{
@@ -143,8 +141,6 @@ var commandNames = [...]string{
 	CommandBootstrapBegin:          "BOOTSTRAP_BEGIN",
 	CommandBootstrapChunk:          "BOOTSTRAP_CHUNK",
 	CommandBootstrapRelease:        "BOOTSTRAP_RELEASE",
-	CommandPublishEvent:            "PUBLISH_EVENT",
-	CommandTxnPublishEvent:         "TXN_PUBLISH_EVENT",
 }
 
 var commandsByName = func() map[string]Command {

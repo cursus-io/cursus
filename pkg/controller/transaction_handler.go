@@ -167,7 +167,7 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 		return "ERROR: malformed_input"
 	}
 	args := input.Args
-	tagged := input.Name == "TXN_PUBLISH_EVENT"
+	_, tagged := args["event_id"]
 	if tagged {
 		if response := decodePublishEventMetadata(args); response != "" {
 			return response
@@ -232,7 +232,7 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 			return "ERROR: invalid_partition reason=event_id_requires_explicit_partition"
 		}
 		if t.IsEventSourcing || topicName == config.ConsumerOffsetsTopicName {
-			return "ERROR: event_id_requires_publish_event reason=ordinary_topic_required"
+			return "ERROR: event_id_requires_ordinary_topic"
 		}
 		msg.EventID = args["event_id"]
 		msg.EventType = args["event_type"]
@@ -251,8 +251,6 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 			}
 			msg.SchemaVersion = uint32(value)
 		}
-	} else if args["event_id"] != "" {
-		return "ERROR: event_id_requires_publish_event"
 	}
 	if partition < 0 {
 		partition = t.GetPartitionForMessage(msg)
@@ -1463,11 +1461,7 @@ func (ch *CommandHandler) publishCommittedTransactionMessage(op transaction.Mess
 	msg.TransactionState = types.TransactionStateOpen
 	msg.TransactionMarker = types.TransactionMarkerNone
 	if ch.isDistributed() || msg.EventID != "" {
-		command := "PUBLISH"
-		if msg.EventID != "" {
-			command = "PUBLISH_EVENT"
-		}
-		cmd := fmt.Sprintf("%s topic=%s acks=all producerId=%s partition=%d seqNum=%d epoch=%d isIdempotent=true internal_txn_publish=true", command, op.Topic, msg.ProducerID, op.Partition, msg.SeqNum, msg.Epoch)
+		cmd := fmt.Sprintf("PUBLISH topic=%s acks=all producerId=%s partition=%d seqNum=%d epoch=%d isIdempotent=true internal_txn_publish=true", op.Topic, msg.ProducerID, op.Partition, msg.SeqNum, msg.Epoch)
 		if msg.EventID != "" {
 			cmd += " event_id=" + msg.EventID
 		}

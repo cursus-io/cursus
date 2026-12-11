@@ -100,13 +100,13 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		return "ERROR: malformed_input"
 	}
 	args := input.Args
-	tagged := input.Name == "PUBLISH_EVENT"
+	_, tagged := args["event_id"]
 	if tagged {
 		if response := decodePublishEventMetadata(args); response != "" {
 			return response
 		}
 	}
-	eventCheck := args["event_check"] == "true"
+	eventCheck := tagged && args["event_check"] == "true"
 	if authResp := ch.authenticateInline(args, clientCtx); authResp != "" {
 		return authResp
 	}
@@ -237,10 +237,8 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 			return "ERROR: internal_command_unauthorized"
 		}
 		if t.IsEventSourcing || topicName == config.ConsumerOffsetsTopicName {
-			return "ERROR: event_id_requires_publish_event reason=ordinary_topic_required"
+			return "ERROR: event_id_requires_ordinary_topic"
 		}
-	} else if args["event_id"] != "" {
-		return "ERROR: event_id_requires_publish_event"
 	}
 	if t.Policy.AggregateReplay && !strings.EqualFold(args["internal_txn_publish"], "true") {
 		return fmt.Sprintf("ERROR: aggregate_publish_requires_append_stream topic=%s", topicName)
@@ -812,7 +810,7 @@ func (ch *CommandHandler) HandleBatchMessage(data []byte, conn net.Conn, ctx ...
 
 	for _, msg := range batch.Messages {
 		if msg.EventID != "" {
-			return "ERROR: event_id_requires_publish_event", nil
+			return "ERROR: event_id_requires_single_publish", nil
 		}
 	}
 
