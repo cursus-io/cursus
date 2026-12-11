@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -225,12 +226,40 @@ func (c *ConsumerClient) TransactionalPublish(transactionalID, topic string, par
 		return fmt.Errorf("transactional publish payload must not contain line breaks")
 	}
 
+	if msg.EventID != "" {
+		if !wire.ValidPublishEventID(msg.EventID) {
+			return fmt.Errorf("invalid publish event ID")
+		}
+		if partition < 0 {
+			return fmt.Errorf("event ID publish requires an explicit partition")
+		}
+	}
 	cmd := fmt.Sprintf("TXN_PUBLISH transactional_id=%s topic=%s partition=%d producerId=%s seqNum=%d epoch=%d", transactionalID, topic, partition, msg.ProducerID, msg.SeqNum, msg.Epoch)
+	if msg.EventID != "" {
+		cmd += " event_id=" + msg.EventID
+	}
 	if msg.Key != "" {
 		if strings.ContainsAny(msg.Key, " \t\r\n") {
 			return fmt.Errorf("transactional publish key must not contain whitespace")
 		}
 		cmd += fmt.Sprintf(" key=%s", msg.Key)
+	}
+	if msg.EventID != "" {
+		if strings.ContainsAny(msg.EventType, " \t\r\n") || strings.ContainsAny(msg.Metadata, "\r\n") {
+			return fmt.Errorf("invalid event type or metadata")
+		}
+		if msg.EventType != "" {
+			cmd += " event_type=" + msg.EventType
+		}
+		if msg.SchemaVersion != 0 {
+			cmd += fmt.Sprintf(" schema_version=%d", msg.SchemaVersion)
+		}
+		if msg.AggregateVersion != 0 {
+			cmd += fmt.Sprintf(" aggregate_version=%d", msg.AggregateVersion)
+		}
+		if msg.Metadata != "" {
+			cmd += " metadata_b64=" + base64.RawURLEncoding.EncodeToString([]byte(msg.Metadata))
+		}
 	}
 	cmd += " message=" + msg.Payload
 	_, err := c.execTxnCommand(transactionalID, cmd)

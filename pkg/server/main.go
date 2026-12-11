@@ -1200,6 +1200,11 @@ func suppressPublishResponse(payload string, ctx *controller.ClientContext) bool
 	if len(fields) == 0 || !strings.EqualFold(fields[0], "PUBLISH") {
 		return false
 	}
+	if wire.HasPublishEventID(payload) {
+		// Tagged writes require quorum acknowledgement. Deliver the
+		// validation error even if the caller requested acks=0.
+		return false
+	}
 	for _, field := range fields[1:] {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok || key != "acks" {
