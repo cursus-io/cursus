@@ -1,6 +1,7 @@
 package topic
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -11,10 +12,11 @@ import (
 
 type eventIDTestStorage struct {
 	types.StorageHandler
-	messages []types.Message
-	first    uint64
-	reads    []uint64
-	readErr  error
+	messages         []types.Message
+	first            uint64
+	reads            []uint64
+	readErr          error
+	payloadBytesRead int
 }
 
 // GetFirstOffset exposes the simulated retention boundary.
@@ -33,6 +35,9 @@ func (s *eventIDTestStorage) ReadMessages(offset uint64, count int) ([]types.Mes
 		return nil, s.readErr
 	}
 	end := min(len(s.messages), int(offset)+count)
+	for _, msg := range s.messages[offset:end] {
+		s.payloadBytesRead += len(msg.Payload)
+	}
 	return s.messages[offset:end], nil
 }
 
@@ -160,6 +165,31 @@ func TestCommittedEventIDIndexSnapshotVisibilityAndUnavailableHWM(t *testing.T) 
 	_, err := p.CommittedEventIDExists("absent")
 	require.ErrorIs(t, err, types.ErrCommittedHWMUnavailable)
 	require.Nil(t, p.eventIDs.ids)
+}
+
+func TestPublishEventLookupRebuildsWithoutRescanningOnRetry(t *testing.T) {
+	p, storage := eventIDTestPartition(4096)
+	record, committed, err := p.FindPublishEvent(t.Context(), "4095")
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.Equal(t, uint64(4095), record.Offset)
+	require.Equal(t, []uint64{0, 1024, 2048, 3072, 4095}, storage.reads)
+	require.Equal(t, 4097*len("payload"), storage.payloadBytesRead)
+	storage.reads = nil
+	storage.payloadBytesRead = 0
+
+	record, committed, err = p.FindPublishEvent(t.Context(), "4095")
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.Equal(t, uint64(4095), record.Offset)
+	require.Equal(t, []uint64{4095}, storage.reads)
+	require.Equal(t, len("payload"), storage.payloadBytesRead)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = p.FindPublishEvent(ctx, "missing")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []uint64{4095}, storage.reads)
 }
 
 // BenchmarkCommittedEventIDLookup isolates warm lookup cost at two retained-log

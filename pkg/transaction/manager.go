@@ -98,6 +98,8 @@ type RequestAssignment struct {
 	Partition          int    `json:"partition"`
 	Sequence           uint64 `json:"sequence"`
 	Fingerprint        string `json:"fingerprint"`
+	Duplicate          bool   `json:"duplicate,omitempty"`
+	ExistingOffset     uint64 `json:"existing_offset,omitempty"`
 }
 
 type Transaction struct {
@@ -603,6 +605,16 @@ func (m *Manager) FindRequestAssignment(id, producer string, epoch int64, topic 
 // identical client request, or records a new assignment after the broker has
 // selected the concrete partition.
 func (m *Manager) ResolveRequestAssignment(id, producer string, epoch int64, topic string, requestedPartition int, clientSequence uint64, partition int, fingerprint string) (RequestAssignment, bool, error) {
+	return m.resolveRequestAssignment(id, producer, epoch, topic, requestedPartition, clientSequence, partition, fingerprint, nil)
+}
+
+// ResolveDuplicateRequest records a committed event's result without consuming
+// a producer sequence on the destination partition.
+func (m *Manager) ResolveDuplicateRequest(id, producer string, epoch int64, topic string, partition int, clientSequence uint64, fingerprint string, offset uint64) (RequestAssignment, bool, error) {
+	return m.resolveRequestAssignment(id, producer, epoch, topic, partition, clientSequence, partition, fingerprint, &offset)
+}
+
+func (m *Manager) resolveRequestAssignment(id, producer string, epoch int64, topic string, requestedPartition int, clientSequence uint64, partition int, fingerprint string, duplicateOffset *uint64) (RequestAssignment, bool, error) {
 	if topic == "" || requestedPartition < -1 || clientSequence == 0 || partition < 0 || fingerprint == "" {
 		return RequestAssignment{}, false, fmt.Errorf("invalid transaction request assignment")
 	}
@@ -626,6 +638,11 @@ func (m *Manager) ResolveRequestAssignment(id, producer string, epoch int64, top
 	partitionKey := fmt.Sprintf("%s:%d", topic, partition)
 	nextSequence := tx.SequenceByPartition[partitionKey] + 1
 	assignment := RequestAssignment{Topic: topic, RequestedPartition: requestedPartition, ClientSequence: clientSequence, Partition: partition, Sequence: nextSequence, Fingerprint: fingerprint}
+	if duplicateOffset != nil {
+		assignment.Duplicate = true
+		assignment.ExistingOffset = *duplicateOffset
+		assignment.Sequence = 0
+	}
 	if transactionRecordCount(len(tx.Messages), len(tx.Streams), len(tx.RequestAssignments)+1) > m.limits.MaxRecords {
 		return RequestAssignment{}, false, fmt.Errorf("transaction capacity exceeded: records=%d max_transaction_records=%d", transactionRecordCount(len(tx.Messages), len(tx.Streams), len(tx.RequestAssignments)+1), m.limits.MaxRecords)
 	}
@@ -643,7 +660,9 @@ func (m *Manager) ResolveRequestAssignment(id, producer string, epoch int64, top
 	if tx.RequestAssignments == nil {
 		tx.RequestAssignments = make(map[string]RequestAssignment)
 	}
-	tx.SequenceByPartition[partitionKey] = nextSequence
+	if !assignment.Duplicate {
+		tx.SequenceByPartition[partitionKey] = nextSequence
+	}
 	tx.RequestAssignments[requestKey] = assignment
 	tx.Revision++
 	tx.UpdatedAt = time.Now()

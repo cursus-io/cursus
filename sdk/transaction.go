@@ -225,12 +225,39 @@ func (c *ConsumerClient) TransactionalPublish(transactionalID, topic string, par
 		return fmt.Errorf("transactional publish payload must not contain line breaks")
 	}
 
-	cmd := fmt.Sprintf("TXN_PUBLISH transactional_id=%s topic=%s partition=%d producerId=%s seqNum=%d epoch=%d", transactionalID, topic, partition, msg.ProducerID, msg.SeqNum, msg.Epoch)
+	command := "TXN_PUBLISH"
+	if msg.EventID != "" {
+		if !wire.ValidPublishEventID(msg.EventID) {
+			return fmt.Errorf("invalid publish event ID")
+		}
+		if partition < 0 {
+			return fmt.Errorf("event ID publish requires an explicit partition")
+		}
+		command = "TXN_PUBLISH_EVENT"
+	}
+	cmd := fmt.Sprintf("%s transactional_id=%s topic=%s partition=%d producerId=%s seqNum=%d epoch=%d", command, transactionalID, topic, partition, msg.ProducerID, msg.SeqNum, msg.Epoch)
+	if msg.EventID != "" {
+		cmd += " event_id=" + msg.EventID
+	}
 	if msg.Key != "" {
 		if strings.ContainsAny(msg.Key, " \t\r\n") {
 			return fmt.Errorf("transactional publish key must not contain whitespace")
 		}
 		cmd += fmt.Sprintf(" key=%s", msg.Key)
+	}
+	if msg.EventID != "" {
+		if strings.ContainsAny(msg.EventType, " \t\r\n") || strings.ContainsAny(msg.Metadata, "\r\n") {
+			return fmt.Errorf("invalid event type or metadata")
+		}
+		if msg.EventType != "" {
+			cmd += " event_type=" + msg.EventType
+		}
+		if msg.SchemaVersion != 0 {
+			cmd += fmt.Sprintf(" schema_version=%d", msg.SchemaVersion)
+		}
+		if msg.Metadata != "" {
+			cmd += " metadata=" + msg.Metadata
+		}
 	}
 	cmd += " message=" + msg.Payload
 	_, err := c.execTxnCommand(transactionalID, cmd)

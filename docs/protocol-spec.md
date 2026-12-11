@@ -735,6 +735,53 @@ Current guarantee: a successful transaction commit has one durable coordinator d
 `read_committed` exposes a transaction only when its partition commit marker and current-epoch coordinator decision agree. Aborted records and control markers are skipped; the earliest unresolved transaction defines the stable visibility boundary. Partitions maintain an in-memory transaction index rebuilt from durable logs. For historical producer epochs no longer retained by the coordinator, the durable partition marker remains authoritative; every currently tracked epoch requires marker/decision agreement. Coordinator state is restored from the standalone fsynced versioned journal or, in distributed mode, from `TXN_SYNC` and version-9 Raft metadata snapshots. A broker that restores `committing` state retries the prepared work; producer sequence state rebuilt from logs prevents duplicate records. Retried finalization with the same epoch is idempotent.
 
 The marker uses Cursus control metadata (`control_batch_type=transaction`, `control_batch_version=2`, `control_batch_coordinator_epoch=<epoch>`) and control-record bytes (`key: int16 version, int16 markerType`; `value: int16 version, int32 coordinatorEpoch`). For v1 distributed transactions this is the durable coordinator-shard epoch, independent of the producer epoch, so markers from a previous shard owner cannot authorize visibility. The transaction provides exactly-once processing for Cursus input offsets and Cursus output records in one broker transaction. External database, HTTP, filesystem, or service effects remain outside it and require application-level idempotency or their own transaction.
+#### Event-ID publishing for ordinary topics
+
+```text
+PUBLISH_EVENT topic=<name> partition=<N> producerId=<id> acks=all event_id=<id> [key=<key>] message=<payload>
+TXN_PUBLISH_EVENT transactional_id=<id> topic=<name> partition=<N> producerId=<id> seqNum=<N> epoch=<N> event_id=<id> [key=<key>] message=<payload>
+```
+
+An event ID identifies one logical event within a topic partition. Use the same ID
+for each retry and for the corresponding record when moving it to a new cluster.
+An ID contains 1–249 ASCII letters, digits, periods, underscores, colons or
+hyphens. Preserve the destination partition and the record's key, payload,
+event type, schema version and metadata. Upgrading only the client does not
+enable these commands on an older broker. Upgrade the full cluster before
+using event-ID publishing.
+
+`PUBLISH_EVENT` requires quorum acknowledgement and uses the event ID for retries
+without allocating a producer sequence. A retry of an identical retained record
+returns its original offset. `TXN_PUBLISH_EVENT` uses the processing transaction
+protocol. A retained match returns `duplicate=true` and the original offset,
+without consuming a partition sequence or appending another event. Other events
+in the transaction can still be published. A different record for the same ID
+is rejected with `event_id_conflict`. An unresolved write returns a retryable
+`event_id_pending`. If another writer commits the ID between the coordinator's
+lookup and append, abort the transaction and retry it from the start.
+
+`BROWSE_MESSAGES` includes the event ID in the record for an importer to reuse
+with `PUBLISH_EVENT`. The destination can recognize only records whose event ID
+was present in the source and is still retained on the destination. Expiration,
+deletion or compaction can remove that evidence. Using this feature does not
+restore old transaction coordinator state, and it does not fence concurrent
+writers on two separate clusters.
+
+The partition checks the stable retained log, then checks any unresolved tail
+before accepting an append. The first lookup after restart reads the retained
+prefix. The in-memory index extends it with new stable records and is discarded
+when its retained boundary or storage generation changes. No separate index
+must be copied or recovered. After an unreadable scan the broker rejects the
+publish rather than treating the event ID as absent.
+
+Kafka's [transaction protocol](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/66854913/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging)
+uses replicated coordinator state to recover a producer session.
+[MirrorMaker 2](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/95650722/KIP-382+MirrorMaker+2.0)
+copies records and translates consumer checkpoints across clusters. Cursus
+retains the coordinator fence for same-cluster transactions. A logical import
+instead preserves the event ID in each migrated record, so the destination
+can resolve a retry to its own offset without importing source producer epochs.
+
 #### Event Sourcing Commands
 
 These commands are available only on topics created with `event_sourcing=true`.

@@ -81,6 +81,20 @@ func ParseCommandText(text string) (Command, CommandPayload, error) {
 	return command, payload, nil
 }
 
+// ValidPublishEventID reports whether an ID can be carried in a publish command.
+func ValidPublishEventID(id string) bool {
+	if len(id) == 0 || len(id) > 249 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
 func isCommandSpace(value byte) bool {
 	return value == ' ' || value == '\t' || value == '\r' || value == '\n'
 }

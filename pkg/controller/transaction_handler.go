@@ -38,6 +38,7 @@ type transactionRequestFingerprint struct {
 	EventType          string `json:"event_type"`
 	SchemaVersion      uint32 `json:"schema_version"`
 	Metadata           string `json:"metadata"`
+	EventID            string `json:"event_id,omitempty"`
 }
 
 func fingerprintTransactionRequest(request transactionRequestFingerprint) string {
@@ -160,7 +161,9 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 	if len(ctx) > 0 {
 		clientCtx = ctx[0]
 	}
-	args := parseKeyValueArgs(cmd[len("TXN_PUBLISH "):])
+	command, arguments, _ := strings.Cut(cmd, " ")
+	args := parseKeyValueArgs(arguments)
+	tagged := command == "TXN_PUBLISH_EVENT"
 	if authResp := ch.authenticateInline(args, clientCtx); authResp != "" {
 		return authResp
 	}
@@ -212,6 +215,29 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 		return fmt.Sprintf("%s topic=%s", authResp, topicName)
 	}
 	msg := types.Message{Payload: message, ProducerID: producerID, SeqNum: clientSequence, Epoch: epoch, Key: args["key"], TransactionalID: txnID, TransactionState: types.TransactionStateOpen}
+	if tagged {
+		if !wire.ValidPublishEventID(args["event_id"]) {
+			return "ERROR: invalid_event_id"
+		}
+		if requestedPartition < 0 {
+			return "ERROR: invalid_partition reason=event_id_requires_explicit_partition"
+		}
+		if t.IsEventSourcing || topicName == config.ConsumerOffsetsTopicName {
+			return "ERROR: event_id_requires_publish_event reason=ordinary_topic_required"
+		}
+		msg.EventID = args["event_id"]
+		msg.EventType = args["event_type"]
+		msg.Metadata = args["metadata"]
+		if schema := args["schema_version"]; schema != "" {
+			value, err := strconv.ParseUint(schema, 10, 32)
+			if err != nil {
+				return "ERROR: invalid_schema_version"
+			}
+			msg.SchemaVersion = uint32(value)
+		}
+	} else if args["event_id"] != "" {
+		return "ERROR: event_id_requires_publish_event"
+	}
 	if partition < 0 {
 		partition = t.GetPartitionForMessage(msg)
 	}
@@ -227,25 +253,50 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 	if statusErr != nil {
 		return fmt.Sprintf("ERROR: transaction_not_found reason=%q", statusErr.Error())
 	}
+	if tagged && current.Mode != transaction.ModeProcessingV1 {
+		return "ERROR: event_id_requires_transactional_processing"
+	}
 	if current.Mode == transaction.ModeProcessingV1 {
-		assignment, _, err := ch.TxnManager.ResolveRequestAssignment(
-			txnID,
-			producerID,
-			epoch,
-			topicName,
-			requestedPartition,
-			clientSequence,
-			partition,
-			fingerprintTransactionRequest(transactionRequestFingerprint{
-				Command:            "TXN_PUBLISH",
-				Topic:              topicName,
-				RequestedPartition: requestedPartition,
-				Key:                args["key"],
-				Payload:            message,
-			}),
-		)
+		fingerprint := fingerprintTransactionRequest(transactionRequestFingerprint{
+			Command:            command,
+			Topic:              topicName,
+			RequestedPartition: requestedPartition,
+			Key:                msg.Key,
+			Payload:            message,
+			EventType:          msg.EventType,
+			SchemaVersion:      msg.SchemaVersion,
+			Metadata:           msg.Metadata,
+			EventID:            msg.EventID,
+		})
+		var duplicateOffset *uint64
+		if tagged {
+			_, found, err := ch.TxnManager.FindRequestAssignment(txnID, producerID, epoch, topicName, requestedPartition, clientSequence, fingerprint)
+			if err != nil {
+				return fmt.Sprintf("ERROR: transaction_publish_failed reason=%q", err.Error())
+			}
+			if !found {
+				var response string
+				duplicateOffset, response = ch.checkTransactionPublishEvent(clientCtx.RequestContext(), topicName, partition, msg)
+				if response != "" {
+					return response
+				}
+			}
+		}
+		var assignment transaction.RequestAssignment
+		var err error
+		if duplicateOffset != nil {
+			assignment, _, err = ch.TxnManager.ResolveDuplicateRequest(txnID, producerID, epoch, topicName, partition, clientSequence, fingerprint, *duplicateOffset)
+		} else {
+			assignment, _, err = ch.TxnManager.ResolveRequestAssignment(txnID, producerID, epoch, topicName, requestedPartition, clientSequence, partition, fingerprint)
+		}
 		if err != nil {
 			return fmt.Sprintf("ERROR: transaction_publish_failed reason=%q", err.Error())
+		}
+		if assignment.Duplicate {
+			if err := ch.syncTransactionMutation(txnID, previousSnap, hadPrevious, rollbackGeneration); err != nil {
+				return fmt.Sprintf("ERROR: transaction_sync_failed reason=%q", err.Error())
+			}
+			return fmt.Sprintf("OK transactional_id=%s appended=false duplicate=true topic=%s partition=%d offset=%d state=open", txnID, topicName, partition, assignment.ExistingOffset)
 		}
 		partition = assignment.Partition
 		msg.SeqNum = assignment.Sequence
@@ -257,6 +308,9 @@ func (ch *CommandHandler) handleTxnPublish(cmd string, ctx ...*ClientContext) st
 			return fmt.Sprintf("ERROR: transaction_sync_failed reason=%q", err.Error())
 		}
 		if err := ch.publishCommittedTransactionMessage(transaction.MessageOperation{Topic: topicName, Partition: partition, Message: msg}); err != nil {
+			if reason, ok := strings.CutPrefix(err.Error(), "ERROR: "); tagged && ok && strings.HasPrefix(reason, "event_id_") {
+				return err.Error()
+			}
 			return fmt.Sprintf("ERROR: transaction_publish_failed reason=%q", err.Error())
 		}
 		return fmt.Sprintf("OK transactional_id=%s appended=true topic=%s partition=%d state=open", txnID, topicName, partition)
@@ -1391,22 +1445,14 @@ func (ch *CommandHandler) publishCommittedTransactionMessage(op transaction.Mess
 	msg := op.Message
 	msg.TransactionState = types.TransactionStateOpen
 	msg.TransactionMarker = types.TransactionMarkerNone
-	if ch.isDistributed() {
-		cmd := fmt.Sprintf("PUBLISH topic=%s acks=all producerId=%s partition=%d seqNum=%d epoch=%d isIdempotent=true internal_txn_publish=true", op.Topic, msg.ProducerID, op.Partition, msg.SeqNum, msg.Epoch)
-		if msg.Key != "" {
-			cmd += fmt.Sprintf(" key=%s", msg.Key)
+	if ch.isDistributed() || msg.EventID != "" {
+		command := "PUBLISH"
+		if msg.EventID != "" {
+			command = "PUBLISH_EVENT"
 		}
-		if msg.AggregateVersion != 0 {
-			cmd += fmt.Sprintf(" aggregate_version=%d", msg.AggregateVersion)
-		}
-		if msg.EventType != "" {
-			cmd += fmt.Sprintf(" event_type=%s", msg.EventType)
-		}
-		if msg.SchemaVersion != 0 {
-			cmd += fmt.Sprintf(" schema_version=%d", msg.SchemaVersion)
-		}
-		if msg.Metadata != "" {
-			cmd += fmt.Sprintf(" metadata=%s", msg.Metadata)
+		cmd := fmt.Sprintf("%s topic=%s acks=all producerId=%s partition=%d seqNum=%d epoch=%d isIdempotent=true internal_txn_publish=true", command, op.Topic, msg.ProducerID, op.Partition, msg.SeqNum, msg.Epoch)
+		if msg.EventID != "" {
+			cmd += " event_id=" + msg.EventID
 		}
 		if msg.TransactionalID != "" {
 			cmd += fmt.Sprintf(" transactional_id=%s transaction_state=%s", msg.TransactionalID, msg.TransactionState)
@@ -1415,10 +1461,28 @@ func (ch *CommandHandler) publishCommittedTransactionMessage(op transaction.Mess
 		if err != nil {
 			return err
 		}
-		cmd += routeArg + " message=" + msg.Payload
-		return ch.publishInternalTransactionCommand(cmd)
+		return ch.publishInternalTransactionCommand(publishTransactionMessageBody(cmd+routeArg, msg))
 	}
 	return ch.TopicManager.PublishToPartitionWithAckIdempotent(op.Topic, op.Partition, &msg)
+}
+
+func publishTransactionMessageBody(command string, msg types.Message) string {
+	if msg.Key != "" {
+		command += " key=" + msg.Key
+	}
+	if msg.AggregateVersion != 0 {
+		command += fmt.Sprintf(" aggregate_version=%d", msg.AggregateVersion)
+	}
+	if msg.EventType != "" {
+		command += " event_type=" + msg.EventType
+	}
+	if msg.SchemaVersion != 0 {
+		command += fmt.Sprintf(" schema_version=%d", msg.SchemaVersion)
+	}
+	if msg.Metadata != "" {
+		command += " metadata=" + msg.Metadata
+	}
+	return command + " message=" + msg.Payload
 }
 
 func (ch *CommandHandler) publishInternalTransactionCommand(cmd string) error {
@@ -1508,7 +1572,7 @@ func (ch *CommandHandler) validateTransactionRecordPublish(tx *transaction.Trans
 		return fmt.Sprintf("ERROR: invalid_transaction_state state=%s", msg.TransactionState)
 	}
 	for _, op := range tx.Messages {
-		if op.Topic == topicName && op.Partition == partition && op.Message.ProducerID == msg.ProducerID && op.Message.SeqNum == msg.SeqNum && op.Message.Epoch == msg.Epoch && op.Message.Payload == msg.Payload && op.Message.Key == msg.Key {
+		if op.Topic == topicName && op.Partition == partition && op.Message.ProducerID == msg.ProducerID && op.Message.SeqNum == msg.SeqNum && op.Message.Epoch == msg.Epoch && op.Message.Payload == msg.Payload && op.Message.Key == msg.Key && op.Message.EventID == msg.EventID {
 			return ""
 		}
 	}
