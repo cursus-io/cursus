@@ -1,0 +1,89 @@
+package controller
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/cursus-io/cursus/pkg/types"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPublishEventCommandAndTransactionShareIdentity(t *testing.T) {
+	ch, tm, _, _ := newDiskBackedTransactionHandler(t)
+	ctx := NewClientContext("", 0)
+	require.Contains(t, ch.HandleCommand("CREATE topic=event-publish partitions=1 min_in_sync_replicas=1", ctx), "OK ")
+
+	const publish = "PUBLISH_EVENT topic=event-publish partition=0 acks=all producerId=importer event_id=order:7-paid key=order-7 event_type=paid schema_version=2 metadata=source message=payment applied"
+	for _, tc := range []struct {
+		command string
+		code    string
+	}{
+		{strings.Replace(publish, "event_id=order:7-paid", "event_id=bad/id", 1), "invalid_event_id"},
+		{strings.Replace(publish, " partition=0", "", 1), "invalid_partition"},
+		{strings.Replace(publish, "acks=all", "acks=1", 1), "invalid_acks"},
+		{strings.Replace(publish, "event_type=paid", "event_check=true event_type=paid", 1), "internal_command_unauthorized"},
+		{strings.Replace(publish, "acks=all", "acks=all seqNum=1", 1), "invalid_seq_num"},
+		{strings.Replace(publish, "PUBLISH_EVENT", "PUBLISH", 1), "event_id_requires_publish_event"},
+	} {
+		require.Contains(t, ch.HandleCommand(tc.command, ctx), tc.code)
+	}
+	var ack types.AckResponse
+	reply := ch.HandleCommand(publish, ctx)
+	require.NoError(t, json.Unmarshal([]byte(reply), &ack), reply)
+	require.Equal(t, "OK", ack.Status)
+	require.Equal(t, uint64(0), ack.LastOffset)
+	require.JSONEq(t, reply, ch.HandleCommand(publish, ctx))
+	require.Contains(t, ch.HandleCommand(strings.Replace(publish, "message=payment applied", "message=different", 1), ctx), "event_id_conflict")
+
+	producer, epoch := initTransactionSession(t, ch, ctx, "migration-txn")
+	prefix := fmt.Sprintf("transactional_id=migration-txn producerId=%s epoch=%s", producer, epoch)
+	require.Contains(t, ch.HandleCommand("BEGIN_TXN "+prefix, ctx), "OK ")
+	retry := "TXN_PUBLISH_EVENT " + prefix + " topic=event-publish partition=0 seqNum=1 event_id=order:7-paid key=order-7 event_type=paid schema_version=2 metadata=source message=payment applied"
+	for _, tc := range []struct {
+		command string
+		code    string
+	}{
+		{strings.Replace(retry, "event_id=order:7-paid", "event_id=bad/id", 1), "invalid_event_id"},
+		{strings.Replace(retry, " partition=0", "", 1), "invalid_partition"},
+		{strings.Replace(retry, "schema_version=2", "schema_version=bad", 1), "invalid_schema_version"},
+		{strings.Replace(retry, "metadata=source", "metadata=other", 1), "event_id_conflict"},
+		{strings.Replace(retry, "TXN_PUBLISH_EVENT", "TXN_PUBLISH", 1), "event_id_requires_publish_event"},
+	} {
+		require.Contains(t, ch.HandleCommand(tc.command, ctx), tc.code)
+	}
+	duplicate := ch.HandleCommand(retry, ctx)
+	require.Contains(t, duplicate, "appended=false duplicate=true")
+	require.Contains(t, duplicate, "offset=0")
+	require.Equal(t, duplicate, ch.HandleCommand(retry, ctx))
+	require.Contains(t, ch.HandleCommand(strings.Replace(retry, "message=payment applied", "message=different", 1), ctx), "transaction_publish_failed")
+	fresh := "TXN_PUBLISH_EVENT " + prefix + " topic=event-publish partition=0 seqNum=2 event_id=order:7-shipped key=order-7 message=shipped"
+	require.Contains(t, ch.HandleCommand(fresh, ctx), "appended=true")
+	require.Contains(t, ch.HandleCommand(strings.Replace(publish, "event_id=order:7-paid key=order-7 event_type=paid schema_version=2 metadata=source message=payment applied", "event_id=order:7-shipped key=order-7 message=shipped", 1), ctx), "event_id_pending")
+	require.Contains(t, ch.HandleCommand(fresh, ctx), "appended=true")
+	require.Contains(t, ch.HandleCommand("END_TXN "+prefix+" result=commit", ctx), "state=committed")
+	require.Equal(t, []string{"payment applied", "shipped"}, readCommittedPayloads(t, tm, "event-publish"))
+}
+
+func TestEventIDLookupRejectsAnAppendRace(t *testing.T) {
+	ch, tm, _, _ := newDiskBackedTransactionHandler(t)
+	ctx := NewClientContext("", 0)
+	require.Contains(t, ch.HandleCommand("CREATE topic=event-race partitions=1 min_in_sync_replicas=1", ctx), "OK ")
+	p, err := tm.GetTopic("event-race").GetPartition(0)
+	require.NoError(t, err)
+	event := types.Message{EventID: "event-1", Key: "key", Payload: "payload", ProducerID: "tx-producer"}
+	offset, response := ch.checkTransactionPublishEvent(t.Context(), "event-race", 0, event)
+	require.Nil(t, offset)
+	require.Empty(t, response)
+
+	// A different writer wins after the coordinator checked the ID. When the
+	// losing transaction already reserved a sequence, it must abort rather
+	// than silently continue with an unfilled sequence.
+	require.Contains(t, ch.HandleCommand("PUBLISH_EVENT topic=event-race partition=0 acks=all producerId=winner event_id=event-1 key=key message=payload", ctx), "last_offset")
+	event.TransactionalID = "loser"
+	result, response := resolvePublishEvent(t.Context(), p, &event, false)
+	require.Nil(t, result)
+	require.Equal(t, "ERROR: event_id_already_committed offset=0", response)
+	require.Equal(t, []string{"payload"}, readCommittedPayloads(t, tm, "event-race"))
+}
