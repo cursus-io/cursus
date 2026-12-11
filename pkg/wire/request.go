@@ -244,7 +244,7 @@ func RenderCommand(command Command, payload CommandPayload) (string, error) {
 				parts = append(parts, "metadata_b64="+base64.RawURLEncoding.EncodeToString([]byte(value)))
 				continue
 			}
-			if strings.IndexAny(value, " \t\r\n") >= 0 {
+			if strings.ContainsAny(value, " \t\r\n") {
 				return "", fmt.Errorf("invalid whitespace in event publish field %q", key)
 			}
 		}
