@@ -53,13 +53,22 @@ type SnapshotInspection struct {
 }
 
 type SnapshotStore struct {
-	mu          sync.RWMutex
-	file        *os.File
-	legacyFile  *os.File
-	index       map[string]*snapshotPointer
-	syncFileFn  func() error
-	writeOffset uint64
-	revision    uint64
+	mu               sync.RWMutex
+	file             *os.File
+	legacyFile       *os.File
+	index            map[string]*snapshotPointer
+	verified         map[string]snapshotPointer
+	verifiedInfo     os.FileInfo
+	verificationWork SnapshotVerificationWork
+	syncFileFn       func() error
+	writeOffset      uint64
+	revision         uint64
+}
+
+// SnapshotVerificationWork counts payload bytes decoded for retention proof.
+// Cache hits avoid rereading previously verified records after local appends.
+type SnapshotVerificationWork struct {
+	ReadPayloadBytes, DecodedRecords, CacheHits uint64
 }
 
 var syncSnapshotCreationDirectory = syncSnapshotDirectory
@@ -433,6 +442,12 @@ func encodeSnapshotRecord(key string, version uint64, payload string) ([]byte, e
 	return record, nil
 }
 func (s *SnapshotStore) writeRecordLocked(key string, version uint64, record []byte) error {
+	if s.verifiedInfo != nil {
+		current, err := s.file.Stat()
+		if err != nil || !sameSnapshotFileInfo(s.verifiedInfo, current) {
+			s.verified, s.verifiedInfo = nil, nil
+		}
+	}
 	entryOffset := s.writeOffset
 	recordBytes := uint64(len(record))
 	if recordBytes > ^uint64(0)-entryOffset {
@@ -447,15 +462,24 @@ func (s *SnapshotStore) writeRecordLocked(key string, version uint64, record []b
 		return fmt.Errorf("snapshot record exceeds file offset limit: %w", err)
 	}
 	if _, err := s.file.WriteAt(record, writeOffset); err != nil {
+		s.verified, s.verifiedInfo = nil, nil
 		return fmt.Errorf("snapshot store: write: %w", err)
 	}
 	if err := s.syncFile(); err != nil {
 		rollbackErr := s.file.Truncate(writeOffset)
+		s.verified, s.verifiedInfo = nil, nil
 		return errors.Join(fmt.Errorf("snapshot store: sync: %w", err), rollbackErr)
 	}
 	s.writeOffset = nextWriteOffset
 	s.index[key] = &snapshotPointer{fileOffset: entryOffset, version: version}
 	s.revision++
+	if s.verifiedInfo != nil {
+		if current, err := s.file.Stat(); err == nil {
+			s.verifiedInfo = current
+		} else {
+			s.verified, s.verifiedInfo = nil, nil
+		}
+	}
 	return nil
 }
 
@@ -496,21 +520,61 @@ func (s *SnapshotStore) List() ([]SnapshotRecord, error) {
 
 // VerifiedVersions reads every latest snapshot record before retention may use
 // it as evidence. A corrupt record cannot authorize deletion.
-func (s *SnapshotStore) VerifiedVersions() (map[string]uint64, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *SnapshotStore) VerifiedVersions() (map[string]uint64, os.FileInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, err := s.file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !sameSnapshotFileInfo(s.verifiedInfo, info) {
+		s.verified = nil
+	}
+	if s.verified == nil {
+		s.verified = make(map[string]snapshotPointer, len(s.index))
+	}
 	versions := make(map[string]uint64, len(s.index))
 	for key, ptr := range s.index {
+		if ptr.legacy {
+			return nil, nil, fmt.Errorf("legacy snapshot %q has no checksum for retention", key)
+		}
+		if ptr.version == 0 {
+			return nil, nil, fmt.Errorf("version-zero snapshot %q cannot seed retained history", key)
+		}
+		if prior, ok := s.verified[key]; ok && prior == *ptr && sameSnapshotFileInfo(s.verifiedInfo, info) {
+			s.verificationWork.CacheHits++
+			versions[key] = ptr.version
+			continue
+		}
 		snapshot, err := s.readAt(ptr)
 		if err != nil {
-			return nil, fmt.Errorf("verify snapshot %q: %w", key, err)
+			return nil, nil, fmt.Errorf("verify snapshot %q: %w", key, err)
 		}
 		if snapshot == nil || snapshot.Version != ptr.version {
-			return nil, fmt.Errorf("snapshot version mismatch for %q", key)
+			return nil, nil, fmt.Errorf("snapshot version mismatch for %q", key)
 		}
+		s.verificationWork.DecodedRecords++
+		s.verificationWork.ReadPayloadBytes += uint64(len(snapshot.Payload))
+		s.verified[key] = *ptr
 		versions[key] = snapshot.Version
 	}
-	return versions, nil
+	after, err := s.file.Stat()
+	if err != nil || !sameSnapshotFileInfo(info, after) {
+		s.verified, s.verifiedInfo = nil, nil
+		return nil, nil, fmt.Errorf("snapshot file changed during verification")
+	}
+	s.verifiedInfo = after
+	return versions, after, nil
+}
+
+func (s *SnapshotStore) VerificationWorkSnapshot() SnapshotVerificationWork {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.verificationWork
+}
+
+func sameSnapshotFileInfo(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // ListPage returns a deterministic bounded page. afterKey is exclusive; a

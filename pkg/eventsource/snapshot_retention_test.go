@@ -124,3 +124,41 @@ func TestSnapshotRetentionHoldsHistoryAfterSnapshotCorruption(t *testing.T) {
 	require.FileExists(t, storage.GetSegmentPath(0))
 	require.Equal(t, uint64(0), storage.GetFirstOffset())
 }
+
+func TestSnapshotRetentionRejectsUncheckedSnapshotFormats(t *testing.T) {
+	store, err := NewSnapshotStore(t.TempDir(), 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	require.NoError(t, store.Save("empty", 0, "initial"))
+	_, _, err = store.VerifiedVersions()
+	require.ErrorContains(t, err, "version-zero snapshot")
+
+	legacyDir := t.TempDir()
+	record, err := encodeSnapshotRecord("legacy", 1, "state")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(legacyDir, "partition_0_snapshots.dat"), record[:len(record)-4], 0o600))
+	legacyStore, err := NewSnapshotStore(legacyDir, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, legacyStore.Close()) }()
+	_, _, err = legacyStore.VerifiedVersions()
+	require.ErrorContains(t, err, "legacy snapshot")
+}
+
+func TestSnapshotRetentionVerificationReadsOnlyNewRecords(t *testing.T) {
+	store, err := NewSnapshotStore(t.TempDir(), 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	require.NoError(t, store.Save("a", 1, "aaa"))
+	require.NoError(t, store.Save("b", 1, "bbbb"))
+	versions, _, err := store.VerifiedVersions()
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"a": 1, "b": 1}, versions)
+	require.Equal(t, SnapshotVerificationWork{ReadPayloadBytes: 7, DecodedRecords: 2}, store.VerificationWorkSnapshot())
+
+	_, _, err = store.VerifiedVersions()
+	require.NoError(t, err)
+	require.NoError(t, store.Save("c", 1, "cc"))
+	_, _, err = store.VerifiedVersions()
+	require.NoError(t, err)
+	require.Equal(t, SnapshotVerificationWork{ReadPayloadBytes: 9, DecodedRecords: 3, CacheHits: 4}, store.VerificationWorkSnapshot())
+}

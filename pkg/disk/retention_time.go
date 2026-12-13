@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/metrics"
@@ -33,20 +34,56 @@ func (d *DiskHandler) SetSnapshotRetentionMode(mode string) {
 	if d.snapshotRetentionMode != mode {
 		d.snapshotRetentionMode = mode
 		d.snapshotVersions = nil
+		d.snapshotGeneration = ContentGeneration{}
+		d.snapshotFileInfo = nil
 		d.retentionTimes = nil
 	}
 }
 
 // SetSnapshotVersions publishes a detached catalog after SnapshotStore has
 // validated its on-disk checksums. An absent key never authorizes deletion.
-func (d *DiskHandler) SetSnapshotVersions(versions map[string]uint64) {
+func (d *DiskHandler) SetSnapshotVersions(versions map[string]uint64, generation ContentGeneration, verifiedInfo os.FileInfo) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if len(versions) > 0 && generation != d.contentGenerationLocked() {
+		d.snapshotVersions = nil
+		d.snapshotGeneration = ContentGeneration{}
+		d.snapshotFileInfo = nil
+		d.retentionTimes = nil
+		return ErrStaleContentGeneration
+	}
+	var snapshotInfo os.FileInfo
+	if len(versions) > 0 {
+		path := d.snapshotRetentionFilePath()
+		var err error
+		snapshotInfo, err = os.Stat(path)
+		if err != nil || !snapshotInfo.Mode().IsRegular() || !sameRetentionFileInfo(verifiedInfo, snapshotInfo) {
+			d.snapshotVersions = nil
+			d.snapshotGeneration = ContentGeneration{}
+			d.snapshotFileInfo = nil
+			d.retentionTimes = nil
+			if err != nil {
+				return fmt.Errorf("snapshot retention file unavailable: %w", err)
+			}
+			return fmt.Errorf("snapshot retention file changed since verification or is not regular")
+		}
+	}
 	d.snapshotVersions = make(map[string]uint64, len(versions))
 	for key, version := range versions {
 		d.snapshotVersions[key] = version
 	}
+	d.snapshotGeneration = generation
+	d.snapshotFileInfo = snapshotInfo
 	d.retentionTimes = nil
+	return nil
+}
+
+func (d *DiskHandler) snapshotRetentionFilePath() string {
+	return filepath.Join(d.BaseName, fmt.Sprintf("partition_%d_snapshots_v2.dat", d.partitionID))
+}
+
+func sameRetentionFileInfo(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 func (d *DiskHandler) RetentionTimeWorkSnapshot() RetentionTimeWork {

@@ -32,6 +32,8 @@ type DiskHandler struct {
 	retentionClock        func() time.Time              // immutable after construction
 	snapshotRetentionMode string
 	snapshotVersions      map[string]uint64 // mu; locally validated snapshots
+	snapshotGeneration    ContentGeneration // mu; invalidated by prefix rewrites
+	snapshotFileInfo      os.FileInfo       // mu; changed files revoke cached proof
 	retentionGuardMu      sync.RWMutex
 	retentionGuard        func() (uint64, func(), error)
 	BaseName              string

@@ -69,6 +69,17 @@ func NewHandler(tm *topic.TopicManager) *Handler {
 		snapshots:   make(map[string]*SnapshotStore),
 	}
 	if tm != nil {
+		tm.SetSnapshotRetentionHook(func(name string) {
+			h.mu.RLock()
+			closed := h.closed
+			h.mu.RUnlock()
+			if closed {
+				return
+			}
+			if err := h.RefreshSnapshotRetention(name); err != nil {
+				util.Warn("Snapshot retention disabled after topic materialization: %v", err)
+			}
+		})
 		for _, definition := range tm.ExportDefinitions() {
 			if definition.Policy.EffectiveSnapshotRetention() == "state" {
 				if err := h.RefreshSnapshotRetention(definition.Name); err != nil {
@@ -1039,7 +1050,7 @@ func (h *Handler) SaveSnapshot(cmd string, afterSave func(result SnapshotResult)
 		return nil, "ERROR: " + err.Error()
 	}
 
-	if err := h.RefreshSnapshotRetention(topicName); err != nil {
+	if err := h.RefreshSnapshotRetentionPartition(topicName, partitionID); err != nil {
 		util.Warn("Snapshot retention disabled until catalog refresh: %v", err)
 	}
 	return &result, ""
@@ -1047,6 +1058,16 @@ func (h *Handler) SaveSnapshot(cmd string, afterSave func(result SnapshotResult)
 }
 
 func (h *Handler) SaveSnapshotReplica(result SnapshotResult) string {
+	return h.saveSnapshotReplica(result, true)
+}
+
+// SaveSnapshotReplicaForCatchup defers retention certification until the whole
+// catalog page sequence has been installed.
+func (h *Handler) SaveSnapshotReplicaForCatchup(result SnapshotResult) string {
+	return h.saveSnapshotReplica(result, false)
+}
+
+func (h *Handler) saveSnapshotReplica(result SnapshotResult, refresh bool) string {
 	t := h.tm.GetTopic(result.Topic)
 	if t == nil {
 		return "ERROR: topic_not_found"
@@ -1067,8 +1088,10 @@ func (h *Handler) SaveSnapshotReplica(result SnapshotResult) string {
 	if err != nil {
 		return "ERROR: snapshot_save_failed reason=" + strconv.Quote(err.Error())
 	}
-	if err := h.RefreshSnapshotRetention(result.Topic); err != nil {
-		util.Warn("Snapshot retention disabled until catalog refresh: %v", err)
+	if refresh {
+		if err := h.RefreshSnapshotRetentionPartition(result.Topic, result.Partition); err != nil {
+			util.Warn("Snapshot retention disabled until catalog refresh: %v", err)
+		}
 	}
 	return ""
 }
