@@ -38,3 +38,20 @@ func TestCreateRejectsCompactionForEventSourcingAndAllowsDistributedMode(t *test
 	response = handler.HandleCommand("CREATE topic=distributed partitions=1 cleanup_policy=compact", NewClientContext("", 0))
 	require.True(t, strings.HasPrefix(response, "OK "), response)
 }
+
+func TestCreateSnapshotRetentionIsTopicScopedAndExcludesReplayHistory(t *testing.T) {
+	handler, manager := newTestHandler(t)
+	ctx := NewClientContext("", 0)
+	response := handler.HandleCommand("CREATE topic=events partitions=1 event_sourcing=true snapshot_retention=state retention_bytes=1024", ctx)
+	require.True(t, strings.HasPrefix(response, "OK "), response)
+	require.Contains(t, response, "snapshot_retention=state")
+	require.Equal(t, "state", manager.GetTopic("events").Policy.EffectiveSnapshotRetention())
+	require.Contains(t, handler.HandleCommand("METADATA topic=events", ctx), "snapshot_retention=state")
+
+	response = handler.HandleCommand("CREATE topic=replays partitions=1 event_sourcing=true aggregate_replay=true", ctx)
+	require.True(t, strings.HasPrefix(response, "OK "), response)
+	require.Contains(t, response, "snapshot_retention=off")
+	response = handler.HandleCommand("CREATE topic=replays snapshot_retention=state", ctx)
+	require.Contains(t, response, "snapshot_retention=state cannot preserve aggregate_replay history")
+	require.Equal(t, "off", manager.GetTopic("replays").Policy.EffectiveSnapshotRetention())
+}

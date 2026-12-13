@@ -170,6 +170,8 @@ func (h *Handler) rebuildSnapshotIndex(ctx context.Context, name string, partiti
 		}
 	}
 	observed := make(map[string]uint64)
+	topicRef := h.tm.GetTopic(name)
+	snapshotRetention := topicRef != nil && topicRef.PolicySnapshot().EffectiveSnapshotRetention() == "state"
 	for offset := cut.FirstOffset(); offset < cut.LastStableOffset(); {
 		var messages []types.Message
 		var next uint64
@@ -186,6 +188,14 @@ func (h *Handler) rebuildSnapshotIndex(ctx context.Context, name string, partiti
 		for _, m := range messages {
 			if m.Key == "" || m.AggregateVersion == 0 {
 				continue
+			}
+			if snapshotRetention && observed[m.Key] == 0 {
+				idx.mu.RLock()
+				seed := idx.seeds[m.Key]
+				idx.mu.RUnlock()
+				if m.AggregateVersion <= seed {
+					continue
+				}
 			}
 			previous, seen := observed[m.Key]
 			if !seen {
@@ -211,7 +221,7 @@ func (h *Handler) rebuildSnapshotIndex(ctx context.Context, name string, partiti
 		}
 	}
 	for key, first := range retainedFirst {
-		if seed := idx.seeds[key]; seed >= first && observed[key] < seed {
+		if seed := idx.seeds[key]; !snapshotRetention && seed >= first && observed[key] < seed {
 			err = fmt.Errorf("retained transaction visibility disagrees with snapshot checkpoint key=%s", key)
 			break
 		}

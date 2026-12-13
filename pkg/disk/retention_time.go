@@ -25,6 +25,30 @@ type RetentionTimeWork struct {
 	UnknownSegments, InvalidSegments        uint64
 }
 
+// SetSnapshotRetentionMode only changes which locally certified snapshots may
+// justify reclaiming event history. The default remains fail-closed.
+func (d *DiskHandler) SetSnapshotRetentionMode(mode string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.snapshotRetentionMode != mode {
+		d.snapshotRetentionMode = mode
+		d.snapshotVersions = nil
+		d.retentionTimes = nil
+	}
+}
+
+// SetSnapshotVersions publishes a detached catalog after SnapshotStore has
+// validated its on-disk checksums. An absent key never authorizes deletion.
+func (d *DiskHandler) SetSnapshotVersions(versions map[string]uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.snapshotVersions = make(map[string]uint64, len(versions))
+	for key, version := range versions {
+		d.snapshotVersions[key] = version
+	}
+	d.retentionTimes = nil
+}
+
 func (d *DiskHandler) RetentionTimeWorkSnapshot() RetentionTimeWork {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -73,7 +97,10 @@ func (d *DiskHandler) segmentTimeLocked(path string, info os.FileInfo) segmentTi
 		// Event histories require a snapshot-aware deletion proof. Until one is
 		// supplied, neither age nor disk pressure can destroy their history.
 		if frame.message.EventType != "" || frame.message.AggregateVersion != 0 || frame.message.EventID != "" {
-			result.protected = true
+			if d.snapshotRetentionMode != "state" || frame.message.Key == "" ||
+				frame.message.AggregateVersion == 0 || d.snapshotVersions[frame.message.Key] < frame.message.AggregateVersion {
+				result.protected = true
+			}
 		}
 		if frame.message.AppendTimeMS > result.maxMS {
 			result.maxMS = frame.message.AppendTimeMS

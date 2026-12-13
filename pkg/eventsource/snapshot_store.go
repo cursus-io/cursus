@@ -494,6 +494,25 @@ func (s *SnapshotStore) List() ([]SnapshotRecord, error) {
 	return s.ListPage("", 0)
 }
 
+// VerifiedVersions reads every latest snapshot record before retention may use
+// it as evidence. A corrupt record cannot authorize deletion.
+func (s *SnapshotStore) VerifiedVersions() (map[string]uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	versions := make(map[string]uint64, len(s.index))
+	for key, ptr := range s.index {
+		snapshot, err := s.readAt(ptr)
+		if err != nil {
+			return nil, fmt.Errorf("verify snapshot %q: %w", key, err)
+		}
+		if snapshot == nil || snapshot.Version != ptr.version {
+			return nil, fmt.Errorf("snapshot version mismatch for %q", key)
+		}
+		versions[key] = snapshot.Version
+	}
+	return versions, nil
+}
+
 // ListPage returns a deterministic bounded page. afterKey is exclusive; a
 // non-positive limit returns the complete catalog for compatibility.
 func (s *SnapshotStore) ListPage(afterKey string, limit int) ([]SnapshotRecord, error) {

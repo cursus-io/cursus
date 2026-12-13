@@ -165,6 +165,32 @@ func TestDurableRetentionLegacyFutureAndProtection(t *testing.T) {
 	}
 }
 
+func TestSnapshotRetentionRequiresEveryAggregateInClosedSegment(t *testing.T) {
+	d, cfg := bootstrapTestHandler(t, 1)
+	now := time.Unix(1700000000, 0)
+	old := now.Add(-2 * time.Hour).UnixMilli()
+	records := []types.DiskMessage{
+		{Topic: "orders", Partition: 1, Offset: 0, Key: "a", EventType: "changed", AggregateVersion: 1, AppendTimeMS: old},
+		{Topic: "orders", Partition: 1, Offset: 1, Key: "b", EventType: "changed", AggregateVersion: 1, AppendTimeMS: old},
+	}
+	require.NoError(t, d.WriteBatchSync(records))
+	require.NoError(t, d.RollSegmentAt(2))
+	setRetentionTestClock(d, now)
+	d.SetRetentionPolicy(-1, 1)
+	d.SetSnapshotRetentionMode("state")
+	d.SetSnapshotVersions(map[string]uint64{"a": 1})
+	d.EnforceRetention(cfg)
+	require.FileExists(t, d.GetSegmentPath(0))
+	d.SetSnapshotRetentionMode("off")
+	d.SetSnapshotRetentionMode("state")
+	d.SetSnapshotVersions(map[string]uint64{"b": 1})
+	d.EnforceRetention(cfg)
+	require.FileExists(t, d.GetSegmentPath(0))
+	d.SetSnapshotVersions(map[string]uint64{"a": 1, "b": 1})
+	d.EnforceRetention(cfg)
+	require.NoFileExists(t, d.GetSegmentPath(0))
+}
+
 func TestDurableRetentionRestartAndCorruptEvidence(t *testing.T) {
 	d, cfg := bootstrapTestHandler(t, 1)
 	now := time.Unix(1700000000, 0)
