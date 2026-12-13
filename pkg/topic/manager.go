@@ -35,22 +35,23 @@ type StreamManager interface {
 }
 
 type TopicManager struct {
-	retentionTimeGate  func() bool
-	topics             map[string]*Topic
-	deleting           map[string]bool
-	pendingTruncations map[string]Definition
-	stopCh             chan struct{}
-	hp                 HandlerProvider
-	stopOnce           sync.Once
-	mu                 sync.RWMutex
-	cfg                *config.Config
-	StreamManager      StreamManager
-	coordinator        *coordinator.Coordinator
-	txnResolver        TransactionDecisionResolver
-	metadataStore      *topicMetadataStore
-	deleteHook         func(string) error
-	truncatePhase      func(string) // test-only process-crash observer; installed before use
-	compactionGate     func(topic string, partition int) (bool, string)
+	retentionTimeGate     func() bool
+	topics                map[string]*Topic
+	deleting              map[string]bool
+	pendingTruncations    map[string]Definition
+	stopCh                chan struct{}
+	hp                    HandlerProvider
+	stopOnce              sync.Once
+	mu                    sync.RWMutex
+	cfg                   *config.Config
+	StreamManager         StreamManager
+	coordinator           *coordinator.Coordinator
+	txnResolver           TransactionDecisionResolver
+	metadataStore         *topicMetadataStore
+	deleteHook            func(string) error
+	truncatePhase         func(string) // test-only process-crash observer; installed before use
+	compactionGate        func(topic string, partition int) (bool, string)
+	snapshotRetentionHook func(string)
 
 	metadataLoadFailure             string
 	metadataRestoredTopicCount      int
@@ -274,7 +275,13 @@ func (tm *TopicManager) ApplyDefinition(raw Definition) error {
 	}
 
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
+	var refreshHook func(string)
+	defer func() {
+		tm.mu.Unlock()
+		if refreshHook != nil {
+			go refreshHook(definition.Name)
+		}
+	}()
 	if tm.deleting[definition.Name] {
 		return fmt.Errorf("topic %q is being deleted", definition.Name)
 	}
@@ -295,6 +302,9 @@ func (tm *TopicManager) ApplyDefinition(raw Definition) error {
 		if err := existing.applyFullDefinition(definition, tm.hp, tm.persistDefinitionLocked); err != nil {
 			return fmt.Errorf("update topic '%s': %w", definition.Name, err)
 		}
+		if current.Policy.EffectiveSnapshotRetention() != "state" && definition.Policy.EffectiveSnapshotRetention() == "state" {
+			refreshHook = tm.snapshotRetentionHook
+		}
 		return nil
 	}
 	if err := tm.rejectOrphanedStorageLocked(definition.Name); err != nil {
@@ -312,6 +322,9 @@ func (tm *TopicManager) ApplyDefinition(raw Definition) error {
 		return err
 	}
 	tm.topics[definition.Name] = created
+	if definition.Policy.EffectiveSnapshotRetention() == "state" {
+		refreshHook = tm.snapshotRetentionHook
+	}
 	return nil
 }
 

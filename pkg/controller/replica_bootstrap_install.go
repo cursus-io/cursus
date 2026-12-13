@@ -244,6 +244,13 @@ func (r *replicaBootstrapRecovery) install(ctx context.Context, p *topic.Partiti
 		return err
 	}
 	defer releaseWork()
+	defer func() {
+		if result == nil && eventSourcing {
+			if err := ch.ESHandler.RefreshSnapshotRetentionPartition(manifest.Fence.Topic, manifest.Fence.Partition); err != nil {
+				util.Warn("Snapshot retention disabled after replica bootstrap: %v", err)
+			}
+		}
+	}()
 	releaseLifecycle, err := ch.topicLifecycleGates.acquire(ctx, manifest.Fence.Topic, false)
 	if err != nil {
 		return err
@@ -256,6 +263,9 @@ func (r *replicaBootstrapRecovery) install(ctx context.Context, p *topic.Partiti
 	defer writeLock.Unlock()
 	return r.state.WithReplicaBootstrapInstallFence(ctx, func() error {
 		if err := validate(p.BootstrapPending()); err != nil {
+			return err
+		}
+		if err := p.PublishSnapshotVersions(nil, disk.ContentGeneration{}, nil); err != nil {
 			return err
 		}
 		session, err := p.BeginBootstrapSession()

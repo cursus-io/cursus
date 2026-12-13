@@ -15,6 +15,24 @@ func TestMergeDefinitionPatchAggregateReplayEnablesPrerequisites(t *testing.T) {
 	require.True(t, definition.Idempotent)
 }
 
+func TestSnapshotRetentionRequiresEventSourcingAndReplayProfile(t *testing.T) {
+	state := "state"
+	_, err := MergeDefinitionPatch(DefaultDefinition("orders", nil), DefinitionPatch{SnapshotRetention: &state}, false)
+	require.ErrorContains(t, err, "snapshot_retention requires event_sourcing")
+
+	definition := DefaultDefinition("orders", nil)
+	definition.EventSourcing = true
+	definition, err = MergeDefinitionPatch(definition, DefinitionPatch{SnapshotRetention: &state}, false)
+	require.NoError(t, err)
+	require.Equal(t, state, definition.Policy.SnapshotRetention)
+
+	aggregate := DefaultDefinition("matches", nil)
+	aggregate.EventSourcing = true
+	aggregate.Policy.AggregateReplay = true
+	_, err = MergeDefinitionPatch(aggregate, DefinitionPatch{SnapshotRetention: &state}, false)
+	require.ErrorContains(t, err, "cannot preserve aggregate_replay history")
+}
+
 func TestMergeDefinitionPatchTreatsNilAndEmptyACLAsEquivalent(t *testing.T) {
 	current := DefaultDefinition("orders", nil)
 	emptyACL := []string{}

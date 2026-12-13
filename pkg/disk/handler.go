@@ -25,22 +25,26 @@ import (
 const MaxMessageSize = util.MaxMessageSize
 
 type DiskHandler struct {
-	retentionClockAnchor time.Time
-	retentionTimeEnabled bool
-	retentionTimes       map[string]segmentTimeSummary // mu; derived, never authoritative
-	retentionTimeWork    RetentionTimeWork             // mu
-	retentionClock       func() time.Time              // immutable after construction
-	retentionGuardMu     sync.RWMutex
-	retentionGuard       func() (uint64, func(), error)
-	BaseName             string
-	SegmentSize          uint64
-	IndexSize            uint64
-	CurrentOffset        uint64
-	AbsoluteOffset       uint64
-	CurrentSegment       uint64
-	segments             []uint64
-	topicName            string
-	partitionID          int
+	retentionClockAnchor  time.Time
+	retentionTimeEnabled  bool
+	retentionTimes        map[string]segmentTimeSummary // mu; derived, never authoritative
+	retentionTimeWork     RetentionTimeWork             // mu
+	retentionClock        func() time.Time              // immutable after construction
+	snapshotRetentionMode string
+	snapshotVersions      map[string]uint64 // mu; locally validated snapshots
+	snapshotGeneration    ContentGeneration // mu; invalidated by prefix rewrites
+	snapshotFileInfo      os.FileInfo       // mu; changed files revoke cached proof
+	retentionGuardMu      sync.RWMutex
+	retentionGuard        func() (uint64, func(), error)
+	BaseName              string
+	SegmentSize           uint64
+	IndexSize             uint64
+	CurrentOffset         uint64
+	AbsoluteOffset        uint64
+	CurrentSegment        uint64
+	segments              []uint64
+	topicName             string
+	partitionID           int
 	// Protected by mu. Unlike allocated AbsoluteOffset or regressing
 	// FlushedOffset, writtenTail remembers every successfully written offset.
 	writtenTail     uint64

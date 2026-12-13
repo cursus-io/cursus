@@ -321,12 +321,15 @@ func (ch *CommandHandler) handleCatchupSnapshots(ctx context.Context, cmd string
 				if errResp := ch.validateEventSnapshotLifecycle(snap); errResp != "" {
 					return errResp
 				}
-				if errResp := ch.ESHandler.SaveSnapshotReplica(snap); errResp != "" {
+				if errResp := ch.ESHandler.SaveSnapshotReplicaForCatchup(snap); errResp != "" {
 					return errResp
 				}
 				applied++
 			}
 			if page.Done {
+				if err := ch.ESHandler.RefreshSnapshotRetentionPartition(topicName, partition); err != nil {
+					util.Warn("Snapshot retention disabled after snapshot catch-up: %v", err)
+				}
 				return fmt.Sprintf("OK snapshots=%d", applied)
 			}
 			if len(page.Snapshots) == 0 {

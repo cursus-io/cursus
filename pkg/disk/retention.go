@@ -191,6 +191,21 @@ func (d *DiskHandler) EnforceRetention(cfg *config.Config) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if len(d.snapshotVersions) > 0 && d.snapshotGeneration != d.contentGenerationLocked() {
+		d.snapshotVersions = nil
+		d.snapshotGeneration = ContentGeneration{}
+		d.snapshotFileInfo = nil
+		d.retentionTimes = nil
+	}
+	if len(d.snapshotVersions) > 0 {
+		info, err := os.Stat(d.snapshotRetentionFilePath())
+		if err != nil || !sameRetentionFileInfo(d.snapshotFileInfo, info) {
+			d.snapshotVersions = nil
+			d.snapshotGeneration = ContentGeneration{}
+			d.snapshotFileInfo = nil
+			d.retentionTimes = nil
+		}
+	}
 
 	if atomic.LoadInt32(&d.activeReaders) > 0 {
 		return
@@ -253,6 +268,9 @@ func (d *DiskHandler) EnforceRetention(cfg *config.Config) {
 			// Prefix deletion preserves evidence for untouched remaining segments.
 			summaries := d.retentionTimes
 			if err := d.markAsDeletedLocked(meta.path); err == nil {
+				if len(d.snapshotVersions) > 0 {
+					d.snapshotGeneration = d.contentGenerationLocked()
+				}
 				delete(summaries, meta.path)
 				d.retentionTimes = summaries
 				totalSize -= fileSize

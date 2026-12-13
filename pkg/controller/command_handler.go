@@ -124,7 +124,12 @@ func (ch *CommandHandler) handleCreate(cmd string, ctx ...*ClientContext) string
 		}
 	}
 	definition := t.Definition()
-	return formatTopicDefinitionResponse(definition) + " " + ch.topicMinISRMetadata(definition.Policy) + fmt.Sprintf(" aggregate_replay=%t instance_id=%s", definition.Policy.AggregateReplay, definition.InstanceID)
+	if ch.ESHandler != nil && definition.Policy.EffectiveSnapshotRetention() == "state" {
+		if err := ch.ESHandler.RefreshSnapshotRetention(topicName); err != nil {
+			util.Warn("Snapshot retention disabled until catalog refresh: %v", err)
+		}
+	}
+	return formatTopicDefinitionResponse(definition) + " " + ch.topicMinISRMetadata(definition.Policy) + fmt.Sprintf(" aggregate_replay=%t instance_id=%s snapshot_retention=%s", definition.Policy.AggregateReplay, definition.InstanceID, definition.Policy.EffectiveSnapshotRetention())
 }
 
 // handleDelete processes DELETE command
