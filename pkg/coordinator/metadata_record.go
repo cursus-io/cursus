@@ -831,6 +831,12 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 			}
 			next = earliest
 		}
+		if partition < len(c.checkpointStartOffsets) {
+			if next > c.checkpointStartOffsets[partition] {
+				return status, fmt.Errorf("consumer checkpoint cut %d precedes internal metadata partition %d start %d", c.checkpointStartOffsets[partition], partition, next)
+			}
+			next = c.checkpointStartOffsets[partition]
+		}
 		for {
 			messages, err := reader.ReadTopicPartition(c.offsetTopic, partition, next, batchSize)
 			if err != nil {
@@ -1008,7 +1014,7 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 	// of an empty (or legacy-only) offsets topic must not erase that restored
 	// state. A same-or-newer versioned registration/tombstone or an explicitly
 	// selected migration is authoritative and bypasses this compatibility path.
-	if !c.migrationAuthoritative {
+	if !c.migrationAuthoritative && c.checkpointStartOffsets == nil {
 		for groupName, offsetsByTopic := range legacy {
 			if authoritativeEpochs[groupName] != 0 {
 				continue

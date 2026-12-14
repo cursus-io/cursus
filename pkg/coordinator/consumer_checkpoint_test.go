@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -95,6 +96,39 @@ func TestConsumerCheckpointLaterLifecycle(t *testing.T) {
 	}
 }
 
+func TestConsumerCheckpointKeepsLifecycleOnlySuffix(t *testing.T) {
+	c := newAuthorityTestCoordinator(t)
+	baseline := map[string]*GroupStateSnapshot{"workers": {
+		TopicName: "events", RegistrationEpoch: 1, Generation: 1, Partitions: []int{0},
+		Offsets: map[string]map[int]uint64{"events": {0: 40}}, OffsetRevisions: map[string]uint64{"events": 2},
+		LastActivity: time.Unix(1, 0).UTC(),
+	}}
+	checkpoint := &ConsumerRecoveryEnvelope{
+		Version: ConsumerRecoveryCheckpointVersion, KnownComplete: true,
+		RaftCompatibilityKnown: true, SourcePartitionsKnown: true,
+		RaftCompatibilityState: baseline, SourcePartitions: map[string][]int{"workers": {0}},
+		ReplayStartOffsets: []uint64{3, 0, 0, 0},
+	}
+	require.NoError(t, c.ImportStateWithRecovery(baseline, checkpoint))
+	acquireReplay(t, c)
+	r := strictReader(c)
+	lifecycle := ConsumerMetadataRecord{
+		Version: ConsumerMetadataRecordVersionLifecycle, Type: ConsumerMetadataRecordLifecycleSnapshot,
+		Group: "workers", Epoch: 1, Revision: 2,
+		Lifecycle: &GroupLifecycleSnapshot{
+			TopicName: "events", Generation: 2, Partitions: []int{0},
+			Members: []GroupLifecycleMember{{ID: "joined", Assignments: []int{0}}},
+		},
+	}
+	r.messages[0] = []types.Message{encodedMetadataMessage(t, lifecycle, 3)}
+	prepared, err := c.PrepareFullConsumerMetadataReplay(r)
+	require.NoError(t, err)
+	recovered := prepared.scratch.ExportState()["workers"]
+	require.Equal(t, 2, recovered.Generation)
+	require.Contains(t, recovered.Members, "joined")
+	require.Equal(t, uint64(40), recovered.Offsets["events"][0])
+}
+
 func TestPrepareLegacyRecoveryCheckpointRequiresMatchingCompleteReplay(t *testing.T) {
 	for _, mismatch := range []bool{false, true} {
 		t.Run(map[bool]string{false: "matching", true: "mismatch"}[mismatch], func(t *testing.T) {
@@ -129,6 +163,31 @@ func TestPrepareLegacyRecoveryCheckpointRequiresMatchingCompleteReplay(t *testin
 	}
 }
 
+func TestPrepareLegacyRecoveryCheckpointReconcilesRaftRegistration(t *testing.T) {
+	seed := newAuthorityTestCoordinator(t)
+	require.NoError(t, seed.ImportStateWithRecovery(nil, nil))
+	acquireReplay(t, seed)
+	r := &certifiedLegacyReader{strictReplayReader: strictReader(seed), validate: func() error { return nil }}
+	r.messages[0] = []types.Message{
+		encodedMetadataMessage(t, replayOffset("workers", 1, 1, 10), 0),
+		encodedMetadataMessage(t, replayOffset("workers", 1, 2, 40), 1),
+	}
+	prepared, err := seed.PrepareFencedLegacyConsumerMetadataReplay(r)
+	require.NoError(t, err)
+	snapshot := prepared.scratch.ExportState()
+	require.True(t, snapshot["workers"].RegistrationInferred)
+	snapshot["workers"].RegistrationInferred = false
+	snapshot["workers"].LastActivity = time.Unix(1, 0).UTC()
+
+	c := newAuthorityTestCoordinator(t)
+	require.NoError(t, c.ImportStateWithRecovery(snapshot, nil))
+	acquireReplay(t, c)
+	checkpoint, err := c.PrepareLegacyRecoveryCheckpoint(r)
+	require.NoError(t, err)
+	require.False(t, checkpoint.RaftCompatibilityState["workers"].RegistrationInferred)
+	require.Equal(t, uint64(40), checkpoint.RaftCompatibilityState["workers"].Offsets["events"][0])
+}
+
 func TestConsumerCheckpointHistoryCompactionRetainsRecovery(t *testing.T) {
 	c, reader := newIndexFixture(t, 100)
 	all := reader.messages[0]
@@ -139,6 +198,9 @@ func TestConsumerCheckpointHistoryCompactionRetainsRecovery(t *testing.T) {
 	baseline["g"].LastActivity = time.Unix(1, 0).UTC()
 	baseline["g"].RegistrationInferred = false
 	reader.messages[0] = all
+	legacy, err := json.Marshal(OffsetCommitMessage{Group: "g", Topic: "events", Partition: 0, Offset: 10})
+	require.NoError(t, err)
+	reader.messages[0][10] = types.Message{Offset: 10, Key: "legacy-g-events", Payload: string(legacy)}
 	checkpoint := &ConsumerRecoveryEnvelope{
 		Version: ConsumerRecoveryCheckpointVersion, KnownComplete: true,
 		RaftCompatibilityKnown: true, SourcePartitionsKnown: true,
@@ -153,6 +215,7 @@ func TestConsumerCheckpointHistoryCompactionRetainsRecovery(t *testing.T) {
 	plan, err := work.Prepare(reader, 0, 0, 101)
 	require.NoError(t, err)
 	require.NotEmpty(t, plan.RemovedRecords())
+	require.Contains(t, plan.RemovedRecords(), reader.messages[0][10], "certified pre-cut legacy offsets must be removable")
 	require.Less(t, plan.RemovedRecords()[0].Offset, uint64(51), "checkpoint must make the pre-cut history removable")
 	applyHistoryPlanToFixture(reader, plan)
 	acquireReplay(t, restored)

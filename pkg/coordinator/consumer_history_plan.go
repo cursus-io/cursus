@@ -144,7 +144,11 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 				continue
 			}
 			record, versioned, err := decodeConsumerMetadataRecord(m.Payload)
-			if err != nil || !versioned || indexTransaction(m) || record.Type == ConsumerMetadataRecordTransactionalOffsetSnapshot || m.Key != consumerMetadataRecordKey(record) {
+			legacyPrefix := !versioned && prefixScan && p < len(c.checkpointStartOffsets) && m.Offset < c.checkpointStartOffsets[p]
+			if legacyPrefix && err == nil {
+				_, _, _, err = parseOffsetLogPayload(m.Payload)
+			}
+			if err != nil || !versioned && !legacyPrefix || indexTransaction(m) || versioned && (record.Type == ConsumerMetadataRecordTransactionalOffsetSnapshot || m.Key != consumerMetadataRecordKey(record)) {
 				return nil, fmt.Errorf("consumer history requires nontransactional versioned metadata at %d:%d", p, m.Offset)
 			}
 			if err := json.NewEncoder(digests[p]).Encode(m); err != nil {
