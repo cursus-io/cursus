@@ -384,6 +384,7 @@ func (c *Coordinator) prepareConsumerMetadataReplayIndexed(reader ConsumerMetada
 	c.mu.RUnlock()
 	c.provenanceMu.Lock()
 	known := c.raftCompatibilityKnown && c.metadataSourcesKnown && c.raftCompatibility != nil
+	checkpoint := append([]uint64(nil), c.checkpointStartOffsets...)
 	for _, partitions := range c.metadataSources {
 		for p := range partitions {
 			if p >= minimumCount {
@@ -403,11 +404,18 @@ func (c *Coordinator) prepareConsumerMetadataReplayIndexed(reader ConsumerMetada
 		state = c.raftCompatibility.ExportState()
 	}
 	c.authorityMu.Unlock()
-	if err := validateCompatibilityState(state); err != nil {
+	validateState := validateCompatibilityState
+	if len(checkpoint) != 0 {
+		validateState = ValidateImportState
+	}
+	if err := validateState(state); err != nil {
 		return nil, err
 	}
 	if err := scratch.importStateValidated(state); err != nil {
 		return nil, err
+	}
+	if len(checkpoint) != 0 {
+		scratch.checkpointStartOffsets = append([]uint64(nil), checkpoint...)
 	}
 	count, err := reader.ExistingPartitionCount(c.offsetTopic)
 	if err != nil {
@@ -416,11 +424,21 @@ func (c *Coordinator) prepareConsumerMetadataReplayIndexed(reader ConsumerMetada
 	if count <= 0 || count < minimumCount {
 		return nil, fmt.Errorf("consumer metadata reader omits known partitions: got %d need %d", count, minimumCount)
 	}
+	if len(checkpoint) > count {
+		return nil, fmt.Errorf("consumer checkpoint cut has %d partitions but reader has %d", len(checkpoint), count)
+	}
 	bounded := &boundedMetadataReader{bounds: make(map[int]metadataReadRange, count), read: reader.ReadCommittedConsumerMetadata}
 	for p := 0; p < count; p++ {
 		bounds, err := metadataBounds(reader, c.offsetTopic, p)
 		if err != nil {
 			return nil, err
+		}
+		if p < len(checkpoint) {
+			cut := checkpoint[p]
+			if cut < bounds.first || cut > bounds.end {
+				return nil, fmt.Errorf("consumer checkpoint cut %d is outside partition %d bounds [%d,%d]", cut, p, bounds.first, bounds.end)
+			}
+			bounds.first = cut
 		}
 		bounded.bounds[p] = bounds
 	}
@@ -431,7 +449,7 @@ func (c *Coordinator) prepareConsumerMetadataReplayIndexed(reader ConsumerMetada
 	// Raft baseline. Known authority uses its independent compatibility state.
 	var replayReader OffsetLogReader = bounded
 	var indexed *indexedMetadataReader
-	if !stamp.legacyStartup && scope == nil {
+	if !stamp.legacyStartup && scope == nil && len(checkpoint) == 0 {
 		indexed = c.newIndexedMetadataReader(reader, bounded, state, loadIndex)
 		if indexed != nil {
 			if indexed.certifyRaw() {

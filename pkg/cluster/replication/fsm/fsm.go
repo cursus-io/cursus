@@ -533,6 +533,9 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 	if err := coordinator.ValidateConsumerRecoveryEnvelope(state.ConsumerRecovery); err != nil {
 		return err
 	}
+	if err := validateConsumerRecoveryCheckpointTopology(state); err != nil {
+		return err
+	}
 	if err := coordinator.ValidateImportState(state.GroupState); err != nil {
 		return fmt.Errorf("restore consumer groups: %w", err)
 	}
