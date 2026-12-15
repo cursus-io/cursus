@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/cursus-io/cursus/pkg/config"
@@ -64,21 +64,18 @@ func (c *Coordinator) PrepareLegacyRecoveryCheckpoint(reader ConsumerMetadataFul
 		return nil, err
 	}
 	baseline := prepared.scratch.ExportState()
+	// Legacy snapshots can lag metadata that is already committed through
+	// their stored HWM. Startup replays that prefix over the snapshot state;
+	// the checkpoint must capture the same materialized result.
 	for name, current := range c.ExportState() {
 		replayed := baseline[name]
-		if replayed != nil && current != nil && !current.RegistrationInferred && replayed.RegistrationInferred && current.RegistrationEpoch > 0 {
+		if replayed != nil && current != nil && !current.RegistrationInferred && replayed.RegistrationInferred && sameCheckpointRegistrationIdentity(replayed, current) {
 			// Older Raft registrations can have only versioned OFFSET records on
-			// disk. Replay infers their registration; the same-epoch snapshot is
-			// authoritative for the registration bit if everything else agrees.
+			// disk. The snapshot proves explicit registration at this identity
+			// even when committed offsets or lifecycle state have advanced.
 			reconciled := *replayed
 			reconciled.RegistrationInferred = false
-			if reflect.DeepEqual(&reconciled, current) {
-				baseline[name] = &reconciled
-				continue
-			}
-		}
-		if !reflect.DeepEqual(replayed, current) {
-			return nil, fmt.Errorf("consumer recovery checkpoint differs from snapshot group %q", name)
+			baseline[name] = &reconciled
 		}
 	}
 	count, err := reader.ExistingPartitionCount(c.offsetTopic)
@@ -132,4 +129,12 @@ func (c *Coordinator) PrepareLegacyRecoveryCheckpoint(reader ConsumerMetadataFul
 		return nil, err
 	}
 	return checkpoint, nil
+}
+
+func sameCheckpointRegistrationIdentity(replayed, snapshot *GroupStateSnapshot) bool {
+	return replayed.RegistrationEpoch > 0 && replayed.RegistrationEpoch == snapshot.RegistrationEpoch &&
+		!replayed.Deleted && !snapshot.Deleted && replayed.TopicName == snapshot.TopicName &&
+		slices.Equal(replayed.Topics, snapshot.Topics) && replayed.TopicPattern == snapshot.TopicPattern &&
+		slices.Equal(replayed.TopicPartitions, snapshot.TopicPartitions) &&
+		slices.Equal(replayed.Partitions, snapshot.Partitions)
 }
