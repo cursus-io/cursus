@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash"
 	"reflect"
+	"strconv"
 )
 
 // ConsumerHistoryRemoval binds a certified removal to the exact original frame
@@ -29,7 +30,7 @@ func ConsumerHistoryDigest(message Message) ([sha256.Size]byte, error) {
 	for i := 0; i < value.NumField(); i++ {
 		field := value.Field(i)
 		writeConsumerHistoryBytes(h, []byte(typeOfMessage.Field(i).Name))
-		_, _ = h.Write([]byte{byte(field.Kind())})
+		writeConsumerHistoryBytes(h, []byte(field.Kind().String()))
 		switch field.Kind() {
 		case reflect.String:
 			writeConsumerHistoryBytes(h, []byte(field.String()))
@@ -40,7 +41,7 @@ func ConsumerHistoryDigest(message Message) ([sha256.Size]byte, error) {
 				writeConsumerHistoryUint(h, 0)
 			}
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			writeConsumerHistoryUint(h, uint64(field.Int()))
+			writeConsumerHistoryBytes(h, []byte(strconv.FormatInt(field.Int(), 10)))
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 			writeConsumerHistoryUint(h, field.Uint())
 		case reflect.Slice:
