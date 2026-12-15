@@ -831,6 +831,12 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 			}
 			next = earliest
 		}
+		if partition < len(c.checkpointStartOffsets) {
+			if next > c.checkpointStartOffsets[partition] {
+				return status, fmt.Errorf("consumer checkpoint cut %d precedes internal metadata partition %d start %d", c.checkpointStartOffsets[partition], partition, next)
+			}
+			next = c.checkpointStartOffsets[partition]
+		}
 		for {
 			messages, err := reader.ReadTopicPartition(c.offsetTopic, partition, next, batchSize)
 			if err != nil {
@@ -966,7 +972,14 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 	}
 
 	status.Phase = "group_registration_replay"
-	groups, groupEpochs, orphanCount, err := materializeConsumerMetadata(candidates.lifecycles, candidates.lifecycleSnapshots, candidates.offsetSnapshots, legacy, legacyRecordCounts, !c.standalone, &status)
+	var checkpointSeed map[string]*GroupStateSnapshot
+	if c.checkpointStartOffsets != nil {
+		if len(legacy) != 0 {
+			return status, fmt.Errorf("legacy consumer offset records after checkpoint cut are unsupported")
+		}
+		checkpointSeed = c.ExportState()
+	}
+	groups, groupEpochs, orphanCount, err := materializeConsumerMetadata(candidates.lifecycles, candidates.lifecycleSnapshots, candidates.offsetSnapshots, legacy, legacyRecordCounts, !c.standalone, &status, checkpointSeed)
 	if err == nil {
 		var reservationOrphans int
 		reservationOrphans, err = restoreOffsetReservations(groups, candidates.reservationSnapshots)
@@ -1001,7 +1014,7 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 	// of an empty (or legacy-only) offsets topic must not erase that restored
 	// state. A same-or-newer versioned registration/tombstone or an explicitly
 	// selected migration is authoritative and bypasses this compatibility path.
-	if !c.migrationAuthoritative {
+	if !c.migrationAuthoritative && c.checkpointStartOffsets == nil {
 		for groupName, offsetsByTopic := range legacy {
 			if authoritativeEpochs[groupName] != 0 {
 				continue
@@ -1300,10 +1313,18 @@ func materializeConsumerMetadata(
 	legacyRecordCounts map[string]int,
 	restoreRegistrationActivity bool,
 	status *ConsumerMetadataRecoveryStatus,
+	checkpointSeed map[string]*GroupStateSnapshot,
 ) (map[string]*GroupMetadata, map[string]uint64, int, error) {
 	groups := make(map[string]*GroupMetadata)
 	groupEpochs := make(map[string]uint64)
 	orphans := 0
+	if checkpointSeed != nil {
+		seed := newCompatibilityCoordinator()
+		if err := seed.importStateValidated(checkpointSeed); err != nil {
+			return nil, nil, 0, err
+		}
+		groups, groupEpochs = seed.groups, seed.groupEpochs
+	}
 
 	lifecycleNames := make([]string, 0, len(lifecycles))
 	for groupName := range lifecycles {
@@ -1312,8 +1333,23 @@ func materializeConsumerMetadata(
 	sort.Strings(lifecycleNames)
 	for _, groupName := range lifecycleNames {
 		record := lifecycles[groupName].record
+		if checkpointSeed != nil {
+			if epoch := groupEpochs[groupName]; record.Epoch < epoch {
+				orphans++
+				continue
+			} else if record.Epoch == epoch && record.Type != ConsumerMetadataRecordTombstone {
+				// A retry may repeat the registration at the checkpoint epoch.
+				// Retain the complete checkpoint state only for the same identity.
+				existing := groups[groupName]
+				if existing == nil || existing.TopicName != record.Topic || len(existing.Partitions) != record.PartitionCount {
+					return nil, nil, orphans, fmt.Errorf("consumer registration conflicts with checkpoint group %q", groupName)
+				}
+				continue
+			}
+		}
 		groupEpochs[groupName] = record.Epoch
 		if record.Type == ConsumerMetadataRecordTombstone {
+			delete(groups, groupName)
 			continue
 		}
 		partitions := make([]int, record.PartitionCount)

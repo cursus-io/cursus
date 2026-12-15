@@ -23,6 +23,17 @@ func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
 	if os.Getenv("RUN_E2E_CONSUMER_HISTORY_LEGACY_PROOF") != "1" {
 		t.Skip("set RUN_E2E_CONSUMER_HISTORY_LEGACY_PROOF=1 with CURSUS_CLEANUP_PORT_OFFSET")
 	}
+	testConsumerHistoryLegacyProofRecovery(t, false)
+}
+
+func TestConsumerHistoryLegacyCheckpointRecovery(t *testing.T) {
+	if os.Getenv("RUN_E2E_CONSUMER_HISTORY_LEGACY_CHECKPOINT") != "1" {
+		t.Skip("set RUN_E2E_CONSUMER_HISTORY_LEGACY_CHECKPOINT=1 with CURSUS_CLEANUP_PORT_OFFSET")
+	}
+	testConsumerHistoryLegacyProofRecovery(t, true)
+}
+
+func testConsumerHistoryLegacyProofRecovery(t *testing.T, checkpoint bool) {
 	require.NotZero(t, cleanupPortOffset(), "an isolated port/project offset is mandatory")
 	t.Setenv("CURSUS_LEGACY_PROOF_COMPACTION", "false")
 	files := []string{composeFile, "docker-compose.consumer-history.yml", "docker-compose.consumer-history-proof.yml"}
@@ -59,7 +70,7 @@ func TestConsumerHistoryLegacyProofRecovery(t *testing.T) {
 
 	cleanupBrokerCommand(t, "stop", 1, 2, 3)
 	for node := 1; node <= 3; node++ {
-		stageProofFixture(t, node)
+		stageProofFixture(t, node, checkpoint)
 	}
 	project, isolatedFiles := isolateCleanupCompose(t, "cursus-cleanup-e2e", files)
 	t.Setenv("CURSUS_LEGACY_PROOF_COMPACTION", "true")
@@ -135,7 +146,7 @@ func legacyProofGroupState(client *e2e.BrokerClient, group string) (*e2e.Consume
 	return status, nil
 }
 
-func stageProofFixture(t *testing.T, node int) {
+func stageProofFixture(t *testing.T, node int, checkpoint bool) {
 	t.Helper()
 	const snapshots = "/app/cluster-logs/raft/snapshots/"
 	name := cleanupContainerName(node)
@@ -162,6 +173,11 @@ func stageProofFixture(t *testing.T, node int) {
 	require.NoError(t, json.Unmarshal(raw, &state))
 	require.Contains(t, state, "consumerRecovery")
 	delete(state, "consumerRecovery")
+	if checkpoint {
+		// Production legacy snapshots carry a v1 envelope with both authority
+		// flags unknown. Keep that shape while deriving proof from real logs.
+		state["consumerRecovery"] = json.RawMessage(`{"version":1,"known_complete":false,"raft_compatibility_known":false,"source_partitions_known":false}`)
+	}
 	raw, err = json.Marshal(state)
 	require.NoError(t, err)
 	metaBytes, err := os.ReadFile(filepath.Join(donor, "meta.json"))
@@ -180,10 +196,19 @@ func stageProofFixture(t *testing.T, node int) {
 	require.NoError(t, os.WriteFile(filepath.Join(legacy, "meta.json"), metaBytes, 0o600))
 
 	output := filepath.Join(root, "staged")
-	_, err = replication.StageConsumerProofSnapshot(legacy, legacy, output)
-	require.ErrorContains(t, err, "lacks complete consumer recovery evidence")
-	require.NoDirExists(t, output)
-	staged, err := replication.StageConsumerProofSnapshot(legacy, donor, output)
+	var staged replication.StagedConsumerProofSnapshot
+	if checkpoint {
+		copyDir := filepath.Join(root, "log-copy")
+		require.NoError(t, os.Mkdir(copyDir, 0o700))
+		out, err = exec.CommandContext(t.Context(), "docker", "cp", name+":/app/cluster-logs", copyDir).CombinedOutput()
+		require.NoError(t, err, string(out))
+		staged, err = replication.StageConsumerCheckpointFromLogs(t.Context(), legacy, filepath.Join(copyDir, "cluster-logs"), output)
+	} else {
+		_, err = replication.StageConsumerProofSnapshot(legacy, legacy, output)
+		require.ErrorContains(t, err, "lacks complete consumer recovery evidence")
+		require.NoDirExists(t, output)
+		staged, err = replication.StageConsumerProofSnapshot(legacy, donor, output)
+	}
 	require.NoError(t, err)
 	image, err := exec.CommandContext(t.Context(), "docker", "inspect", "--format", "{{.Image}}", name).CombinedOutput()
 	require.NoError(t, err, string(image))

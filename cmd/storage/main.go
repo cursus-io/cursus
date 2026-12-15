@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -122,6 +123,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return writeJSON(stdout, stderr, staged)
 
+	case "consumer-metadata stage-checkpoint":
+		flags := flag.NewFlagSet("consumer-metadata stage-checkpoint", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		snapshot := flags.String("snapshot", "", "offline Raft snapshot directory with unknown consumer recovery evidence")
+		logDir := flags.String("log-dir", "", "offline copy of the matching broker log directory")
+		output := flags.String("output-dir", "", "new staging directory outside both inputs")
+		if code := parseCommandFlags(flags, args[2:]); code >= 0 {
+			return code
+		}
+		if *snapshot == "" || *logDir == "" || *output == "" || flags.NArg() != 0 {
+			return usageError(stderr, "--snapshot, --log-dir, and --output-dir are required and positional arguments are not accepted")
+		}
+		staged, err := replication.StageConsumerCheckpointFromLogs(context.Background(), *snapshot, *logDir, *output)
+		if err != nil {
+			return operationError(stderr, err)
+		}
+		return writeJSON(stdout, stderr, staged)
+
 	case "orphan inspect":
 		flags := flag.NewFlagSet("orphan inspect", flag.ContinueOnError)
 		flags.SetOutput(stderr)
@@ -221,6 +240,7 @@ func printUsage(writer io.Writer) {
 	_, _ = fmt.Fprintln(writer, "  cursus-storage manifest inspect --log-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage consumer-metadata inspect --log-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage consumer-metadata stage-proof --legacy-snapshot DIR --proof-snapshot DIR --output-dir DIR")
+	_, _ = fmt.Fprintln(writer, "  cursus-storage consumer-metadata stage-checkpoint --snapshot DIR --log-dir DIR --output-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage orphan inspect --log-dir DIR")
 	_, _ = fmt.Fprintln(writer, "  cursus-storage orphan archive --log-dir DIR --archive-dir DIR --topic NAME [--dry-run]")
 }

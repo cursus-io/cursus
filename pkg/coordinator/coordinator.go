@@ -24,6 +24,7 @@ type Coordinator struct {
 	stateImportGeneration    uint64 // Guarded by mu; fences publications/scans begun before import.
 	raftCompatibility        *Coordinator
 	raftCompatibilityKnown   bool
+	checkpointStartOffsets   []uint64
 	provenanceMu             sync.Mutex
 	metadataSources          map[string]map[int]struct{}
 	metadataSourcesKnown     bool

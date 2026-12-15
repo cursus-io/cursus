@@ -115,8 +115,18 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 	intentSources := make(map[string]uint64)
 	subsequence := historySubsequenceProof{valid: true, last: make(map[replayIndexKey]ConsumerMetadataRecord), sources: make(map[string]map[int]bool)}
 	fullReader := &historyPlanReader{ConsumerMetadataCommittedReader: source}
+	prefixScan := false
 	fullReader.read = func(topic string, p int, next uint64, max int) ([]types.Message, error) {
 		messages, err := bounded.ReadTopicPartition(topic, p, next, max)
+		if prefixScan && p < len(c.checkpointStartOffsets) {
+			cut := c.checkpointStartOffsets[p]
+			for i, message := range messages {
+				if message.Offset >= cut {
+					messages = messages[:i]
+					break
+				}
+			}
+		}
 		plan.observeRead(messages)
 		if err != nil {
 			return nil, err
@@ -134,7 +144,11 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 				continue
 			}
 			record, versioned, err := decodeConsumerMetadataRecord(m.Payload)
-			if err != nil || !versioned || indexTransaction(m) || record.Type == ConsumerMetadataRecordTransactionalOffsetSnapshot || m.Key != consumerMetadataRecordKey(record) {
+			legacyPrefix := !versioned && prefixScan && p < len(c.checkpointStartOffsets) && m.Offset < c.checkpointStartOffsets[p]
+			if legacyPrefix && err == nil {
+				_, _, _, err = parseOffsetLogPayload(m.Payload)
+			}
+			if err != nil || !versioned && !legacyPrefix || indexTransaction(m) || versioned && (record.Type == ConsumerMetadataRecordTransactionalOffsetSnapshot || m.Key != consumerMetadataRecordKey(record)) {
 				return nil, fmt.Errorf("consumer history requires nontransactional versioned metadata at %d:%d", p, m.Offset)
 			}
 			if err := json.NewEncoder(digests[p]).Encode(m); err != nil {
@@ -145,6 +159,28 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 			}
 		}
 		return messages, selectors[p].observe(p, messages, false)
+	}
+	// Replay starts at the checkpoint cut, but the compaction certificate must
+	// still inspect and account for every retained physical record before it.
+	// This keeps raw/committed parity and permits safe removal of old records.
+	if c.checkpointStartOffsets != nil {
+		prefixScan = true
+		for p, cut := range c.checkpointStartOffsets {
+			if p >= count || cut > bounded.bounds[p].end || cut < bounded.bounds[p].first {
+				return nil, fmt.Errorf("consumer history checkpoint cut is outside committed bounds")
+			}
+			for next := bounded.bounds[p].first; next < cut; {
+				messages, err := fullReader.read(c.offsetTopic, p, next, 1024)
+				if err != nil {
+					return nil, err
+				}
+				if len(messages) == 0 {
+					break
+				}
+				next = messages[len(messages)-1].Offset + 1
+			}
+		}
+		prefixScan = false
 	}
 	full, err := c.PrepareFullConsumerMetadataReplay(fullReader)
 	if err != nil {

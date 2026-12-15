@@ -76,6 +76,7 @@ func (c *Coordinator) copyConsumerHistoryWorkLocked(stamp consumerMetadataReplay
 	proof := newCompatibilityCoordinator()
 	proof.offsetTopic, proof.offsetTopicPartitionCount = name, count
 	proof.raftCompatibility, proof.raftCompatibilityKnown, proof.metadataSourcesKnown = baseline, true, true
+	proof.checkpointStartOffsets = append([]uint64(nil), c.checkpointStartOffsets...)
 	// This private replay-only object has no workers, writer or public admission.
 	proof.consumerAdmission.owned, proof.consumerAdmission.lease = true, 1
 	return &ConsumerHistoryWork{owner: c, stamp: stamp, proof: proof}, nil

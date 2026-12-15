@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-const ConsumerRecoveryEnvelopeVersion = 1
+const (
+	ConsumerRecoveryEnvelopeVersion   = 1
+	ConsumerRecoveryCheckpointVersion = 2
+)
 
 // ErrConsumerMetadataBootstrapUnknown is stable across missing legacy envelopes
 // and unprovable history. Scanning surviving records cannot recover this proof.
@@ -27,6 +30,9 @@ type ConsumerRecoveryEnvelope struct {
 	SourcePartitionsKnown  bool                           `json:"source_partitions_known"`
 	RaftCompatibilityState map[string]*GroupStateSnapshot `json:"raft_compatibility_state"`
 	SourcePartitions       map[string][]int               `json:"source_partitions"`
+	// Version 2 treats RaftCompatibilityState as a complete checkpoint at these
+	// committed, exclusive partition cuts. Earlier records must not be replayed.
+	ReplayStartOffsets []uint64 `json:"replay_start_offsets,omitempty"`
 }
 
 // This object has no constructor side effects, callbacks, publisher, resolver,
@@ -67,7 +73,7 @@ func (c *Coordinator) applyHistorical(group string, apply func(*Coordinator) err
 			_ = candidate.importStateValidated(c.raftCompatibility.exportState(&group))
 			if err := apply(candidate); err != nil {
 				c.raftCompatibilityKnown = false
-			} else if err := validateCompatibilityState(candidate.ExportState()); err != nil {
+			} else if err := c.validateRecoveryBaseline(candidate.ExportState()); err != nil {
 				c.raftCompatibilityKnown = false
 			} else {
 				if updated := candidate.groups[group]; updated != nil {
@@ -82,6 +88,13 @@ func (c *Coordinator) applyHistorical(group string, apply func(*Coordinator) err
 		}
 	}
 	return nil
+}
+
+func (c *Coordinator) validateRecoveryBaseline(state map[string]*GroupStateSnapshot) error {
+	if c.checkpointStartOffsets != nil {
+		return ValidateImportState(state)
+	}
+	return validateCompatibilityState(state)
 }
 
 func (c *Coordinator) RegisterGroupFromFSM(topic, group string, count int) error {
@@ -224,6 +237,10 @@ func (c *Coordinator) exportStateWithRecovery(nonblocking bool) (map[string]*Gro
 	}
 	defer c.provenanceMu.Unlock()
 	envelope := &ConsumerRecoveryEnvelope{Version: ConsumerRecoveryEnvelopeVersion, RaftCompatibilityKnown: c.raftCompatibilityKnown, SourcePartitionsKnown: c.metadataSourcesKnown, RaftCompatibilityState: baseline, SourcePartitions: make(map[string][]int)}
+	if c.checkpointStartOffsets != nil {
+		envelope.Version = ConsumerRecoveryCheckpointVersion
+		envelope.ReplayStartOffsets = append([]uint64(nil), c.checkpointStartOffsets...)
+	}
 	envelope.KnownComplete = envelope.RaftCompatibilityKnown && envelope.SourcePartitionsKnown
 	for group, sources := range c.metadataSources {
 		for partition := range sources {
@@ -241,8 +258,14 @@ func ValidateConsumerRecoveryEnvelope(envelope *ConsumerRecoveryEnvelope) error 
 	if envelope == nil {
 		return nil
 	}
-	if envelope.Version != ConsumerRecoveryEnvelopeVersion {
+	if envelope.Version != ConsumerRecoveryEnvelopeVersion && envelope.Version != ConsumerRecoveryCheckpointVersion {
 		return fmt.Errorf("unsupported consumer recovery envelope version %d", envelope.Version)
+	}
+	if envelope.Version == ConsumerRecoveryEnvelopeVersion && len(envelope.ReplayStartOffsets) != 0 {
+		return fmt.Errorf("legacy consumer recovery envelope cannot contain a checkpoint cut")
+	}
+	if envelope.Version == ConsumerRecoveryCheckpointVersion && (!envelope.KnownComplete || len(envelope.ReplayStartOffsets) == 0) {
+		return fmt.Errorf("consumer recovery checkpoint requires complete authority and partition cuts")
 	}
 	if envelope.KnownComplete != (envelope.RaftCompatibilityKnown && envelope.SourcePartitionsKnown) {
 		return fmt.Errorf("inconsistent consumer recovery completeness flags")
@@ -253,7 +276,11 @@ func ValidateConsumerRecoveryEnvelope(envelope *ConsumerRecoveryEnvelope) error 
 	if envelope.SourcePartitionsKnown && envelope.SourcePartitions == nil {
 		return fmt.Errorf("known consumer source partitions are missing")
 	}
-	if err := validateCompatibilityState(envelope.RaftCompatibilityState); err != nil {
+	validateState := validateCompatibilityState
+	if envelope.Version == ConsumerRecoveryCheckpointVersion {
+		validateState = ValidateImportState
+	}
+	if err := validateState(envelope.RaftCompatibilityState); err != nil {
 		return err
 	}
 	for group, partitions := range envelope.SourcePartitions {
@@ -339,6 +366,10 @@ func (c *Coordinator) ImportStateWithRecovery(groups map[string]*GroupStateSnaps
 	c.raftCompatibility = baseline
 	c.authorityRevision++
 	c.raftCompatibilityKnown = envelope != nil && envelope.RaftCompatibilityKnown
+	c.checkpointStartOffsets = nil
+	if envelope != nil && envelope.Version == ConsumerRecoveryCheckpointVersion {
+		c.checkpointStartOffsets = append([]uint64(nil), envelope.ReplayStartOffsets...)
+	}
 	c.provenanceMu.Lock()
 	c.metadataSources = sources
 	c.metadataSourcesKnown = envelope != nil && envelope.SourcePartitionsKnown
