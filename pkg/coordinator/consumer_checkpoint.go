@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/cursus-io/cursus/pkg/config"
@@ -69,14 +69,13 @@ func (c *Coordinator) PrepareLegacyRecoveryCheckpoint(reader ConsumerMetadataFul
 	// the checkpoint must capture the same materialized result.
 	for name, current := range c.ExportState() {
 		replayed := baseline[name]
-		if replayed != nil && current != nil && !current.RegistrationInferred && replayed.RegistrationInferred && current.RegistrationEpoch > 0 {
+		if replayed != nil && current != nil && !current.RegistrationInferred && replayed.RegistrationInferred && sameCheckpointRegistrationIdentity(replayed, current) {
 			// Older Raft registrations can have only versioned OFFSET records on
-			// disk. Keep the same-epoch Raft registration bit if all other state agrees.
+			// disk. The snapshot proves explicit registration at this identity
+			// even when committed offsets or lifecycle state have advanced.
 			reconciled := *replayed
 			reconciled.RegistrationInferred = false
-			if reflect.DeepEqual(&reconciled, current) {
-				baseline[name] = &reconciled
-			}
+			baseline[name] = &reconciled
 		}
 	}
 	count, err := reader.ExistingPartitionCount(c.offsetTopic)
@@ -130,4 +129,12 @@ func (c *Coordinator) PrepareLegacyRecoveryCheckpoint(reader ConsumerMetadataFul
 		return nil, err
 	}
 	return checkpoint, nil
+}
+
+func sameCheckpointRegistrationIdentity(replayed, snapshot *GroupStateSnapshot) bool {
+	return replayed.RegistrationEpoch > 0 && replayed.RegistrationEpoch == snapshot.RegistrationEpoch &&
+		!replayed.Deleted && !snapshot.Deleted && replayed.TopicName == snapshot.TopicName &&
+		slices.Equal(replayed.Topics, snapshot.Topics) && replayed.TopicPattern == snapshot.TopicPattern &&
+		slices.Equal(replayed.TopicPartitions, snapshot.TopicPartitions) &&
+		slices.Equal(replayed.Partitions, snapshot.Partitions)
 }

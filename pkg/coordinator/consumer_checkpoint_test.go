@@ -201,6 +201,13 @@ func TestPrepareLegacyRecoveryCheckpointReconcilesRaftRegistration(t *testing.T)
 	require.NoError(t, err)
 	require.False(t, checkpoint.RaftCompatibilityState["workers"].RegistrationInferred)
 	require.Equal(t, uint64(40), checkpoint.RaftCompatibilityState["workers"].Offsets["events"][0])
+
+	r.messages[0] = append(r.messages[0], encodedMetadataMessage(t, replayOffset("workers", 1, 3, 41), 2))
+	checkpoint, err = c.PrepareLegacyRecoveryCheckpoint(r)
+	require.NoError(t, err)
+	require.False(t, checkpoint.RaftCompatibilityState["workers"].RegistrationInferred)
+	require.Equal(t, uint64(41), checkpoint.RaftCompatibilityState["workers"].Offsets["events"][0])
+	require.Equal(t, uint64(40), c.ExportState()["workers"].Offsets["events"][0])
 }
 
 func TestConsumerCheckpointHistoryCompactionRetainsRecovery(t *testing.T) {
