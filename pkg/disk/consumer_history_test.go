@@ -147,8 +147,8 @@ func certifyAndRewriteHistorySegment(t *testing.T, c *coordinator.Coordinator, r
 	}
 	witness, err := d.CaptureContentGeneration()
 	require.NoError(t, err)
-	remove := make(map[uint64]types.Message)
-	for _, m := range plan.RemovedRecords() {
+	remove := make(map[uint64]types.ConsumerHistoryRemoval)
+	for _, m := range plan.Removals() {
 		remove[m.Offset] = m
 	}
 	d.maintenanceMu.Lock()
@@ -158,7 +158,9 @@ func certifyAndRewriteHistorySegment(t *testing.T, c *coordinator.Coordinator, r
 	require.NoError(t, err)
 	return d.rewriteClosedSegment(0, d.segmentAllowsOffsetGaps(0, info.Size()), func(m types.DiskMessage) bool {
 		old, ok := remove[m.Offset]
-		return ok && old.Payload == m.Payload && old.Key == m.Key && old.ProducerID == m.ProducerID && old.Epoch == m.Epoch && old.SeqNum == m.SeqNum && (!hasTransactionMetadata(m) || plan.PermitsTransactionRemoval(old))
+		original := retainedMessage(m)
+		digest, err := types.ConsumerHistoryDigest(original)
+		return ok && err == nil && old.Digest == digest && (!hasTransactionMetadata(m) || plan.PermitsTransactionRemoval(original))
 	}, stage)
 }
 

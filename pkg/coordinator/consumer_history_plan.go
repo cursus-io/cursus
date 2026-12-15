@@ -21,11 +21,17 @@ type ConsumerHistoryCompactionPlan struct {
 	first                         uint64
 	end                           uint64
 	bounds                        []consumerReplayIndexPartition
-	removed                       []types.Message
+	removed                       []types.ConsumerHistoryRemoval
 	transactions                  map[string]consumerHistoryTransactionFence
 	subsequenceSafe               bool
 	detached                      bool
 	readRecords, readPayloadBytes int64
+}
+
+type historyProducerWitness struct {
+	epoch    int64
+	sequence uint64
+	offset   uint64
 }
 
 // ReadWork counts decoded source records and key/payload bytes, including
@@ -41,12 +47,15 @@ func (p *ConsumerHistoryCompactionPlan) observeRead(messages []types.Message) {
 	}
 }
 
-// RemovedRecords returns detached original records, in physical offset order.
-// The storage installer must match the exact original range and generation,
-// preserve original offsets and atomically replace just that range. A plan is
-// NOT authorization to call the ordinary last-key-wins compactor.
-func (p *ConsumerHistoryCompactionPlan) RemovedRecords() []types.Message {
-	return append([]types.Message(nil), p.removed...)
+// Removals returns detached fingerprints in physical offset order. The checked
+// installer must match each fingerprint against the original frame before it
+// atomically replaces a closed segment. This is not a key-compaction permit.
+func (p *ConsumerHistoryCompactionPlan) Removals() []types.ConsumerHistoryRemoval {
+	return append([]types.ConsumerHistoryRemoval(nil), p.removed...)
+}
+
+func (p *ConsumerHistoryCompactionPlan) RemovalCount() int {
+	return len(p.removed)
 }
 
 // historyPlanReader deliberately does not expose the index interface. Both
@@ -98,18 +107,18 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 		}
 		bounded.bounds[p] = b
 		plan.bounds = append(plan.bounds, consumerReplayIndexPartition{identity, b.first, b.end})
-		selectors[p] = &indexedMetadataReader{eligible: true, selected: make(map[replayIndexKey]consumerReplayIndexRecord), epochs: make(map[string]uint64)}
+		selectors[p] = &indexedMetadataReader{eligible: true, discardTransactionHistory: true, selected: make(map[replayIndexKey]consumerReplayIndexRecord), epochs: make(map[string]uint64)}
 		digests[p] = sha256.New()
 	}
 	b := bounded.bounds[partition]
 	if first < b.first || end > b.end {
 		return nil, fmt.Errorf("consumer history candidate exceeds committed range")
 	}
-	var candidates []types.Message
+	var candidates []types.ConsumerHistoryRemoval
 	// Match partition recovery's producer ordering, which is epoch/sequence/
 	// offset, not simply physical arrival order. Also keep the last physical
 	// producer record for legacy sequence-zero writers.
-	producerHigh := make(map[string]types.Message)
+	producerHigh := make(map[string]historyProducerWitness)
 	producerLast := make(map[string]uint64)
 	transactions := make(map[historyTransactionKey]*historyTransaction)
 	intentSources := make(map[string]uint64)
@@ -155,7 +164,11 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 				return nil, err
 			}
 			if p == partition && m.Offset >= first && m.Offset < end {
-				candidates = append(candidates, m)
+				candidate, err := types.NewConsumerHistoryRemoval(m)
+				if err != nil {
+					return nil, err
+				}
+				candidates = append(candidates, candidate)
 			}
 		}
 		return messages, selectors[p].observe(p, messages, false)
@@ -227,8 +240,8 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 				if p == partition && m.ProducerID != "" {
 					producerLast[m.ProducerID] = m.Offset
 					previous, exists := producerHigh[m.ProducerID]
-					if m.SeqNum > 0 && (!exists || m.Epoch > previous.Epoch || m.Epoch == previous.Epoch && (m.SeqNum > previous.SeqNum || m.SeqNum == previous.SeqNum && m.Offset > previous.Offset)) {
-						producerHigh[m.ProducerID] = m
+					if m.SeqNum > 0 && (!exists || m.Epoch > previous.epoch || m.Epoch == previous.epoch && (m.SeqNum > previous.sequence || m.SeqNum == previous.sequence && m.Offset > previous.offset)) {
+						producerHigh[m.ProducerID] = historyProducerWitness{m.Epoch, m.SeqNum, m.Offset}
 					}
 				}
 				protected, err := protectedConsumerHistoryTransaction(m)
@@ -244,9 +257,17 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 							transactions[key] = tx
 						}
 						if m.TransactionMarker != types.TransactionMarkerNone {
-							tx.markers = append(tx.markers, m)
+							control, err := newHistoryTransactionControl(m)
+							if err != nil {
+								return nil, err
+							}
+							tx.markers = append(tx.markers, control)
 						} else {
-							tx.intents = append(tx.intents, m)
+							intent, err := newHistoryTransactionIntent(m)
+							if err != nil {
+								return nil, err
+							}
+							tx.intents = append(tx.intents, intent)
 						}
 					}
 					continue
@@ -273,14 +294,14 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 	for _, offset := range producerLast {
 		keep[offset] = true
 	}
-	for _, message := range producerHigh {
-		keep[message.Offset] = true
+	for _, witness := range producerHigh {
+		keep[witness.offset] = true
 	}
 	remove := make(map[uint64]bool)
-	for _, m := range candidates {
-		if !keep[m.Offset] {
-			remove[m.Offset] = true
-			plan.removed = append(plan.removed, m)
+	for _, candidate := range candidates {
+		if !keep[candidate.Offset] {
+			remove[candidate.Offset] = true
+			plan.removed = append(plan.removed, candidate)
 		}
 	}
 	plan.selectRetiredTransactions(transactions, keep)
