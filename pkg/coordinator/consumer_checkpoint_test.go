@@ -129,9 +129,9 @@ func TestConsumerCheckpointKeepsLifecycleOnlySuffix(t *testing.T) {
 	require.Equal(t, uint64(40), recovered.Offsets["events"][0])
 }
 
-func TestPrepareLegacyRecoveryCheckpointRequiresMatchingCompleteReplay(t *testing.T) {
-	for _, mismatch := range []bool{false, true} {
-		t.Run(map[bool]string{false: "matching", true: "mismatch"}[mismatch], func(t *testing.T) {
+func TestPrepareLegacyRecoveryCheckpointMaterializesCommittedReplay(t *testing.T) {
+	for _, scenario := range []string{"matching", "advanced", "conflict"} {
+		t.Run(scenario, func(t *testing.T) {
 			c := newAuthorityTestCoordinator(t)
 			require.NoError(t, c.RegisterGroupFromFSM("events", "workers", 1))
 			snapshot := c.ExportState()
@@ -145,18 +145,32 @@ func TestPrepareLegacyRecoveryCheckpointRequiresMatchingCompleteReplay(t *testin
 				encodedMetadataMessage(t, replayOffset("workers", 1, 1, 10), 1),
 				encodedMetadataMessage(t, replayOffset("workers", 1, 2, 40), 2),
 			}
-			if mismatch {
+			if scenario == "advanced" {
 				r.messages[0][2] = encodedMetadataMessage(t, replayOffset("workers", 1, 3, 41), 2)
+			} else if scenario == "conflict" {
+				r.messages[0][2] = encodedMetadataMessage(t, replayOffset("workers", 1, 2, 41), 2)
 			}
 			checkpoint, err := c.PrepareLegacyRecoveryCheckpoint(r)
-			if mismatch {
+			if scenario == "conflict" {
 				require.Error(t, err)
 				require.Nil(t, checkpoint)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, []uint64{3, 0, 0, 0}, checkpoint.ReplayStartOffsets)
-				require.Equal(t, uint64(40), checkpoint.RaftCompatibilityState["workers"].Offsets["events"][0])
+				require.Equal(t, uint64(40), c.ExportState()["workers"].Offsets["events"][0])
+				return
 			}
+			require.NoError(t, err)
+			require.Equal(t, []uint64{3, 0, 0, 0}, checkpoint.ReplayStartOffsets)
+			want := uint64(40)
+			if scenario == "advanced" {
+				want = 41
+			}
+			require.Equal(t, want, checkpoint.RaftCompatibilityState["workers"].Offsets["events"][0])
+			require.Equal(t, uint64(40), c.ExportState()["workers"].Offsets["events"][0], "preparation must not change the source snapshot")
+			restored := newAuthorityTestCoordinator(t)
+			require.NoError(t, restored.ImportStateWithRecovery(checkpoint.RaftCompatibilityState, checkpoint))
+			acquireReplay(t, restored)
+			after, err := restored.PrepareFullConsumerMetadataReplay(r)
+			require.NoError(t, err)
+			require.Equal(t, want, after.scratch.ExportState()["workers"].Offsets["events"][0])
 			require.ErrorIs(t, c.ValidateConsumerMetadataBootstrapEligibility(0), ErrConsumerMetadataBootstrapUnknown,
 				"preparation must not install checkpoint authority")
 		})

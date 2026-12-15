@@ -22,6 +22,10 @@ import (
 // DiskHandler may recover the copied log directory while opening it. The
 // output must be installed on a stopped broker before compaction is enabled.
 func StageConsumerCheckpointFromLogs(ctx context.Context, snapshotDir, logDir, outputDir string) (StagedConsumerProofSnapshot, error) {
+	return stageConsumerCheckpointFromLogs(ctx, snapshotDir, logDir, outputDir, config.DefaultConfig())
+}
+
+func stageConsumerCheckpointFromLogs(ctx context.Context, snapshotDir, logDir, outputDir string, cfg *config.Config) (StagedConsumerProofSnapshot, error) {
 	snapshot, err := readConsumerProofSnapshot(snapshotDir)
 	if err != nil {
 		return StagedConsumerProofSnapshot{}, err
@@ -68,7 +72,6 @@ func StageConsumerCheckpointFromLogs(ctx context.Context, snapshotDir, logDir, o
 	if err := ctx.Err(); err != nil {
 		return StagedConsumerProofSnapshot{}, err
 	}
-	cfg := config.DefaultConfig()
 	cfg.LogDir = logDir
 	cfg.EnabledDistribution = true
 	manager := transaction.NewManager()
@@ -120,6 +123,13 @@ func StageConsumerCheckpointFromLogs(ctx context.Context, snapshotDir, logDir, o
 	}
 	if checkpoint == nil {
 		return StagedConsumerProofSnapshot{}, fmt.Errorf("checkpoint generation returned no evidence")
+	}
+	// The legacy startup path materializes committed metadata over the Raft
+	// snapshot. Persist that same state beside the checkpoint so a restored
+	// broker does not revert to the pre-replay group state.
+	snapshot.fields["groupState"], err = json.Marshal(checkpoint.RaftCompatibilityState)
+	if err != nil {
+		return StagedConsumerProofSnapshot{}, err
 	}
 	snapshot.fields["consumerRecovery"], err = json.Marshal(checkpoint)
 	if err != nil {
