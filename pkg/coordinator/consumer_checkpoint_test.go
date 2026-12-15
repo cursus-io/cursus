@@ -145,9 +145,10 @@ func TestPrepareLegacyRecoveryCheckpointMaterializesCommittedReplay(t *testing.T
 				encodedMetadataMessage(t, replayOffset("workers", 1, 1, 10), 1),
 				encodedMetadataMessage(t, replayOffset("workers", 1, 2, 40), 2),
 			}
-			if scenario == "advanced" {
+			switch scenario {
+			case "advanced":
 				r.messages[0][2] = encodedMetadataMessage(t, replayOffset("workers", 1, 3, 41), 2)
-			} else if scenario == "conflict" {
+			case "conflict":
 				r.messages[0][2] = encodedMetadataMessage(t, replayOffset("workers", 1, 2, 41), 2)
 			}
 			checkpoint, err := c.PrepareLegacyRecoveryCheckpoint(r)
