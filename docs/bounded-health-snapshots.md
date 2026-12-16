@@ -43,9 +43,9 @@ workers below are the Cursus design, not a claim of Kafka equivalence.
   200/503. Initial, expired, over-budget and stopped observations fail closed.
 - Readiness/process sampling defaults: one second between completed attempts,
   two-second execution budget (the previous health timeout), five-second maximum
-  result age. Runtime metrics use a five-second interval and 15-second maximum
-  age because their segment accounting costs more I/O. A late
-  success is not accepted as healthy. New observations run immediately at startup.
+  result age. Runtime and storage metrics each use a five-second interval and a
+  15-second maximum age. A late success is not accepted as healthy. New
+  observations run immediately at startup.
   No existing YAML/env/CLI keys, disk thresholds or HTTP probe timeouts change.
 - Request handlers read published data only. Metrics from unavailable observations
   are omitted, never synthesized as healthy zero. Age, completion time, failures,
@@ -57,10 +57,12 @@ workers below are the Cursus design, not a claim of Kafka equivalence.
 - Keep fsync, flush barriers, durable checkpoints, ACK and replication behavior
   unchanged. Run existing storage/recovery tests. Diagnostic recovery performs
   metadata/stat work only: no payload replay, copied recovery bytes or checkpoint
-  writes. Re-observing disk usage is O(handlers + segments), with two path stats
-  per distinct segment. A missing path allows one extra pass for that handler,
-  after refreshing membership, to reconcile retention/truncate races. This stays
-  O(handlers + segments), with no unbounded retries or request-driven work.
+  writes. The storage observer measures active log and index files on every
+  pass and reuses sizes of sealed files for the current content revision.
+  It rechecks one sealed pair per handler per pass to detect external changes.
+  The first observation, a newly sealed segment, and a prefix mutation require
+  fresh file measurements. A missing path or a concurrent mutation allows one
+  extra pass for that handler with refreshed membership.
 
 ## Availability and lifecycle limits
 
@@ -73,14 +75,14 @@ durable shutdown can still wait for fsync; this change does not bypass it.
 
 Sampling introduces a bounded detection/recovery delay and freshness expiry can
 reduce availability under load. This is intentional: an old healthy result cannot
-certify current storage. There are three sequential workers per exporting broker:
-readiness, runtime metrics and default process/counter gathering. Only the readiness worker runs
-when the exporter is disabled. Each worker has at most one outstanding attempt. Prometheus may fan out its fixed set of
-default collectors within that one attempt. All dynamic runtime metrics may be
-omitted when their collection is blocked; diagnostic status and independently
-sampled process/counter metrics remain available. The default registry is also
-sampled to keep Linux procfs access out of the request path. Observation failures
-count attempts, not HTTP scrapes.
+certify current storage. There are four sequential workers per exporting broker:
+readiness, runtime metrics, storage metrics and default process/counter gathering.
+Only the readiness worker runs when the exporter is disabled. Each worker has at
+most one outstanding attempt. Prometheus may fan out its fixed set of default
+collectors within that one attempt. Each invalid observation omits its own metrics.
+A storage observation failure leaves valid coordinator and consumer lag metrics
+available. The default registry is also sampled to keep Linux procfs access out
+of the request path. Observation failures count attempts, not HTTP scrapes.
 
 ## Snapshot consumption and compatibility
 
@@ -91,18 +93,18 @@ External callers using the exported constructors must also adopt this lifecycle.
 handler; the server helper closes it on shutdown, listener failure and Serve exit.
 Close never signals that durable storage shutdown has completed.
 
-`cursus_observation_*{component="readiness|runtime|process"}` exports validity,
+`cursus_observation_*{component="readiness|runtime|storage|process"}` exports validity,
 in-progress, deadline overrun, stale status, last completion, age, last failure,
 and completed failure count. Timestamp/age/last-failure series are absent until
 the first completion. A stuck first attempt exports valid=0, in_progress=1 and
 (after two seconds) timed_out=1 without inventing a completed result. A storage
-stat failure invalidates the runtime observation instead of exposing partial
+stat failure invalidates the storage observation instead of exposing partial
 usage/capacity as zero. Missing segment/index paths trigger one membership refresh
 and resample: completed retention can remove the segment, and truncate recreates
 its index before releasing the mutation lock. Persistent absence after that bounded
 retry still invalidates the observation; it is never counted as measured zero. Successfully
 measured capacity below the configured headroom threshold is different: it remains
-a valid runtime observation with actual free/total bytes and headroom readiness
+a valid storage observation with actual free/total bytes and headroom readiness
 `0`, while broker readiness and write admission still fail. Both Helm charts retain
 the disk-headroom alert and add `CursusObservationUnavailable` when any component's
 observation stays invalid for one minute, including initial absence, failure,

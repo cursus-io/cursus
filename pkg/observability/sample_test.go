@@ -17,6 +17,11 @@ func newSampleCollector(topics topicSource, groups groupSource, disk diskSource,
 func (c *sampleCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- gauge(c.ready, boolValue(c.readiness != nil && c.readiness.IsReady()))
 	metrics, err := c.sample(context.Background())
+	if err == nil && c.storageWorker != nil {
+		var storage []prometheus.Metric
+		storage, err = c.sampleStorage(context.Background())
+		metrics = append(metrics, storage...)
+	}
 	if err != nil {
 		ch <- prometheus.NewInvalidMetric(c.ready, err)
 		return
