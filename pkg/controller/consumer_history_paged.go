@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/coordinator"
+	"github.com/cursus-io/cursus/pkg/metrics"
 	"github.com/cursus-io/cursus/pkg/types"
 )
 
@@ -21,7 +23,10 @@ type consumerHistoryPagedSource struct {
 
 var _ coordinator.ConsumerMetadataIndexReader = (*consumerHistoryPagedSource)(nil)
 
-const consumerHistoryScanPageRecords = 128
+const (
+	consumerHistoryScanPageRecords = 128
+	consumerHistoryScanPageBytes   = 1 << 20
+)
 
 func newConsumerHistoryPagedSource(ctx context.Context, ch *CommandHandler, plan *consumerRecoveryPlan) *consumerHistoryPagedSource {
 	recordsPerSecond := ch.Config.ConsumerHistoryScanRecordsPerSecond
@@ -81,15 +86,55 @@ func (s *consumerHistoryPagedSource) ConsumerMetadataIndexIdentity(partition int
 }
 
 func (s *consumerHistoryPagedSource) ReadCommittedConsumerMetadata(name string, partition int, next uint64, max int) ([]types.Message, error) {
-	var messages []types.Message
-	err := s.withSource(func(source consumerHistorySource) (err error) {
-		messages, err = source.ReadCommittedConsumerMetadata(name, partition, next, min(max, consumerHistoryScanPageRecords))
-		return err
-	})
-	if err != nil {
-		return nil, err
+	if max <= 0 {
+		return nil, s.ctx.Err()
 	}
-	return messages, s.budget.wait(s.ctx, messages)
+	end := s.plan.ends[partition]
+	for cursor := next; cursor < end; {
+		var messages []types.Message
+		var scanNext uint64
+		var scannedRecords, payloadBytes, decodedBytes int
+		var local bool
+		err := s.withSource(func(source consumerHistorySource) (err error) {
+			local = source.views[partition] != nil
+			if !local {
+				messages, err = source.ReadCommittedConsumerMetadata(name, partition, cursor, min(max, consumerHistoryScanPageRecords))
+				scanNext = end
+				scannedRecords = len(messages)
+				payloadBytes = consumerHistoryPayloadBytes(messages)
+				decodedBytes = payloadBytes
+				return err
+			}
+			messages, scanNext, scannedRecords, payloadBytes, decodedBytes, err = source.views[partition].ReadCommittedMetadataPageThrough(cursor, end, min(max, consumerHistoryScanPageRecords), consumerHistoryScanPageRecords, consumerHistoryScanPageBytes)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		if local {
+			metrics.ConsumerHistoryReadRecords.Add(float64(scannedRecords - len(messages)))
+			metrics.ConsumerHistoryReadPayloadBytes.Add(float64(payloadBytes - consumerHistoryPayloadBytes(messages)))
+		}
+		if err := s.budget.waitWork(s.ctx, scannedRecords, decodedBytes); err != nil {
+			return nil, err
+		}
+		if len(messages) != 0 {
+			return messages, nil
+		}
+		if scanNext <= cursor {
+			return nil, fmt.Errorf("consumer history scan did not advance at %d:%d", partition, cursor)
+		}
+		cursor = scanNext
+	}
+	return nil, s.ctx.Err()
+}
+
+func consumerHistoryPayloadBytes(messages []types.Message) int {
+	bytes := 0
+	for _, message := range messages {
+		bytes += len(message.Key) + len(message.Payload)
+	}
+	return bytes
 }
 
 func (s *consumerHistoryPagedSource) ReadRawConsumerMetadataIndex(partition int, next uint64, max int) ([]types.Message, error) {
@@ -120,19 +165,21 @@ type consumerHistoryReadBudget struct {
 }
 
 func (b *consumerHistoryReadBudget) wait(ctx context.Context, messages []types.Message) error {
+	return b.waitWork(ctx, len(messages), consumerHistoryPayloadBytes(messages))
+}
+
+func (b *consumerHistoryReadBudget) waitWork(ctx context.Context, records, bytes int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(messages) == 0 {
+	if records == 0 && bytes == 0 {
 		return nil
 	}
 	if b.started.IsZero() {
 		b.started = time.Now()
 	}
-	b.records += int64(len(messages))
-	for _, message := range messages {
-		b.bytes += int64(len(message.Key) + len(message.Payload))
-	}
+	b.records += int64(records)
+	b.bytes += int64(bytes)
 	recordDelay := time.Duration(float64(b.records) / float64(b.recordsPerSecond) * float64(time.Second))
 	byteDelay := time.Duration(float64(b.bytes) / float64(b.bytesPerSecond) * float64(time.Second))
 	delay := max(recordDelay, byteDelay) - time.Since(b.started)

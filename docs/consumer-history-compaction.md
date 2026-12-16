@@ -282,10 +282,12 @@ rate or segment-creation rate. Transaction intent/control frames require the
 additional v7 retirement proof. Distinct deleted-group fences and reservation-decision
 state can still grow: this is not a bound on every consumer metadata workload.
 
-Certification now reads at most 128 records per local read-view callback and
-releases all local views before its next page. Each broker limits the combined
-certification passes to 2,000 returned records/s and 4 MiB/s of returned key
-and payload bytes by default. Configure `consumer.history.scan.records.per.second`
+Certification now scans at most 128 raw offsets per local read-view callback and
+caps decoded data at 1 MiB (except for one oversized record), including invisible
+transaction records. It releases
+all local views before the next page, even when a page returns no visible records.
+Each broker limits the combined certification passes to 2,000 scanned records/s
+and 4 MiB/s of decoded data by default. Configure `consumer.history.scan.records.per.second`
 and `consumer.history.scan.bytes.per.second` (or
 `CONSUMER_HISTORY_SCAN_RECORDS_PER_SECOND` and
 `CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND`) to lower these limits on a busy host.
