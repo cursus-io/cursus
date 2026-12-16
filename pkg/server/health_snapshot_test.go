@@ -135,7 +135,8 @@ func TestAllDiagnosticEndpointsRespondWhileStorageIsBlocked(t *testing.T) {
 			require.NoError(t, response.Body.Close())
 			require.Equal(t, want, response.StatusCode)
 			if path == "/metrics" {
-				require.Contains(t, string(body), `cursus_observation_in_progress{component="runtime"} 1`)
+				require.Contains(t, string(body), `cursus_observation_in_progress{component="storage"} 1`)
+				require.Contains(t, string(body), `cursus_observation_valid{component="runtime"} 1`)
 				require.Contains(t, string(body), `cursus_observation_in_progress{component="readiness"} 1`)
 				require.NotContains(t, string(body), "cursus_storage_bytes")
 			}

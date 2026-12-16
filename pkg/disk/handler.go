@@ -47,8 +47,10 @@ type DiskHandler struct {
 	partitionID           int
 	// Protected by mu. Unlike allocated AbsoluteOffset or regressing
 	// FlushedOffset, writtenTail remembers every successfully written offset.
-	writtenTail     uint64
-	contentRevision uint64
+	writtenTail       uint64
+	contentRevision   uint64
+	runtimeFilesMu    sync.Mutex // only acquired by storage observation
+	runtimeFilesCache runtimeFileCache
 	// Protected by mu and ioMu. Only a successful synchronous batch supplies
 	// this proof for skipping the FSM's repeat sync.
 	syncedBatch committedDataSync

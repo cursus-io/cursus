@@ -23,6 +23,14 @@ type RuntimeSnapshot struct {
 	FilesystemHeadroomOK  bool
 }
 
+// Only sealed files are cached. A content revision invalidates their sizes
+// before retention, compaction, truncate or bootstrap can rewrite the prefix.
+type runtimeFileCache struct {
+	revision uint64
+	sealed   map[uint64]int64
+	audit    int
+}
+
 // RuntimeSnapshot samples storage state and may block on filesystem calls or
 // locks shared with fsync. Call it only from a bounded background observer.
 func (dm *DiskManager) RuntimeSnapshot() RuntimeSnapshot {
@@ -56,12 +64,10 @@ func (dm *DiskManager) runtimeSnapshot(stat func(string) (os.FileInfo, error)) R
 			continue
 		}
 
-		files, missing := handler.runtimeFiles(stat)
-		if missing {
-			// Retention/truncation may change membership or recreate the index
-			// after we copy the segment list. Reconcile once with the mutation
-			// lock and resample the entire handler to avoid mixed byte counts.
-			// Persistent absence remains a failure; there is no retry loop.
+		files, retry := handler.runtimeFiles(stat)
+		if retry {
+			// Reconcile once if a mutation raced with stat. Persistent absence
+			// or another concurrent mutation still invalidates this observation.
 			files, _ = handler.runtimeFiles(stat)
 		}
 		snapshot.Segments += files.Segments
@@ -80,11 +86,31 @@ func (dm *DiskManager) runtimeSnapshot(stat func(string) (os.FileInfo, error)) R
 }
 
 func (d *DiskHandler) runtimeFiles(stat func(string) (os.FileInfo, error)) (RuntimeSnapshot, bool) {
+	d.runtimeFilesMu.Lock()
+	defer d.runtimeFilesMu.Unlock()
+
 	d.mu.Lock()
 	segments := append([]uint64(nil), d.segments...)
-	segments = append(segments, d.CurrentSegment)
+	active, revision := d.CurrentSegment, d.contentRevision
 	result := RuntimeSnapshot{PendingWrites: len(d.writeCh)}
 	d.mu.Unlock()
+
+	cache := &d.runtimeFilesCache
+	if cache.sealed == nil || cache.revision != revision {
+		*cache = runtimeFileCache{revision: revision, sealed: make(map[uint64]int64)}
+	}
+	// Recheck one sealed segment per pass to pick up external file changes
+	// without making all cached files expire in the same poll.
+	auditBase := active
+	for range len(segments) {
+		i := cache.audit % len(segments)
+		cache.audit = i + 1
+		if segments[i] != active {
+			auditBase = segments[i]
+			break
+		}
+	}
+	segments = append(segments, active)
 
 	missing := false
 	seen := make(map[uint64]struct{}, len(segments))
@@ -94,6 +120,12 @@ func (d *DiskHandler) runtimeFiles(stat func(string) (os.FileInfo, error)) (Runt
 		}
 		seen[base] = struct{}{}
 		result.Segments++
+		if bytes, cached := cache.sealed[base]; base != active && cached && base != auditBase {
+			result.Bytes += bytes
+			continue
+		}
+		var bytes int64
+		failures := result.StatFailures
 		for _, path := range []string{d.GetSegmentPath(base), d.GetIndexPath(base)} {
 			info, err := stat(path)
 			if err != nil {
@@ -101,10 +133,26 @@ func (d *DiskHandler) runtimeFiles(stat func(string) (os.FileInfo, error)) (Runt
 				result.StatFailures++
 				continue
 			}
-			result.Bytes += info.Size()
+			bytes += info.Size()
+		}
+		result.Bytes += bytes
+		if base != active {
+			if failures == result.StatFailures {
+				cache.sealed[base] = bytes
+			} else {
+				delete(cache.sealed, base)
+			}
 		}
 	}
-	return result, missing
+	d.mu.Lock()
+	changed := d.contentRevision != revision || d.CurrentSegment != active
+	d.mu.Unlock()
+	if changed {
+		// The sampled paths may now represent different files. In particular,
+		// never publish bytes measured on opposite sides of a prefix rewrite.
+		result.StatFailures++
+	}
+	return result, missing || changed
 }
 
 // Ready verifies that the configured log directory and active handlers are available.
