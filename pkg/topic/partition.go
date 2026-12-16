@@ -1289,12 +1289,13 @@ func (p *Partition) readVisibleCommittedBounded(offset uint64, max, maxBytes int
 	if lso < scanLimit {
 		scanLimit = lso
 	}
-	return p.readCommittedScanRangeBounded(offset, scanLimit, hwm, max, maxBytes, allowOversizedFirst, p.txnMarkers, resolver)
+	messages, decodedBytes, _, _, next, err := p.readCommittedScanRangeBounded(offset, scanLimit, hwm, max, maxBytes, allowOversizedFirst, p.txnMarkers, resolver)
+	return messages, decodedBytes, next, err
 }
 
-func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHWM uint64, maxVisible, maxBytes int, allowOversizedFirst bool, markers map[transactionMarkerKey]transactionMarkerInfo, resolver TransactionDecisionResolver) ([]types.Message, int, uint64, error) {
+func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHWM uint64, maxVisible, maxBytes int, allowOversizedFirst bool, markers map[transactionMarkerKey]transactionMarkerInfo, resolver TransactionDecisionResolver) ([]types.Message, int, int, int, uint64, error) {
 	if offset >= scanLimit {
-		return nil, 0, offset, nil
+		return nil, 0, 0, 0, offset, nil
 	}
 
 	capacity := maxVisible
@@ -1303,6 +1304,7 @@ func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHW
 	}
 	visible := make([]types.Message, 0, capacity)
 	decodedBytes := 0
+	scannedRecords, scannedPayloadBytes := 0, 0
 	current := offset
 	// Start with the caller's visible demand: eagerly decoding 1024 records for
 	// an eight-record fetch discards most of the work and repeats it next time.
@@ -1328,9 +1330,13 @@ func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHW
 		}
 		batch, batchBytes, err := p.readMessagesBounded(current, readMax, remainingBytes, allowOversizedFirst && decodedBytes == 0)
 		if err != nil {
-			return nil, decodedBytes, offset, err
+			return nil, decodedBytes, scannedRecords, scannedPayloadBytes, offset, err
 		}
 		decodedBytes += batchBytes
+		scannedRecords += len(batch)
+		for _, msg := range batch {
+			scannedPayloadBytes += len(msg.Key) + len(msg.Payload)
+		}
 		if len(batch) == 0 {
 			break
 		}
@@ -1339,7 +1345,7 @@ func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHW
 			if msg.Offset >= scanLimit {
 				// Compacted reads can return the first surviving record beyond
 				// this fixed boundary. A full batch must not retry that hole.
-				return visible, decodedBytes, scanLimit, nil
+				return visible, decodedBytes, scannedRecords, scannedPayloadBytes, scanLimit, nil
 			}
 			next := msg.Offset + 1
 			if next <= current {
@@ -1365,7 +1371,7 @@ func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHW
 			scanBatchSize = min(1024, maxVisible-len(visible))
 		}
 	}
-	return visible, decodedBytes, current, nil
+	return visible, decodedBytes, scannedRecords, scannedPayloadBytes, current, nil
 }
 
 func (p *Partition) indexTransactionMessage(msg types.Message) {

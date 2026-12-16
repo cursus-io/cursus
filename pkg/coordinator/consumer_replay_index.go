@@ -15,8 +15,10 @@ import (
 	"github.com/cursus-io/cursus/pkg/types"
 )
 
-// ConsumerMetadataIndexReader is optional. All methods run inside the same
-// committed read views and FSM fence as strict replay. Identity must include
+// ConsumerMetadataIndexReader is optional. Strict replay calls all methods
+// inside fixed committed read views and an FSM fence. History certification may
+// instead reopen views per bounded page when it fixes committed ends and checks
+// durable identities again before fenced publication. Identity must include
 // topic incarnation/lifecycle and a DURABLE prefix-mutation generation. Raw
 // reads must include invisible transactions, but exclude offsets at/after end.
 // Neither a remote transfer cache nor a process-local generation suffices.

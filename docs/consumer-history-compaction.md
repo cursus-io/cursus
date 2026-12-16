@@ -282,6 +282,22 @@ rate or segment-creation rate. Transaction intent/control frames require the
 additional v7 retirement proof. Distinct deleted-group fences and reservation-decision
 state can still grow: this is not a bound on every consumer metadata workload.
 
+Certification now scans at most 128 raw offsets per local read-view callback and
+caps decoded data at 1 MiB (except for one oversized record), including invisible
+transaction records. It releases
+all local views before the next page, even when a page returns no visible records.
+Each broker limits the combined certification passes to 2,000 scanned records/s
+and 4 MiB/s of decoded data by default. Configure `consumer.history.scan.records.per.second`
+and `consumer.history.scan.bytes.per.second` (or
+`CONSUMER_HISTORY_SCAN_RECORDS_PER_SECOND` and
+`CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND`) to lower these limits on a busy host.
+Both limits apply per broker; they are not a cluster-wide physical disk-I/O cap.
+Source identities, committed cuts, replay equivalence, and the final fenced
+installation checks still decide whether a scan may delete records. A changed
+source aborts the attempt and starts a fresh proof on the next pass. Large
+histories can therefore take longer to shrink, but certification does not hold
+partition read views while waiting for its budget.
+
 Observe `cursus_consumer_history_runs_total{result}` for completed/deferred/skipped
 attempts, `cursus_consumer_history_phase_seconds{phase}` for capture/certify/publish
 wall time, `cursus_consumer_history_source_records_total` and

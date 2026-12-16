@@ -210,33 +210,55 @@ func (v *PartitionReadView) ReadCommittedMetadata(offset uint64, max int) ([]typ
 // visibility boundary. Repeated pages can use one captured end even if normal
 // HWM advances; a marker beyond that end cannot make an earlier record visible.
 func (v *PartitionReadView) ReadCommittedMetadataThrough(offset, end uint64, max int) ([]types.Message, error) {
+	messages, _, _, _, _, err := v.readCommittedMetadataWindow(offset, end, end, max, 0)
+	return messages, err
+}
+
+// ReadCommittedMetadataPageThrough bounds the raw scan before visibility
+// filtering. The returned cursor advances even when every record is invisible.
+// The caller may release this view and resume at that cursor in a new view.
+func (v *PartitionReadView) ReadCommittedMetadataPageThrough(offset, end uint64, maxVisible, maxScanRecords, maxScanBytes int) ([]types.Message, uint64, int, int, int, error) {
+	if maxScanRecords <= 0 || maxScanBytes <= 0 {
+		return nil, offset, 0, 0, 0, fmt.Errorf("metadata scan page requires positive limits")
+	}
+	scanEnd := end
+	if offset < end && uint64(maxScanRecords) < end-offset {
+		scanEnd = offset + uint64(maxScanRecords)
+	}
+	messages, decodedBytes, scannedRecords, payloadBytes, next, err := v.readCommittedMetadataWindow(offset, scanEnd, end, min(maxVisible, maxScanRecords), maxScanBytes)
+	if err == nil && next == offset && offset < scanEnd {
+		next = scanEnd
+	}
+	return messages, next, scannedRecords, payloadBytes, decodedBytes, err
+}
+
+func (v *PartitionReadView) readCommittedMetadataWindow(offset, scanEnd, end uint64, max, maxBytes int) ([]types.Message, int, int, int, uint64, error) {
 	if err := v.check(); err != nil {
-		return nil, err
+		return nil, 0, 0, 0, offset, err
 	}
 	if v.snapshotCut != nil {
-		return nil, fmt.Errorf("snapshot cut views do not support committed metadata scans")
+		return nil, 0, 0, 0, offset, fmt.Errorf("snapshot cut views do not support committed metadata scans")
 	}
 	if !v.offline {
 		if err := v.p.RecoveryError(); err != nil {
-			return nil, err
+			return nil, 0, 0, 0, offset, err
 		}
 		if err := v.p.hwmReadinessError(); err != nil {
-			return nil, err
+			return nil, 0, 0, 0, offset, err
 		}
 	}
-	if end > v.CommittedEnd() {
-		return nil, fmt.Errorf("metadata end exceeds committed read view")
+	if scanEnd > end || end > v.CommittedEnd() {
+		return nil, 0, 0, 0, offset, fmt.Errorf("metadata end exceeds committed read view")
 	}
 	if offset < v.FirstOffset() {
-		return nil, &types.OffsetOutOfRangeError{Requested: offset, Earliest: v.FirstOffset(), Latest: end}
+		return nil, 0, 0, 0, offset, &types.OffsetOutOfRangeError{Requested: offset, Earliest: v.FirstOffset(), Latest: end}
 	}
 	if max <= 0 {
-		return nil, nil
+		return nil, 0, 0, 0, offset, nil
 	}
 	v.p.txnMarkerMu.RLock()
 	defer v.p.txnMarkerMu.RUnlock()
-	messages, _, _, err := v.p.readCommittedScanRangeBounded(offset, end, end, max, 0, true, v.p.txnMarkers, v.p.txnResolver)
-	return messages, err
+	return v.p.readCommittedScanRangeBounded(offset, scanEnd, end, max, maxBytes, true, v.p.txnMarkers, v.p.txnResolver)
 }
 func (v *PartitionReadView) OffsetRange() (PartitionOffsetRange, error) {
 	if err := v.check(); err != nil {
