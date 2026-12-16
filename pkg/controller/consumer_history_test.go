@@ -168,6 +168,21 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 		require.ErrorContains(t, err, "consumer transaction history activation pending")
 		require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_TRANSACTION_HISTORY_ACTIVATE:{"voters":["local"]}`)}))
 	}
+	if mode == "transactions" {
+		metadata, err := state.ConsumerMetadataRecoverySnapshot()
+		require.NoError(t, err)
+		scanPlan, err := h.prepareConsumerRecoveryPlan(context.Background(), metadata, -1, false)
+		require.NoError(t, err)
+		source := newConsumerHistoryPagedSource(context.Background(), h, scanPlan)
+		source.budget.recordsPerSecond, source.budget.bytesPerSecond = 1<<30, 1<<30
+		page, err := source.ReadRawConsumerMetadataIndex(0, 0, 1024)
+		require.NoError(t, err)
+		require.Len(t, page, consumerHistoryScanPageRecords, "one read must be a bounded page")
+		require.NoError(t, p.WithConsumerHistoryInstallation(context.Background(), func(*topic.PartitionReadView, func(disk.ConsumerHistorySegment, disk.ConsumerHistoryRemovalCertificate) (disk.CompactionResult, error)) error {
+			return nil
+		}), "the scan must release all read views before the next page")
+		scanPlan.close()
+	}
 	before := c.ExportState()
 	var removed int
 	for i := 0; i < 40; i++ {

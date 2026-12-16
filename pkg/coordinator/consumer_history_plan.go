@@ -69,8 +69,10 @@ func (r *historyPlanReader) ReadCommittedConsumerMetadata(topic string, p int, n
 	return r.read(topic, p, next, max)
 }
 
-// PrepareConsumerHistoryCompaction requires fixed ordinary read views for ALL
-// metadata partitions, FSM transition exclusion and an exclusive recovery lease.
+// PrepareConsumerHistoryCompaction requires a fixed committed cut and durable
+// source generation for ALL metadata partitions, FSM transition exclusion and
+// an exclusive recovery lease. Production reads can use page-scoped ordinary
+// views; changed source identities invalidate the final certificate.
 // It certifies a single half-open range. It never applies recovered state or
 // writes a cache. The caller must separately prove a durable cluster activation
 // and that this range is one atomically replaceable closed storage segment.

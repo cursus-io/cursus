@@ -96,6 +96,12 @@ func (cfg *Config) Normalize() {
 	if cfg.CompactionCheckIntervalMS <= 0 {
 		cfg.CompactionCheckIntervalMS = 300000
 	}
+	if cfg.ConsumerHistoryScanRecordsPerSecond <= 0 {
+		cfg.ConsumerHistoryScanRecordsPerSecond = 2000
+	}
+	if cfg.ConsumerHistoryScanBytesPerSecond <= 0 {
+		cfg.ConsumerHistoryScanBytesPerSecond = 4 << 20
+	}
 	if cfg.MinCleanableDirtyRatio <= 0 || cfg.MinCleanableDirtyRatio >= 1.0 {
 		cfg.MinCleanableDirtyRatio = 0.5
 	}

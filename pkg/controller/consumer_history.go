@@ -104,42 +104,41 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 			}
 		}
 		target, selected = chosen.partition, chosen.segment
-		first, end := selected.Range()
+		first, _ := selected.Range()
 		for _, candidate := range candidates {
-			start, stop := candidate.segment.Range()
+			start, _ := candidate.segment.Range()
 			if candidate.partition == target && start >= first {
 				segments = append(segments, candidate.segment)
-				end = stop
 			}
 		}
 		*cursor = consumerHistoryCursor{target, first, true}
-		var e error
-		counted := &consumerHistoryCountingReader{ConsumerMetadataIndexReader: consumerHistorySource{reader}}
-		defer func() {
-			metrics.ConsumerHistoryReadRecords.Add(float64(counted.records))
-			metrics.ConsumerHistoryReadPayloadBytes.Add(float64(counted.bytes))
-		}()
-		certificate, e = work.Prepare(counted, target, first, end)
-		if e == nil && len(segments) > 1 {
-			var safe bool
-			sweep, safe = certificate.Sweep()
-			if !safe {
-				// Replay equivalence of a whole prefix does not imply safe
-				// intermediate publications. Fall back to the original proof.
-				segments = segments[:1]
-				_, end = selected.Range()
-				certificate, e = work.Prepare(counted, target, first, end)
-			}
-		}
-		return e
+		return nil
 	})
-	metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("certify").Observe(time.Since(phaseStart).Seconds())
 	if err != nil {
 		return result, err
 	}
 	if target < 0 {
 		result.SkippedReason = "no_eligible_segments"
 		return result, nil
+	}
+	first, end := selected.Range()
+	if len(segments) > 1 {
+		_, end = segments[len(segments)-1].Range()
+	}
+	counted := &consumerHistoryCountingReader{ConsumerMetadataIndexReader: newConsumerHistoryPagedSource(ctx, ch, plan)}
+	certificate, err = work.Prepare(counted, target, first, end)
+	if err == nil && len(segments) > 1 {
+		var safe bool
+		sweep, safe = certificate.Sweep()
+		if !safe {
+			segments = segments[:1]
+			_, end = selected.Range()
+			certificate, err = work.Prepare(counted, target, first, end)
+		}
+	}
+	metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("certify").Observe(time.Since(phaseStart).Seconds())
+	if err != nil {
+		return result, err
 	}
 	if sweep == nil && certificate.RemovalCount() == 0 && !selected.Empty() {
 		result.SkippedReason = "no_superseded_records"
@@ -310,9 +309,13 @@ type consumerHistoryCountingReader struct {
 
 func (r *consumerHistoryCountingReader) observe(messages []types.Message) {
 	r.records += int64(len(messages))
+	var bytes int64
 	for _, m := range messages {
-		r.bytes += int64(len(m.Key) + len(m.Payload))
+		bytes += int64(len(m.Key) + len(m.Payload))
 	}
+	r.bytes += bytes
+	metrics.ConsumerHistoryReadRecords.Add(float64(len(messages)))
+	metrics.ConsumerHistoryReadPayloadBytes.Add(float64(bytes))
 }
 func (r *consumerHistoryCountingReader) ReadCommittedConsumerMetadata(topic string, p int, offset uint64, max int) ([]types.Message, error) {
 	messages, err := r.ConsumerMetadataIndexReader.ReadCommittedConsumerMetadata(topic, p, offset, max)
