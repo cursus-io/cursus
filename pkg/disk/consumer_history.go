@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"reflect"
 	"sort"
 	"sync/atomic"
 
@@ -97,14 +96,22 @@ func (d *DiskHandler) ConsumerHistorySegments(ctx context.Context, committed uin
 // fences; the partition owns visibility exclusion. The ordinary key compactor
 // remains forbidden on distributed internal metadata.
 func (d *DiskHandler) RewriteConsumerHistory(ctx context.Context, segment ConsumerHistorySegment, removed []types.Message) (result CompactionResult, err error) {
-	return d.rewriteConsumerHistory(ctx, segment, removed, nil)
+	fingerprints := make([]types.ConsumerHistoryRemoval, 0, len(removed))
+	for _, message := range removed {
+		fingerprint, err := types.NewConsumerHistoryRemoval(message)
+		if err != nil {
+			return result, err
+		}
+		fingerprints = append(fingerprints, fingerprint)
+	}
+	return d.rewriteConsumerHistory(ctx, segment, fingerprints, nil)
 }
 
 // ConsumerHistoryRemovalCertificate is a detached coordinator proof, validated
 // under the live FSM fence immediately before installation. The ordinary API
 // above continues to reject every physical transaction frame.
 type ConsumerHistoryRemovalCertificate interface {
-	RemovedRecords() []types.Message
+	Removals() []types.ConsumerHistoryRemoval
 	PermitsTransactionRemoval(types.Message) bool
 }
 
@@ -112,10 +119,10 @@ func (d *DiskHandler) RewriteCertifiedConsumerHistory(ctx context.Context, segme
 	if certificate == nil {
 		return CompactionResult{}, fmt.Errorf("missing consumer history certificate")
 	}
-	return d.rewriteConsumerHistory(ctx, segment, certificate.RemovedRecords(), certificate.PermitsTransactionRemoval)
+	return d.rewriteConsumerHistory(ctx, segment, certificate.Removals(), certificate.PermitsTransactionRemoval)
 }
 
-func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment ConsumerHistorySegment, removed []types.Message, permitTransaction func(types.Message) bool) (result CompactionResult, err error) {
+func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment ConsumerHistorySegment, removed []types.ConsumerHistoryRemoval, permitTransaction func(types.Message) bool) (result CompactionResult, err error) {
 	if segment.owner != d || segment.first >= segment.end {
 		return result, ErrStaleContentGeneration
 	}
@@ -133,9 +140,9 @@ func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment Consum
 	if atomic.LoadInt32(&d.activeReaders) > 0 {
 		return result, errCompactionReadersActive
 	}
-	remove := make(map[uint64]types.Message, len(removed))
+	remove := make(map[uint64]types.ConsumerHistoryRemoval, len(removed))
 	for _, m := range removed {
-		if m.Offset < segment.first || m.Offset >= segment.end || m.Key == "" && m.TransactionMarker == types.TransactionMarkerNone {
+		if m.Offset < segment.first || m.Offset >= segment.end {
 			return result, fmt.Errorf("invalid history removal range")
 		}
 		if _, exists := remove[m.Offset]; exists {
@@ -160,14 +167,17 @@ func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment Consum
 		result.RecordsScanned++
 		if m, ok := remove[frame.message.Offset]; ok {
 			original := retainedMessage(frame.message)
-			// Ordinary ReadMessages omits transport topic/partition fields. The
-			// unforgeable segment witness already binds the physical handler.
-			original.Topic, original.Partition = "", 0
-			m.Topic, m.Partition = "", 0
-			if !reflect.DeepEqual(original, m) {
+			if original.Key == "" && original.TransactionMarker == types.TransactionMarkerNone {
+				return fmt.Errorf("invalid history removal frame")
+			}
+			digest, err := types.ConsumerHistoryDigest(original)
+			if err != nil {
+				return err
+			}
+			if digest != m.Digest || m.TransactionalID != original.TransactionalID || m.Epoch != original.Epoch || m.TransactionMarker != original.TransactionMarker {
 				return fmt.Errorf("history removal does not match original frame")
 			}
-			if hasTransactionMetadata(frame.message) && (permitTransaction == nil || !permitTransaction(m)) {
+			if hasTransactionMetadata(frame.message) && (permitTransaction == nil || !permitTransaction(original)) {
 				return fmt.Errorf("history transaction removal lacks retirement certificate")
 			}
 			matched++

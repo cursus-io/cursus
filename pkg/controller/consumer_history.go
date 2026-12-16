@@ -141,7 +141,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		result.SkippedReason = "no_eligible_segments"
 		return result, nil
 	}
-	if sweep == nil && len(certificate.RemovedRecords()) == 0 && !selected.Empty() {
+	if sweep == nil && certificate.RemovalCount() == 0 && !selected.Empty() {
 		result.SkippedReason = "no_superseded_records"
 		return result, nil
 	}
@@ -246,7 +246,7 @@ func (ch *CommandHandler) publishConsumerHistorySegment(ctx context.Context, pla
 						return e
 					}
 					var e error
-					if len(certificate.RemovedRecords()) != 0 || selected.Empty() {
+					if certificate.RemovalCount() != 0 || selected.Empty() {
 						selected, e = view.RefreshConsumerHistorySegment(ctx, selected)
 						if e != nil {
 							return e

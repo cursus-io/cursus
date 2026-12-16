@@ -56,19 +56,20 @@ type replayIndexKey struct{ group, kind, topic string }
 
 type indexedMetadataReader struct {
 	*boundedMetadataReader
-	source                 ConsumerMetadataIndexReader
-	path                   string
-	index                  consumerReplayIndex
-	cached                 *consumerReplayIndex
-	selected               map[replayIndexKey]consumerReplayIndexRecord
-	epochs                 map[string]uint64
-	eligible               bool
-	readRecords, readBytes int
-	cacheBytes             int
-	transactionChecks      int
-	cachedRecords          []consumerReplayIndexRecord
-	visibleTransactions    []consumerReplayIndexRecord
-	ordinarySources        map[string]map[int]struct{}
+	source                    ConsumerMetadataIndexReader
+	path                      string
+	index                     consumerReplayIndex
+	cached                    *consumerReplayIndex
+	selected                  map[replayIndexKey]consumerReplayIndexRecord
+	epochs                    map[string]uint64
+	eligible                  bool
+	discardTransactionHistory bool
+	readRecords, readBytes    int
+	cacheBytes                int
+	transactionChecks         int
+	cachedRecords             []consumerReplayIndexRecord
+	visibleTransactions       []consumerReplayIndexRecord
+	ordinarySources           map[string]map[int]struct{}
 }
 
 func (c *Coordinator) newIndexedMetadataReader(reader ConsumerMetadataCommittedReader, bounded *boundedMetadataReader, baseline map[string]*GroupStateSnapshot, load bool) *indexedMetadataReader {
@@ -229,7 +230,7 @@ func replayIndexRecordKey(record ConsumerMetadataRecord) replayIndexKey {
 func (r *indexedMetadataReader) observe(p int, messages []types.Message, suffix bool) error {
 	for _, m := range messages {
 		if indexHistoryTransaction(m) {
-			if m.TransactionMarker == types.TransactionMarkerNone {
+			if m.TransactionMarker == types.TransactionMarkerNone && !r.discardTransactionHistory {
 				r.visibleTransactions = append(r.visibleTransactions, consumerReplayIndexRecord{p, m})
 			}
 			continue

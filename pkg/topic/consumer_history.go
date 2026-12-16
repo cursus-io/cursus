@@ -90,9 +90,9 @@ func (p *Partition) WithConsumerHistoryInstallation(ctx context.Context, fn func
 			p.visibilityGeneration++
 			if err == nil {
 				p.txnMarkerMu.Lock()
-				for _, m := range certificate.RemovedRecords() {
-					key := messageTransactionMarkerKey(m)
-					if marker, ok := p.txnMarkers[key]; ok && m.TransactionMarker != "" && marker.offset == m.Offset {
+				for _, removal := range certificate.Removals() {
+					key := transactionMarkerKey{transactionalID: removal.TransactionalID, epoch: removal.Epoch}
+					if marker, ok := p.txnMarkers[key]; ok && removal.TransactionMarker != "" && marker.offset == removal.Offset {
 						delete(p.txnMarkers, key)
 						delete(p.txnOpenOffsets, key)
 					}

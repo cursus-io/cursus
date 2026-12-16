@@ -38,7 +38,7 @@ func TestConsumerHistoryPlanRejectsDivergentVisibility(t *testing.T) {
 
 func applyHistoryPlanToFixture(r *replayIndexTestReader, plan *ConsumerHistoryCompactionPlan) {
 	removed := make(map[uint64]bool)
-	for _, m := range plan.RemovedRecords() {
+	for _, m := range plan.Removals() {
 		removed[m.Offset] = true
 	}
 	var retained []types.Message
@@ -168,7 +168,7 @@ func TestConsumerHistoryFilteredCursorDoesNotSurviveFailedAttempt(t *testing.T) 
 	plan, err = c.PrepareConsumerHistoryCompaction(r, 0, 0, 2201)
 	require.NoError(t, err)
 	require.Equal(t, 3, pass, "retry must start all passes from the original committed start")
-	require.Len(t, plan.RemovedRecords(), 2199)
+	require.Len(t, plan.Removals(), 2199)
 	records, _ := plan.ReadWork()
 	require.Equal(t, int64(3*2201), records)
 }
@@ -239,7 +239,7 @@ func TestConsumerHistoryPlanSegmentRangeAndCacheIndependence(t *testing.T) {
 			require.Len(t, plan.removed, 20)
 			require.Equal(t, uint64(20), plan.removed[0].Offset)
 			require.Equal(t, uint64(39), plan.removed[19].Offset)
-			copy := plan.RemovedRecords()
+			copy := plan.Removals()
 			copy[0].Offset = 999
 			require.Equal(t, uint64(20), plan.removed[0].Offset)
 		})
