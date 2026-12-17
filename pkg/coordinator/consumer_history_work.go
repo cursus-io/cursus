@@ -83,10 +83,19 @@ func (c *Coordinator) copyConsumerHistoryWorkLocked(stamp consumerMetadataReplay
 }
 
 func (w *ConsumerHistoryWork) Prepare(source ConsumerMetadataIndexReader, partition int, first, end uint64) (*ConsumerHistoryCompactionPlan, error) {
+	return w.prepare(source, partition, first, end, false)
+}
+
+// PrepareSweep certifies a prefix for individually durable publications.
+func (w *ConsumerHistoryWork) PrepareSweep(source ConsumerMetadataIndexReader, partition int, first, end uint64) (*ConsumerHistoryCompactionPlan, error) {
+	return w.prepare(source, partition, first, end, true)
+}
+
+func (w *ConsumerHistoryWork) prepare(source ConsumerMetadataIndexReader, partition int, first, end uint64, orderedSweep bool) (*ConsumerHistoryCompactionPlan, error) {
 	if w == nil || w.proof == nil {
 		return nil, fmt.Errorf("missing consumer history work")
 	}
-	plan, err := w.proof.PrepareConsumerHistoryCompaction(source, partition, first, end)
+	plan, err := w.proof.prepareConsumerHistoryCompaction(source, partition, first, end, orderedSweep)
 	if err != nil {
 		return nil, err
 	}

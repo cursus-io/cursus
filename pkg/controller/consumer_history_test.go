@@ -47,7 +47,7 @@ func TestConsumerHistoryPublicationYieldsAndCancels(t *testing.T) {
 }
 
 func TestConsumerHistoryControllerPublishesAndRestores(t *testing.T) {
-	for _, mode := range []string{"local", "nonreplica", "transactions"} {
+	for _, mode := range []string{"local", "nonreplica", "transactions", "multi_source"} {
 		t.Run(mode, func(t *testing.T) { testConsumerHistoryController(t, mode) })
 	}
 }
@@ -136,6 +136,19 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 	metadata := state.GetPartitionMetadata(config.ConsumerOffsetsTopicName + "-0")
 	metadata.CommittedHWM = end
 	applyProjectionMetadata(t, state, 0, metadata)
+	if mode == "multi_source" {
+		// An ordinary registration on the second partition puts the group
+		// on both sources while the offsets history is on the first.
+		registration := coordinator.ConsumerMetadataRecord{Version: 1, Type: coordinator.ConsumerMetadataRecordRegistration, Group: "g", Topic: "orders", Epoch: 1, PartitionCount: 1, Timestamp: time.Unix(1, 0)}
+		other, err := tm.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(1)
+		require.NoError(t, err)
+		require.NoError(t, other.ReplicaAppend([]types.Message{consumerMetadataMessage(t, registration, 0)}))
+		other.FlushDisk()
+		require.NoError(t, other.ApplyReplicaHWM(1))
+		m := state.GetPartitionMetadata(config.ConsumerOffsetsTopicName + "-1")
+		m.CommittedHWM = 1
+		applyProjectionMetadata(t, state, 1, m)
+	}
 	var stages int
 	if remote {
 		require.Nil(t, state.Apply(&raft.Log{Data: []byte(`REGISTER:{"id":"remote","addr":"127.0.0.1:7001","status":"active","incarnation_id":"remote-process","lifecycle_protocol":10,"recovery_protocol":2}`)}))
@@ -185,7 +198,11 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 	}
 	before := c.ExportState()
 	var removed int
-	for i := 0; i < 40; i++ {
+	passes := 40
+	if mode == "multi_source" {
+		passes = 1
+	}
+	for i := 0; i < passes; i++ {
 		result, err = h.compactConsumerHistory(context.Background(), &cursor)
 		require.NoError(t, err)
 		removed += result.RecordsRemoved

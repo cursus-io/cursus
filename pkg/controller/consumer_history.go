@@ -122,11 +122,13 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		return result, nil
 	}
 	first, end := selected.Range()
+	prepare := work.Prepare
 	if len(segments) > 1 {
 		_, end = segments[len(segments)-1].Range()
+		prepare = work.PrepareSweep
 	}
 	counted := &consumerHistoryCountingReader{ConsumerMetadataIndexReader: newConsumerHistoryPagedSource(ctx, ch, plan)}
-	certificate, err = work.Prepare(counted, target, first, end)
+	certificate, err = prepare(counted, target, first, end)
 	if err == nil && len(segments) > 1 {
 		var safe bool
 		sweep, safe = certificate.Sweep()

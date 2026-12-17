@@ -21,7 +21,7 @@ func (r *historySweepReader) ConsumerMetadataIndexIdentity(p int) (string, error
 }
 
 func TestConsumerHistorySweepEveryIntermediateReplay(t *testing.T) {
-	for _, mode := range []string{"ordinary", "transaction", "cross_partition_transaction"} {
+	for _, mode := range []string{"ordinary", "transaction", "cross_partition_transaction", "mixed_ordinary_transaction"} {
 		t.Run(mode, func(t *testing.T) {
 			transactions := mode != "ordinary"
 			c, base := newIndexFixture(t, 1000)
@@ -40,16 +40,25 @@ func TestConsumerHistorySweepEveryIntermediateReplay(t *testing.T) {
 				base.messages[0] = base.messages[0][2:]
 				base.end[1] = 2
 			}
+			mixed := mode == "mixed_ordinary_transaction"
+			if mixed {
+				base.messages[1] = []types.Message{base.messages[0][0]}
+				base.end[1] = 1
+			}
 			reader := &historySweepReader{source, base.identity}
 			source = reader
 			full, err := c.PrepareFullConsumerMetadataReplay(source)
 			require.NoError(t, err)
-			whole, err := c.PrepareConsumerHistoryCompaction(source, 0, 0, end)
+			whole, err := c.prepareConsumerHistoryCompaction(source, 0, 0, end, mixed)
 			require.NoError(t, err)
 			sweep, safe := whole.Sweep()
 			require.True(t, safe)
 			work, _ := whole.ReadWork()
-			require.Equal(t, int64(3*end), work)
+			records := end
+			if mixed {
+				records++
+			}
+			require.Equal(t, int64(3*records), work)
 			for first := uint64(0); first < end; {
 				// Single-frame segments deliberately separate intent and marker.
 				width := uint64(17)
@@ -81,6 +90,105 @@ func TestConsumerHistorySweepEveryIntermediateReplay(t *testing.T) {
 			require.Len(t, base.messages[0], want)
 		})
 	}
+}
+
+func TestConsumerHistorySweepMixedSourcesEveryIntermediateReplay(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		legacy    bool
+		unordered bool
+	}{
+		{name: "ordered_offsets"},
+		{name: "covered_legacy_prefix", legacy: true},
+		{name: "unordered_offsets", unordered: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, base := newIndexFixture(t, 40)
+			if test.unordered {
+				first, second := base.messages[0][1], base.messages[0][2]
+				first.Offset, second.Offset = second.Offset, first.Offset
+				base.messages[0][1], base.messages[0][2] = second, first
+			}
+			// A duplicate registration could be removed from a single atomic
+			// range. Leave both registrations when only offsets are proven safe.
+			duplicate := base.messages[0][0]
+			duplicate.Offset = 41
+			base.messages[0] = append(base.messages[0], duplicate)
+			base.messages[1] = []types.Message{
+				encodedMetadataMessage(t, replayOffset("g", 1, 1, 1), 0),
+				encodedMetadataMessage(t, replayOffset("g", 1, 41, 41), 1),
+			}
+
+			var prefix uint64
+			if test.legacy {
+				prefix = 1
+				for i := range base.messages[0] {
+					base.messages[0][i].Offset++
+				}
+				covered := types.Message{Key: "legacy", Payload: "{\"group\":\"g\",\"topic\":\"events\",\"partition\":0,\"offset\":0}"}
+				base.messages[0] = append([]types.Message{covered}, base.messages[0]...)
+				c.checkpointStartOffsets = make([]uint64, c.offsetTopicPartitionCount)
+				c.checkpointStartOffsets[0] = prefix
+			}
+			end := uint64(len(base.messages[0]))
+			base.end = map[int]uint64{0: end, 1: 2}
+			reader := &historySweepReader{base, base.identity}
+
+			full, err := c.PrepareFullConsumerMetadataReplay(reader)
+			require.NoError(t, err)
+			whole, err := c.prepareConsumerHistoryCompaction(reader, 0, 0, end, true)
+			require.NoError(t, err)
+			sweep, ok := whole.Sweep()
+			require.True(t, ok)
+			require.Len(t, whole.Removals(), 39)
+			work, _ := whole.ReadWork()
+			require.EqualValues(t, 3*(end+2)-prefix, work)
+			for first := uint64(0); first < end; {
+				stop := min(first+5, end)
+				proof, err := sweep.Segment(first, stop)
+				require.NoError(t, err)
+				require.NoError(t, c.ValidateConsumerHistoryCompaction(reader, proof))
+				applyHistoryPlanToFixture(base, proof)
+				reader.identity = fmt.Sprintf("own-publication-%d", stop)
+				require.NoError(t, sweep.Published(proof, reader.identity))
+
+				replayed, err := c.PrepareFullConsumerMetadataReplay(reader)
+				require.NoError(t, err)
+				require.Equal(t, full.scratch.ExportState(), replayed.scratch.ExportState())
+				require.Equal(t, full.scratch.metadataSources, replayed.scratch.metadataSources)
+				first = stop
+			}
+			var offsets []uint64
+			for _, record := range base.messages[0] {
+				offsets = append(offsets, record.Offset)
+			}
+			want := []uint64{prefix, 40 + prefix, 41 + prefix}
+			if test.legacy {
+				want = append([]uint64{0}, want...)
+			}
+			require.Equal(t, want, offsets)
+		})
+	}
+}
+
+func TestConsumerHistorySweepFallsBackWhenOnlyMixedRegistrationsCanBeRemoved(t *testing.T) {
+	c, r := newIndexFixture(t, 0)
+	duplicate := r.messages[0][0]
+	duplicate.Offset = 1
+	r.messages[0] = append(r.messages[0], duplicate)
+	r.messages[1] = []types.Message{r.messages[0][0]}
+	r.end = map[int]uint64{0: 2, 1: 1}
+
+	sweepPlan, err := c.prepareConsumerHistoryCompaction(r, 0, 0, 2, true)
+	require.NoError(t, err)
+	_, ok := sweepPlan.Sweep()
+	require.False(t, ok)
+	require.Empty(t, sweepPlan.Removals())
+
+	atomic, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, 2)
+	require.NoError(t, err)
+	require.Len(t, atomic.Removals(), 1)
+	require.EqualValues(t, 1, atomic.Removals()[0].Offset)
 }
 
 func TestConsumerHistorySweepCannotSkipIntentOrAcceptExternalMutation(t *testing.T) {
