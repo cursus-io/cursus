@@ -1,0 +1,235 @@
+package disk
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+
+	"github.com/cursus-io/cursus/pkg/config"
+	"github.com/cursus-io/cursus/pkg/types"
+	"github.com/cursus-io/cursus/util"
+)
+
+const (
+	historyDigestSuffix     = ".history"
+	historyDigestMagic      = "cursus-consumer-history-digests-v1\n"
+	historyDigestEntrySize  = 8 + sha256.Size
+	maxHistoryDigestEntries = 1 << 18
+)
+
+var ErrConsumerHistoryProofUnavailable = errors.New("consumer history proof unavailable")
+
+type historyDigest struct {
+	offset uint64
+	digest [sha256.Size]byte
+}
+
+func historyRecordDigest(message types.DiskMessage) ([sha256.Size]byte, error) {
+	data, err := util.SerializeDiskMessage(message)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(data), nil
+}
+
+func historyDigestPath(logPath string, size int64) string {
+	return compactionMarkerPath(logPath, size) + historyDigestSuffix
+}
+
+func writeHistoryDigests(path string, entries []historyDigest) error {
+	data := make([]byte, 0, len(historyDigestMagic)+len(entries)*historyDigestEntrySize+sha256.Size)
+	data = append(data, historyDigestMagic...)
+	for _, entry := range entries {
+		data = binary.BigEndian.AppendUint64(data, entry.offset)
+		data = append(data, entry.digest[:]...)
+	}
+	checksum := sha256.Sum256(data)
+	// #nosec G304 -- fixed staging path derived from the local compacted log.
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = file.Write(append(data, checksum[:]...)); err == nil {
+		err = file.Sync()
+	}
+	return errors.Join(err, file.Close())
+}
+
+func readHistoryDigests(path string) ([]historyDigest, error) {
+	// #nosec G304 -- the companion evidence path is derived from a local log.
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrConsumerHistoryProofUnavailable
+		}
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	const max = len(historyDigestMagic) + maxHistoryDigestEntries*historyDigestEntrySize + sha256.Size
+	data, err := io.ReadAll(io.LimitReader(file, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < len(historyDigestMagic)+sha256.Size || len(data) > max ||
+		string(data[:len(historyDigestMagic)]) != historyDigestMagic {
+		return nil, ErrConsumerHistoryProofUnavailable
+	}
+	body, checksum := data[:len(data)-sha256.Size], data[len(data)-sha256.Size:]
+	if sha256.Sum256(body) != [sha256.Size]byte(checksum) {
+		return nil, ErrConsumerHistoryProofUnavailable
+	}
+	body = body[len(historyDigestMagic):]
+	if len(body) == 0 || len(body)%historyDigestEntrySize != 0 {
+		return nil, ErrConsumerHistoryProofUnavailable
+	}
+	entries := make([]historyDigest, 0, len(body)/historyDigestEntrySize)
+	for len(body) != 0 {
+		offset := binary.BigEndian.Uint64(body)
+		if len(entries) != 0 && offset <= entries[len(entries)-1].offset {
+			return nil, ErrConsumerHistoryProofUnavailable
+		}
+		entries = append(entries, historyDigest{offset: offset, digest: [sha256.Size]byte(body[8:historyDigestEntrySize])})
+		body = body[historyDigestEntrySize:]
+	}
+	return entries, nil
+}
+
+// mergePrunedHistoryDigests extends the predecessor before its successor is
+// removed. Entries beyond the predecessor's old logical end are ignored until
+// deletion commits. The suffix check permits retry after an interrupted merge.
+func mergePrunedHistoryDigests(previous string, previousSize int64, empty string, base uint64) (bool, error) {
+	suffix, err := readHistoryDigests(historyDigestPath(empty, 0))
+	if errors.Is(err, ErrConsumerHistoryProofUnavailable) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	path := historyDigestPath(previous, previousSize)
+	prefix, err := readHistoryDigests(path)
+	if err != nil && !errors.Is(err, ErrConsumerHistoryProofUnavailable) {
+		return false, err
+	}
+	at := sort.Search(len(prefix), func(i int) bool { return prefix[i].offset >= base })
+	if at != len(prefix) {
+		return slices.Equal(prefix[at:], suffix), nil
+	}
+	if len(suffix) > maxHistoryDigestEntries-len(prefix) || suffix[0].offset < base {
+		return false, nil
+	}
+	temp := path + ".compacting"
+	_ = os.Remove(temp)
+	defer func() { _ = os.Remove(temp) }()
+	if err := writeHistoryDigests(temp, append(prefix, suffix...)); err != nil {
+		return false, err
+	}
+	if err := replaceCompactedFile(temp, path); err != nil {
+		return false, err
+	}
+	return true, syncDirectory(filepath.Dir(path))
+}
+
+func chainHistoryDigest(previous, record [sha256.Size]byte) [sha256.Size]byte {
+	var entry [2 * sha256.Size]byte
+	copy(entry[:sha256.Size], previous[:])
+	copy(entry[sha256.Size:], record[:])
+	return sha256.Sum256(entry[:])
+}
+
+// ConsumerHistoryPrefixDigest includes an original-record hash for every
+// logical offset. Only a certified, size-bound companion file can account for
+// missing offsets. Old segment marks still authorize the physical scan, but
+// cannot authenticate the content of a missing record.
+func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, end uint64) (string, ContentGeneration, error) {
+	if ctx == nil {
+		return "", ContentGeneration{}, fmt.Errorf("consumer history proof requires context")
+	}
+	if d.topicName != config.ConsumerOffsetsTopicName {
+		return "", ContentGeneration{}, ErrConsumerHistoryProofUnavailable
+	}
+	unlock, err := lockProofContext(ctx, &d.retainedPageMu)
+	if err != nil {
+		return "", ContentGeneration{}, err
+	}
+	cursor, _, err := d.retainedPageSnapshot(ctx, start, end)
+	unlock()
+	if err != nil {
+		return "", ContentGeneration{}, err
+	}
+	if start != cursor.Anchor || cursor.End != start {
+		return "", ContentGeneration{}, ErrConsumerHistoryProofUnavailable
+	}
+	generation := cursor.Generation
+	chain := sha256.Sum256(binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-v1\x00"), start))
+	var sidecar []historyDigest
+	var sidecarBase uint64
+	var loaded bool
+	for {
+		batch, err := d.captureRetainedPage(ctx, cursor, rawFrameBudget{
+			Bytes: retainedPageChunkBytes, Records: retainedPageChunkRecords, SegmentTransitions: retainedPageChunkTransitions,
+		})
+		if err != nil {
+			return "", ContentGeneration{}, err
+		}
+		for _, frame := range batch.Frames {
+			if err := ctx.Err(); err != nil {
+				return "", ContentGeneration{}, err
+			}
+			next, message, included, done, err := d.validateRawFrame(cursor, frame, rawFramesMarkedGaps, end, batch.Tail)
+			if err != nil {
+				return "", ContentGeneration{}, err
+			}
+			gapEnd := next.End
+			if included {
+				gapEnd = message.Offset
+			}
+			if gapEnd > cursor.End {
+				if !loaded || sidecarBase != frame.Base {
+					sidecar, err = readHistoryDigests(historyDigestPath(d.GetSegmentPath(frame.Base), frame.Size))
+					if err != nil {
+						return "", ContentGeneration{}, fmt.Errorf("%w: %v", ErrConsumerHistoryProofUnavailable, err)
+					}
+					sidecarBase, loaded = frame.Base, true
+				}
+				first := sort.Search(len(sidecar), func(i int) bool { return sidecar[i].offset >= cursor.End })
+				for offset := cursor.End; offset < gapEnd; offset++ {
+					if first == len(sidecar) || sidecar[first].offset != offset {
+						return "", ContentGeneration{}, ErrConsumerHistoryProofUnavailable
+					}
+					chain = chainHistoryDigest(chain, sidecar[first].digest)
+					first++
+				}
+			}
+			if included {
+				digest, err := historyRecordDigest(message)
+				if err != nil {
+					return "", ContentGeneration{}, err
+				}
+				chain = chainHistoryDigest(chain, digest)
+			}
+			cursor = next
+			if done {
+				if err := d.CheckContentGenerationContext(ctx, generation); err != nil {
+					return "", ContentGeneration{}, err
+				}
+				final := binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-end-v1\x00"), end)
+				sum := sha256.Sum256(append(final, chain[:]...))
+				return hex.EncodeToString(sum[:]), generation, nil
+			}
+		}
+		if batch.Err != nil {
+			return "", ContentGeneration{}, batch.Err
+		}
+		if len(batch.Frames) == 0 {
+			return "", ContentGeneration{}, fmt.Errorf("consumer history proof did not progress from %d", cursor.End)
+		}
+	}
+}

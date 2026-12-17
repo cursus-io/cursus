@@ -1,0 +1,16 @@
+services:
+  broker-1:
+    environment: &restart-environment
+      # Allow either Raft leader to activate the protocol without running a sweep.
+      CONSUMER_HISTORY_COMPACTION_ENABLED: "true"
+      LOG_COMPACTION_CHECK_INTERVAL_MS: "900000"
+      LEADER_REBALANCE_ENABLED: "false"
+      LOG_SEGMENT_BYTES: "32768"
+  broker-2:
+    command: ["./broker", "--segment-roll-time-ms", "1000", "--log-level", "debug"]
+    environment:
+      <<: *restart-environment
+      CONSUMER_HISTORY_COMPACTION_ENABLED: "${CURSUS_RESTART_HISTORY_COMPACTION:-false}"
+      LOG_COMPACTION_CHECK_INTERVAL_MS: "1000"
+  broker-3:
+    environment: *restart-environment

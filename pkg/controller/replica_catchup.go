@@ -8,6 +8,7 @@ import (
 	clusterController "github.com/cursus-io/cursus/pkg/cluster/controller"
 	replicationFSM "github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
 	"github.com/cursus-io/cursus/pkg/config"
+	"github.com/cursus-io/cursus/pkg/disk"
 	"github.com/cursus-io/cursus/pkg/topic"
 )
 
@@ -101,8 +102,22 @@ func (ch *CommandHandler) applyReplicaCatchupRequest(ctx context.Context, reques
 		if err != nil {
 			return err
 		}
-		if actual.Proof != *prefix {
+		physical := *prefix
+		physical.HistoryDigest = ""
+		if actual.Proof != physical {
 			return fmt.Errorf("local retained prefix changed before recovery")
+		}
+		if prefix.HistoryDigest != "" {
+			digest, generation, err := partition.ReplicaConsumerHistoryDigest(ctx, prefix.Start, prefix.End)
+			if err != nil {
+				return err
+			}
+			if generation != actual.ContentGeneration {
+				return disk.ErrStaleContentGeneration
+			}
+			if digest != prefix.HistoryDigest {
+				return fmt.Errorf("local consumer history proof changed before recovery")
+			}
 		}
 	}
 	if batch.TruncateTo != nil {

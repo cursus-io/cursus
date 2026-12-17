@@ -1,0 +1,117 @@
+package disk
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/cursus-io/cursus/pkg/config"
+	"github.com/cursus-io/cursus/pkg/types"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestConsumerHistoryContinuityAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	cfg := consumerHistoryDiskConfig(t, t.TempDir())
+	replay := openConsumerHistoryDisks(t, cfg, 100, true)
+	handler := replay.handlers[0]
+	before, _, err := handler.ConsumerHistoryPrefixDigest(ctx, 0, replay.end)
+	require.NoError(t, err)
+	physicalBefore, err := handler.RetainedPrefixContext(ctx, 0, replay.end)
+	require.NoError(t, err)
+
+	c := historyDiskCoordinator(t, cfg, replay)
+	removed, _, _, err := certifyAndRewriteHistorySegment(t, c, replay, 0, nil)
+	require.NoError(t, err)
+	require.Positive(t, removed)
+	closeConsumerHistoryDisks(t, replay)
+	replay = openConsumerHistoryDisks(t, cfg, 100, false)
+	handler = replay.handlers[0]
+	physicalAfter, err := handler.RetainedPrefixContext(ctx, 0, replay.end)
+	require.NoError(t, err)
+	require.NotEqual(t, physicalBefore.Proof.Digest, physicalAfter.Proof.Digest)
+	reopened, generation, err := handler.ConsumerHistoryPrefixDigest(ctx, 0, replay.end)
+	require.NoError(t, err)
+	require.Equal(t, before, reopened)
+	require.Equal(t, physicalAfter.ContentGeneration, generation)
+
+	info, err := os.Stat(handler.GetSegmentPath(0))
+	require.NoError(t, err)
+	path := historyDigestPath(handler.GetSegmentPath(0), info.Size())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Len(t, data, len(historyDigestMagic)+removed*historyDigestEntrySize+32)
+	data[len(historyDigestMagic)+8] ^= 1
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	_, _, err = handler.ConsumerHistoryPrefixDigest(ctx, 0, replay.end)
+	require.ErrorIs(t, err, ErrConsumerHistoryProofUnavailable)
+	raw, err := handler.RetainedPrefixContext(ctx, 0, replay.end)
+	require.NoError(t, err)
+	require.Equal(t, physicalAfter.Proof, raw.Proof)
+}
+
+func TestConsumerHistoryEvidenceMergeSurvivesRetry(t *testing.T) {
+	dir := t.TempDir()
+	previous, empty := filepath.Join(dir, "previous.log"), filepath.Join(dir, "empty.log")
+	first := historyDigest{offset: 1, digest: [32]byte{1}}
+	second := historyDigest{offset: 9, digest: [32]byte{2}}
+	require.NoError(t, writeHistoryDigests(historyDigestPath(previous, 512), []historyDigest{first}))
+	require.NoError(t, writeHistoryDigests(historyDigestPath(empty, 0), []historyDigest{second}))
+	for range 2 {
+		merged, err := mergePrunedHistoryDigests(previous, 512, empty, 8)
+		require.NoError(t, err)
+		require.True(t, merged)
+		entries, err := readHistoryDigests(historyDigestPath(previous, 512))
+		require.NoError(t, err)
+		require.Equal(t, []historyDigest{first, second}, entries)
+	}
+	require.FileExists(t, historyDigestPath(empty, 0), "prune removes the old boundary only after the merge")
+}
+
+func TestConsumerHistoryPrunedSegmentRetainsOriginalProofAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	cfg := consumerHistoryDiskConfig(t, t.TempDir())
+	d, err := NewDiskHandler(cfg, config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	defer func() { _ = d.Close() }()
+	for offset := uint64(0); offset < 9; offset++ {
+		message := types.DiskMessage{Topic: config.ConsumerOffsetsTopicName, Offset: offset, Payload: "history"}
+		require.NoError(t, d.WriteBatchSync([]types.DiskMessage{message}))
+		if offset == 2 || offset == 5 {
+			rollCompactionSegment(t, d)
+		}
+	}
+	before, _, err := d.ConsumerHistoryPrefixDigest(ctx, 0, 9)
+	require.NoError(t, err)
+	var evidence []historyDigest
+	require.NoError(t, scanCompactionSegment(d.GetSegmentPath(3), 3, false, false, func(frame compactionFrame) error {
+		digest, err := historyRecordDigest(frame.message)
+		if err == nil {
+			evidence = append(evidence, historyDigest{offset: frame.message.Offset, digest: digest})
+		}
+		return err
+	}))
+	d.maintenanceMu.Lock()
+	_, _, _, err = d.rewriteClosedSegmentWithEvidence(3, false, func(types.DiskMessage) bool { return true }, nil, evidence)
+	if err == nil {
+		err = d.pruneEmptyConsumerHistorySegment(3, nil)
+	}
+	d.maintenanceMu.Unlock()
+	require.NoError(t, err)
+	require.NoFileExists(t, d.GetSegmentPath(3))
+	require.NoError(t, d.Close())
+
+	d, err = NewDiskHandler(cfg, config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	after, _, err := d.ConsumerHistoryPrefixDigest(ctx, 0, 9)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
+func TestConsumerHistoryBootstrapInventoriesDigestEvidence(t *testing.T) {
+	const base = "data/__consumer_offsets_0"
+	require.True(t, bootstrapOwnedName(base, "__consumer_offsets_0_segment_00000000000000000000.log.compacted-8192.history"))
+	require.False(t, bootstrapOwnedName(base, "__consumer_offsets_0_segment_00000000000000000000.log.compacted-8192.history.other"))
+}

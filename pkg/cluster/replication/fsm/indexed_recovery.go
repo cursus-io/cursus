@@ -79,6 +79,18 @@ func addCapableReplicaChallenge(ctx context.Context, partition *topic.Partition,
 	if !compacted && !proof.UsedMarkedAuthority {
 		return fmt.Errorf("unsupported lineage lacks marked retained authority")
 	}
+	if request.Topic == config.ConsumerOffsetsTopicName && proof.UsedMarkedAuthority {
+		digest, generation, err := partition.ReplicaConsumerHistoryDigest(ctx, anchor, request.NextOffset)
+		if err != nil && !errors.Is(err, disk.ErrConsumerHistoryProofUnavailable) {
+			return err
+		}
+		if err == nil {
+			if generation != proof.ContentGeneration {
+				return disk.ErrStaleContentGeneration
+			}
+			proof.Proof.HistoryDigest = digest
+		}
+	}
 	request.RecoveryProtocol, request.RetainedPrefix = BootstrapRecoveryProtocolVersion, &proof.Proof
 	request.PrefixCandidates, request.PreviousRecordDigest, request.PreviousLeaderEpoch = nil, "", 0
 	return nil
@@ -150,6 +162,9 @@ func validateReplicaRecoveryRequest(request ReplicaCatchupRequest, source, recei
 		if len(request.PrefixCandidates) != 0 || request.PreviousRecordDigest != "" || request.PreviousLeaderEpoch != 0 || !validRetainedPrefix(request.RetainedPrefix) || request.RetainedPrefix.End != request.NextOffset {
 			return fmt.Errorf("invalid retained recovery challenge")
 		}
+		if request.RetainedPrefix.HistoryDigest != "" && request.Topic != config.ConsumerOffsetsTopicName {
+			return fmt.Errorf("unexpected consumer history continuity proof")
+		}
 		return nil
 	default:
 		return fmt.Errorf("%w: recovery protocol %d", ErrUnsupportedRecoveryProtocol, request.RecoveryProtocol)
@@ -211,6 +226,9 @@ func ValidateReplicaRecoveryMode(batch ReplicaCatchupBatch) error {
 	case BootstrapRecoveryProtocolVersion:
 		if batch.MatchedPrefix != nil || batch.TruncateTo != nil || !validRetainedPrefix(batch.RetainedPrefix) || batch.RetainedPrefix.End != batch.StartOffset {
 			return fmt.Errorf("invalid retained recovery response")
+		}
+		if batch.RetainedPrefix.HistoryDigest != "" && batch.Topic != config.ConsumerOffsetsTopicName {
+			return fmt.Errorf("unexpected consumer history continuity proof")
 		}
 		if batch.BootstrapRequired {
 			if batch.MatchedRetainedPrefix != nil || len(batch.Messages) != 0 || batch.Verified || batch.Compacted || batch.EndOffset != batch.StartOffset {

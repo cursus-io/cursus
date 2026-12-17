@@ -2,6 +2,7 @@ package disk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -119,10 +120,14 @@ func (d *DiskHandler) RewriteCertifiedConsumerHistory(ctx context.Context, segme
 	if certificate == nil {
 		return CompactionResult{}, fmt.Errorf("missing consumer history certificate")
 	}
-	return d.rewriteConsumerHistory(ctx, segment, certificate.Removals(), certificate.PermitsTransactionRemoval)
+	return d.rewriteConsumerHistoryWithEvidence(ctx, segment, certificate.Removals(), certificate.PermitsTransactionRemoval, true)
 }
 
-func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment ConsumerHistorySegment, removed []types.ConsumerHistoryRemoval, permitTransaction func(types.Message) bool) (result CompactionResult, err error) {
+func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment ConsumerHistorySegment, removed []types.ConsumerHistoryRemoval, permitTransaction func(types.Message) bool) (CompactionResult, error) {
+	return d.rewriteConsumerHistoryWithEvidence(ctx, segment, removed, permitTransaction, false)
+}
+
+func (d *DiskHandler) rewriteConsumerHistoryWithEvidence(ctx context.Context, segment ConsumerHistorySegment, removed []types.ConsumerHistoryRemoval, permitTransaction func(types.Message) bool, preserveEvidence bool) (result CompactionResult, err error) {
 	if segment.owner != d || segment.first >= segment.end {
 		return result, ErrStaleContentGeneration
 	}
@@ -162,6 +167,14 @@ func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment Consum
 		return result, err
 	}
 	gaps := d.segmentAllowsOffsetGaps(segment.first, info.Size())
+	var evidence []historyDigest
+	if preserveEvidence && gaps {
+		evidence, err = readHistoryDigests(historyDigestPath(d.GetSegmentPath(segment.first), info.Size()))
+		if err != nil && !errors.Is(err, ErrConsumerHistoryProofUnavailable) {
+			return result, err
+		}
+	}
+	preserveEvidence = preserveEvidence && len(remove) <= maxHistoryDigestEntries-len(evidence)
 	matched := 0
 	err = scanCompactionSegmentContext(ctx, d.GetSegmentPath(segment.first), segment.first, false, gaps, func(frame compactionFrame) error {
 		result.RecordsScanned++
@@ -180,6 +193,13 @@ func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment Consum
 			if hasTransactionMetadata(frame.message) && (permitTransaction == nil || !permitTransaction(original)) {
 				return fmt.Errorf("history transaction removal lacks retirement certificate")
 			}
+			if preserveEvidence {
+				digest, err := historyRecordDigest(frame.message)
+				if err != nil {
+					return err
+				}
+				evidence = append(evidence, historyDigest{offset: frame.message.Offset, digest: digest})
+			}
 			matched++
 		}
 		return nil
@@ -190,10 +210,15 @@ func (d *DiskHandler) rewriteConsumerHistory(ctx context.Context, segment Consum
 	if matched != len(remove) {
 		return result, fmt.Errorf("history removal references missing records")
 	}
+	if preserveEvidence {
+		sort.Slice(evidence, func(i, j int) bool { return evidence[i].offset < evidence[j].offset })
+	} else {
+		evidence = nil
+	}
 	result.SegmentsScanned = 1
-	result.RecordsRemoved, result.BytesBefore, result.BytesAfter, err = d.rewriteClosedSegment(segment.first, gaps, func(m types.DiskMessage) bool { _, ok := remove[m.Offset]; return ok }, func(stage string) error {
+	result.RecordsRemoved, result.BytesBefore, result.BytesAfter, err = d.rewriteClosedSegmentWithEvidence(segment.first, gaps, func(m types.DiskMessage) bool { _, ok := remove[m.Offset]; return ok }, func(stage string) error {
 		return consumerHistoryRewriteStage(ctx, stage)
-	})
+	}, evidence)
 	if result.RecordsRemoved > 0 {
 		result.SegmentsRewritten = 1
 	}
@@ -264,6 +289,15 @@ func (d *DiskHandler) pruneEmptyConsumerHistorySegment(segment uint64, afterStag
 			return d.markWriteUnavailable(err)
 		}
 		d.recordCompactedSegment(previous, previousInfo.Size())
+	}
+	// Commit evidence for the enlarged range before deleting its old boundary.
+	// If interrupted here, both segments can still prove their original ranges.
+	merged, err := mergePrunedHistoryDigests(previousPath, previousInfo.Size(), d.GetSegmentPath(segment), segment)
+	if err != nil {
+		return err
+	}
+	if !merged {
+		return nil
 	}
 	if afterStage != nil {
 		if err := afterStage("predecessor_gap_synced"); err != nil {

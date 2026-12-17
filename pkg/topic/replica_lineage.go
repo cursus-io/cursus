@@ -86,6 +86,18 @@ func (p *Partition) ReplicaRetainedPrefixContext(ctx context.Context, start, end
 	return storage.RetainedPrefixContext(ctx, start, end)
 }
 
+// ReplicaConsumerHistoryDigest proves the original contents through an exact
+// offset using evidence left by certified consumer-history compaction.
+func (p *Partition) ReplicaConsumerHistoryDigest(ctx context.Context, start, end uint64) (string, disk.ContentGeneration, error) {
+	storage, ok := p.dh.(interface {
+		ConsumerHistoryPrefixDigest(context.Context, uint64, uint64) (string, disk.ContentGeneration, error)
+	})
+	if !ok {
+		return "", disk.ContentGeneration{}, disk.ErrConsumerHistoryProofUnavailable
+	}
+	return storage.ConsumerHistoryPrefixDigest(ctx, start, end)
+}
+
 // CommitPrefixContext certifies flushed records without requiring an fsync.
 func (p *Partition) CommitPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, error) {
 	storage, ok := p.dh.(interface {

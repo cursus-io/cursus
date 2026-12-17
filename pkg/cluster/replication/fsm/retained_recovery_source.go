@@ -215,7 +215,21 @@ func (f *BrokerFSM) fetchRetainedRecovery(ctx context.Context, request ReplicaCa
 			if err != nil {
 				return ReplicaCatchupBatch{}, err
 			}
-			batch.BootstrapRequired = actual.Proof != *challenge
+			physical := *challenge
+			physical.HistoryDigest = ""
+			batch.BootstrapRequired = actual.Proof != physical
+			if batch.BootstrapRequired && challenge.HistoryDigest != "" {
+				digest, generation, err := p.ReplicaConsumerHistoryDigest(ctx, ticket.anchor, challenge.End)
+				if err != nil && !errors.Is(err, disk.ErrConsumerHistoryProofUnavailable) {
+					return ReplicaCatchupBatch{}, err
+				}
+				if err == nil {
+					if generation != ticket.generation {
+						return ReplicaCatchupBatch{}, disk.ErrStaleContentGeneration
+					}
+					batch.BootstrapRequired = digest != challenge.HistoryDigest
+				}
+			}
 		}
 		if batch.BootstrapRequired {
 			return f.publishRetainedSource(ctx, ticket, batch)

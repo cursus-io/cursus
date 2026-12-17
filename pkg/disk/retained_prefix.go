@@ -14,10 +14,11 @@ import (
 // RetainedPrefix binds canonical records and marked holes to exact retained
 // bounds. Its version is independent of bootstrap manifest and lineage formats.
 type RetainedPrefix struct {
-	Version uint32 `json:"version"`
-	Start   uint64 `json:"start"`
-	End     uint64 `json:"end"`
-	Digest  string `json:"digest"`
+	Version       uint32 `json:"version"`
+	Start         uint64 `json:"start"`
+	End           uint64 `json:"end"`
+	Digest        string `json:"digest"`
+	HistoryDigest string `json:"history_digest,omitempty"`
 }
 
 // RetainedPrefixResult keeps local publication authority separate from the

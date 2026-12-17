@@ -14,6 +14,42 @@ import (
 	"testing"
 )
 
+func TestRetainedRecoveryAllowsOlderPhysicalResponse(t *testing.T) {
+	physical := disk.RetainedPrefix{Version: 1, Start: 0, End: 2, Digest: strings.Repeat("a", 64)}
+	challenge := physical
+	challenge.HistoryDigest = strings.Repeat("b", 64)
+	request := fsm.ReplicaCatchupRequest{
+		Topic: config.ConsumerOffsetsTopicName, NextOffset: 2, CommittedHWM: 2,
+		RecoveryProtocol: fsm.BootstrapRecoveryProtocolVersion, RetainedPrefix: &challenge,
+	}
+	batch := fsm.ReplicaCatchupBatch{
+		Topic: request.Topic, StartOffset: 2, EndOffset: 2, CommittedHWM: 2, Verified: true,
+		RecoveryProtocol: fsm.BootstrapRecoveryProtocolVersion,
+	}
+	for _, test := range []struct {
+		name     string
+		prefix   disk.RetainedPrefix
+		accepted bool
+	}{
+		{"legacy physical echo", physical, true},
+		{"exact current echo", challenge, true},
+		{"different history digest", disk.RetainedPrefix{Version: 1, Start: 0, End: 2, Digest: physical.Digest, HistoryDigest: strings.Repeat("c", 64)}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := batch
+			response.RetainedPrefix, response.MatchedRetainedPrefix = &test.prefix, &test.prefix
+			sealed, err := fsm.SealReplicaCatchupBatch(response)
+			require.NoError(t, err)
+			err = ValidateReplicaCatchupBatch(request, sealed)
+			if test.accepted {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "challenge mismatch")
+			}
+		})
+	}
+}
+
 type indexedSourceFetcher struct {
 	source   *fsm.BrokerFSM
 	requests []fsm.ReplicaCatchupRequest

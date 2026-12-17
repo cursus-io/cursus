@@ -131,7 +131,7 @@ func bootstrapOwnedName(base, name string) bool {
 			return true
 		}
 	}
-	pattern := `^` + regexp.QuoteMeta(leaf) + `_segment_[0-9]{20}\.(log|index)(\.compacted-[0-9]+)?(\.deleted|\.compacting|\.range\.compacting)?$`
+	pattern := `^` + regexp.QuoteMeta(leaf) + `_segment_[0-9]{20}\.(log|index)(\.compacted-[0-9]+(\.history)?)?(\.deleted|\.compacting|\.range\.compacting)?$`
 	return regexp.MustCompile(pattern).MatchString(name)
 }
 

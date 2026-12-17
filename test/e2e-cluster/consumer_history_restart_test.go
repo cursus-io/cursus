@@ -1,0 +1,152 @@
+package e2e_cluster
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cursus-io/cursus/test/e2e"
+	"github.com/stretchr/testify/require"
+)
+
+func TestConsumerHistoryRestartKeepsCompactedFollower(t *testing.T) {
+	if os.Getenv("RUN_E2E_CONSUMER_HISTORY") != "1" {
+		t.Skip("set RUN_E2E_CONSUMER_HISTORY=1 with CURSUS_CLEANUP_PORT_OFFSET")
+	}
+	require.NotZero(t, cleanupPortOffset(), "an isolated port/project offset is mandatory")
+	t.Setenv("CURSUS_RESTART_HISTORY_COMPACTION", "false")
+	files := []string{composeFile, "docker-compose.consumer-history.yml", "docker-compose.consumer-history-restart.yml"}
+	ctx := givenCleanupCluster(t, files...).WithClusterSize(3).WithTopic("restart-history").WithPartitions(1).WithAcks("all")
+	defer ctx.Cleanup()
+	actions := ctx.WhenCluster().StartCluster()
+	defer historyFailureDiagnostics(t, ctx.GetBrokerAddrs())
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		data, err := exec.Command("docker", "logs", "--tail", "1800", cleanupContainerName(2)).CombinedOutput()
+		if err != nil {
+			t.Logf("inspect follower recovery: %v", err)
+		}
+		logged := 0
+		lines := strings.Split(string(data), "\n")
+		for i := len(lines) - 1; i >= 0 && logged < 12; i-- {
+			if strings.Contains(lines[i], "replica_recovery phase=") && strings.Contains(lines[i], "__consumer_offsets") {
+				t.Log(lines[i])
+				logged++
+			}
+		}
+	}()
+	project, isolated := isolateCleanupCompose(t, "cursus-cleanup-e2e", files)
+	sendClusterTopicCommand(t, ctx.GetBrokerAddrs(), "CREATE topic=restart-history partitions=1 replication_factor=3")
+
+	const group = "restart-history-group"
+	const commits = 180
+	client, generation, member := joinRecoveryGroup(t, ctx.GetBrokerAddrs(), "restart-history", group)
+	defer client.Close()
+	for offset := 1; offset <= commits; offset++ {
+		consumerHistoryCommand(t, client, fmt.Sprintf("COMMIT_OFFSET topic=restart-history partition=0 group=%s offset=%d generation=%d member=%s", group, offset, generation, member))
+		if offset%5 == 0 {
+			consumerHistoryCommand(t, client, fmt.Sprintf("HEARTBEAT topic=restart-history group=%s generation=%d member=%s", group, generation, member))
+		}
+	}
+	consumerHistoryCommand(t, client, fmt.Sprintf("LEAVE_GROUP topic=restart-history group=%s generation=%d member=%s", group, generation, member))
+	var metadata topicMetadata
+	describe, err := ctx.GetClient().SendCommand("", "DESCRIBE topic=__consumer_offsets", 5*time.Second)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(describe), &metadata))
+	for partition := range metadata.Partitions {
+		sendClusterTopicCommand(t, ctx.GetBrokerAddrs(), fmt.Sprintf("ELECT_LEADER topic=__consumer_offsets partition=%d broker=broker-1-9000", partition))
+	}
+	waitForStableFullISRAndZeroUnderReplicated(t, ctx, "uncompacted source")
+
+	const follower = 2
+	restartFollower := func(compact bool) {
+		t.Helper()
+		t.Setenv("CURSUS_RESTART_HISTORY_COMPACTION", strconv.FormatBool(compact))
+		start := time.Now()
+		data, err := e2e.RunCompose(composeCommandArgs(project, isolated, "up", "-d", "--no-build", "--no-deps", "--force-recreate", "broker-2")...).CombinedOutput()
+		require.NoError(t, err, string(data))
+		require.NoError(t, actions.waitForNodeHealth(follower, fmt.Sprintf("http://localhost:%d/ready", healthPort(follower))))
+		waitForStableFullISRAndZeroUnderReplicated(t, ctx, "compacted follower restart")
+		t.Logf("broker 2 recreated with compaction=%t; Ready and full ISR after %s", compact, time.Since(start))
+	}
+	allocated := func(node int) int64 {
+		t.Helper()
+		// Count the blocks for logs, indexes, markers and their evidence. Raft
+		// recovery bookkeeping and temporary publications are outside this tally.
+		const usage = `find /app/cluster-logs/__consumer_offsets -type f \( -name '*_segment_*.log' -o -name '*_segment_*.index' -o -name '*_segment_*.log.compacted-*' \) ! -name '*.compacting' -exec stat -c '%b' {} + | awk '{ blocks += $1 } END { print blocks / 2 }'`
+		data := historyMeasureDocker(t, "exec", cleanupContainerName(node), "sh", "-ec", usage)
+		kib, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+		require.NoError(t, err)
+		return kib
+	}
+	before := allocated(follower)
+	restartFollower(true)
+	require.NoError(t, eventually(t, "only broker 2 compacts history", 2*time.Minute, func() (bool, string, error) {
+		metrics := historyMeasureMetricsFor(t, []int{follower})[follower]
+		removed := metrics["cursus_consumer_history_removed_records_total"]
+		completed := metrics[`cursus_consumer_history_runs_total{result="completed"}`]
+		return removed >= commits/2 && completed > 0, fmt.Sprintf("removed=%.0f completed=%.0f", removed, completed), nil
+	}))
+	compacted := allocated(follower)
+	require.Less(t, compacted, before)
+	for _, peer := range []int{1, 3} {
+		removed, err := consumerHistoryRemoved(peer)
+		require.NoError(t, err)
+		require.Zero(t, removed)
+	}
+	require.Equal(t, uint64(commits), fetchHistoryOffset(t, client, "restart-history", group))
+	historyMeasureDocker(t, "stop", cleanupContainerName(follower))
+	control := e2e.NewBrokerClient(ctx.GetBrokerAddrs()[:1])
+	defer control.Close()
+	require.NoError(t, eventually(t, "stopped replica removed from ISR", time.Minute, func() (bool, string, error) {
+		reply, err := control.SendCommand("admin", "CLUSTER_STATUS", 5*time.Second)
+		if err != nil {
+			return false, err.Error(), nil
+		}
+		var state struct {
+			Partitions []struct {
+				Topic string   `json:"topic"`
+				ISR   []string `json:"isr"`
+			} `json:"partitions"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(reply, "OK cluster=")), &state); err != nil {
+			return false, "decode cluster status", err
+		}
+		var observed int
+		for _, part := range state.Partitions {
+			if part.Topic != "__consumer_offsets" {
+				continue
+			}
+			observed++
+			if slices.Contains(part.ISR, "broker-2-9000") {
+				return false, "broker 2 still in consumer metadata ISR", nil
+			}
+		}
+		return observed == len(metadata.Partitions), fmt.Sprintf("observed %d consumer metadata partitions", observed), nil
+	}))
+	sourceBefore := historyMeasureMetricsFor(t, []int{1, 3})
+	restartFollower(false)
+	after := allocated(follower)
+	sourceAfter := historyMeasureMetricsFor(t, []int{1, 3})
+	const fullExport = `cursus_recovery_work_total{stage="full_export",unit="write_bytes"}`
+	fullBytes := sourceAfter[1][fullExport] - sourceBefore[1][fullExport] + sourceAfter[3][fullExport] - sourceBefore[3][fullExport]
+	t.Logf("broker 2 allocated KiB: initial=%d compacted=%d restarted=%d; peer full snapshot export bytes=%.0f", before, compacted, after, fullBytes)
+	require.Equal(t, uint64(commits), fetchHistoryOffset(t, client, "restart-history", group))
+	require.Zero(t, fullBytes, "restart must not bootstrap from an uncompacted peer")
+	require.LessOrEqual(t, after, compacted, "restarting with maintenance disabled must preserve disk savings")
+	// Make the preserved replica serve the metadata, so the offset assertion
+	// exercises its recovered state as well as the uncompacted peers.
+	for partition := range metadata.Partitions {
+		sendClusterTopicCommand(t, ctx.GetBrokerAddrs(), fmt.Sprintf("ELECT_LEADER topic=__consumer_offsets partition=%d broker=broker-2-9000", partition))
+	}
+	waitForStableFullISRAndZeroUnderReplicated(t, ctx, "recovered follower promoted")
+	require.Equal(t, uint64(commits), fetchHistoryOffset(t, client, "restart-history", group))
+}

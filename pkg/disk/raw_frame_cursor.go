@@ -36,6 +36,7 @@ type rawFrame struct {
 	Payload           []byte
 	Before, After     rawFrameCursor
 	Base, Limit       uint64
+	Size              int64
 	Marked, EOF, Last bool
 }
 
@@ -104,7 +105,7 @@ func (d *DiskHandler) captureRawFramesLocked(ctx context.Context, cursor rawFram
 				_ = f.Close()
 				return b
 			}
-			frame := rawFrame{Before: cursor, After: cursor, Base: base, Limit: limit, Marked: marked, Last: i+1 == len(d.segments)}
+			frame := rawFrame{Before: cursor, After: cursor, Base: base, Limit: limit, Size: info.Size(), Marked: marked, Last: i+1 == len(d.segments)}
 			var header [4]byte
 			n, err := f.ReadAt(header[:], cursor.Position)
 			// #nosec G115 -- os.File.ReadAt returns a nonnegative count, including partial reads.
