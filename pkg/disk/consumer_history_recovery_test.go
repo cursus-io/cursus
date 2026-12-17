@@ -45,6 +45,9 @@ func TestConsumerHistoryContinuityAcrossReopen(t *testing.T) {
 	require.Len(t, data, len(historyDigestMagic)+removed*historyDigestEntrySize+32)
 	data[len(historyDigestMagic)+8] ^= 1
 	require.NoError(t, os.WriteFile(path, data, 0o600))
+	closeConsumerHistoryDisks(t, replay)
+	replay = openConsumerHistoryDisks(t, cfg, 100, false)
+	handler = replay.handlers[0]
 	_, _, err = handler.ConsumerHistoryPrefixDigest(ctx, 0, replay.end)
 	require.ErrorIs(t, err, ErrConsumerHistoryProofUnavailable)
 	raw, err := handler.RetainedPrefixContext(ctx, 0, replay.end)
@@ -108,6 +111,42 @@ func TestConsumerHistoryPrunedSegmentRetainsOriginalProofAcrossReopen(t *testing
 	after, _, err := d.ConsumerHistoryPrefixDigest(ctx, 0, 9)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
+}
+
+func TestConsumerHistoryProofResumesCompletedChunks(t *testing.T) {
+	cfg := consumerHistoryDiskConfig(t, t.TempDir())
+	handler, err := NewDiskHandler(cfg, config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	defer func() { _ = handler.Close() }()
+	records := make([]types.DiskMessage, 600)
+	for offset := range records {
+		records[offset] = types.DiskMessage{Topic: config.ConsumerOffsetsTopicName, Offset: uint64(offset), Payload: "history"}
+	}
+	require.NoError(t, handler.WriteBatchSync(records))
+	ctx := retainedPageTestContext{Context: context.Background(), check: func() error {
+		if handler.retainedPrefixWork.DecodedFrames >= 300 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}}
+	digest, _, err := handler.ConsumerHistoryPrefixDigest(ctx, 0, 600)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, digest)
+	require.NotEmpty(t, handler.consumerHistoryPrefixes)
+	committed := handler.consumerHistoryPrefixes[len(handler.consumerHistoryPrefixes)-1].cursor.End
+	require.Equal(t, uint64(retainedPageChunkRecords), committed)
+	decoded := handler.RetainedPrefixWorkSnapshot().DecodedFrames
+	digest, _, err = handler.ConsumerHistoryPrefixDigest(context.Background(), 0, 600)
+	require.NoError(t, err)
+	require.Equal(t, 600-committed, handler.RetainedPrefixWorkSnapshot().DecodedFrames-decoded)
+
+	fresh, err := NewDiskHandler(consumerHistoryDiskConfig(t, t.TempDir()), config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	defer func() { _ = fresh.Close() }()
+	require.NoError(t, fresh.WriteBatchSync(records))
+	want, _, err := fresh.ConsumerHistoryPrefixDigest(context.Background(), 0, 600)
+	require.NoError(t, err)
+	require.Equal(t, want, digest)
 }
 
 func TestConsumerHistoryBootstrapInventoriesDigestEvidence(t *testing.T) {

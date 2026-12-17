@@ -155,25 +155,41 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 	if d.topicName != config.ConsumerOffsetsTopicName {
 		return "", ContentGeneration{}, ErrConsumerHistoryProofUnavailable
 	}
-	unlock, err := lockProofContext(ctx, &d.retainedPageMu)
+	unlock, err := lockProofContext(ctx, &d.retainedPrefixMu)
 	if err != nil {
 		return "", ContentGeneration{}, err
 	}
-	cursor, _, err := d.retainedPageSnapshot(ctx, start, end)
-	unlock()
+	defer unlock()
+	generation, err := d.CaptureContentGenerationContext(ctx)
 	if err != nil {
 		return "", ContentGeneration{}, err
 	}
-	if start != cursor.Anchor || cursor.End != start {
-		return "", ContentGeneration{}, ErrConsumerHistoryProofUnavailable
+	seed := sha256.Sum256(binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-v1\x00"), start))
+	checkpoint, tail, err := d.retainedPrefixSnapshot(ctx, generation, start, end, true, false, &d.consumerHistoryPrefixes, seed)
+	if err != nil {
+		return "", ContentGeneration{}, err
 	}
-	generation := cursor.Generation
-	chain := sha256.Sum256(binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-v1\x00"), start))
+	cursor, chain := checkpoint.cursor, checkpoint.chain
+	save := func() error {
+		checkpoint.cursor, checkpoint.chain = cursor, chain
+		return d.commitRetainedPrefix(ctx, checkpoint, &d.consumerHistoryPrefixes)
+	}
+	finish := func() (string, ContentGeneration, error) {
+		if err := save(); err != nil {
+			return "", ContentGeneration{}, err
+		}
+		final := binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-end-v1\x00"), end)
+		sum := sha256.Sum256(append(final, chain[:]...))
+		return hex.EncodeToString(sum[:]), generation, nil
+	}
+	if cursor.End == end && checkpoint.complete {
+		return finish()
+	}
 	var sidecar []historyDigest
 	var sidecarBase uint64
 	var loaded bool
 	for {
-		batch, err := d.captureRetainedPage(ctx, cursor, rawFrameBudget{
+		batch, err := d.captureRetainedPrefix(ctx, cursor, rawFrameBudget{
 			Bytes: retainedPageChunkBytes, Records: retainedPageChunkRecords, SegmentTransitions: retainedPageChunkTransitions,
 		})
 		if err != nil {
@@ -182,6 +198,9 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 		for _, frame := range batch.Frames {
 			if err := ctx.Err(); err != nil {
 				return "", ContentGeneration{}, err
+			}
+			if !frame.EOF {
+				d.retainedPrefixWork.DecodedFrames++
 			}
 			next, message, included, done, err := d.validateRawFrame(cursor, frame, rawFramesMarkedGaps, end, batch.Tail)
 			if err != nil {
@@ -216,13 +235,9 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 				chain = chainHistoryDigest(chain, digest)
 			}
 			cursor = next
+			checkpoint.complete = done || cursor.End < tail
 			if done {
-				if err := d.CheckContentGenerationContext(ctx, generation); err != nil {
-					return "", ContentGeneration{}, err
-				}
-				final := binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-end-v1\x00"), end)
-				sum := sha256.Sum256(append(final, chain[:]...))
-				return hex.EncodeToString(sum[:]), generation, nil
+				return finish()
 			}
 		}
 		if batch.Err != nil {
@@ -230,6 +245,9 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 		}
 		if len(batch.Frames) == 0 {
 			return "", ContentGeneration{}, fmt.Errorf("consumer history proof did not progress from %d", cursor.End)
+		}
+		if err := save(); err != nil {
+			return "", ContentGeneration{}, err
 		}
 	}
 }

@@ -117,12 +117,12 @@ func (d *DiskHandler) retainedPrefixContext(ctx context.Context, start, end uint
 	if err != nil {
 		return RetainedPrefixResult{}, err
 	}
-	checkpoint, tail, err := d.retainedPrefixSnapshot(ctx, generation, start, end, syncData, allowLaterStart)
+	checkpoint, tail, err := d.retainedPrefixSnapshot(ctx, generation, start, end, syncData, allowLaterStart, &d.retainedPrefixes, retainedPrefixSeed(start))
 	if err != nil {
 		return RetainedPrefixResult{}, err
 	}
 	finish := func() (RetainedPrefixResult, error) {
-		if err := d.commitRetainedPrefix(ctx, checkpoint); err != nil {
+		if err := d.commitRetainedPrefix(ctx, checkpoint, &d.retainedPrefixes); err != nil {
 			return RetainedPrefixResult{}, err
 		}
 		return checkpoint.result(), nil
@@ -173,7 +173,7 @@ func (d *DiskHandler) retainedPrefixContext(ctx context.Context, start, end uint
 		if len(batch.Frames) == 0 {
 			return RetainedPrefixResult{}, fmt.Errorf("retained prefix scan made no progress")
 		}
-		if err := d.commitRetainedPrefix(ctx, checkpoint); err != nil {
+		if err := d.commitRetainedPrefix(ctx, checkpoint, &d.retainedPrefixes); err != nil {
 			return RetainedPrefixResult{}, err
 		}
 	}

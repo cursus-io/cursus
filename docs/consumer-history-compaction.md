@@ -316,8 +316,10 @@ gap. A peer can acknowledge the compacted prefix even while it retains the
 original records. No committed offset, leader fence, or ISR admission
 requirement changes. Unavailable, invalid or unmatched evidence falls back to
 the existing retained-prefix and snapshot rules. Older peers echo the physical
-challenge and continue to use those rules. Previously compacted segments and
-segments received through a full bootstrap may lack the evidence.
+challenge and continue to use those rules. A canceled scan resumes from a
+validated checkpoint while the local storage generation is current.
+Previously compacted segments and segments received through a full bootstrap
+may lack the evidence.
 
 The companion file uses 40 bytes per removed frame plus a fixed header and
 checksum. Before deleting an empty interior segment, the compactor merges its evidence

@@ -23,7 +23,7 @@ func (d *DiskHandler) RetainedPrefixWorkSnapshot() RetainedPrefixWork {
 	return d.retainedPrefixWork
 }
 
-func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation ContentGeneration, start, end uint64, syncData, allowLaterStart bool) (retainedPrefixCheckpoint, uint64, error) {
+func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation ContentGeneration, start, end uint64, syncData, allowLaterStart bool, prefixes *[]retainedPrefixCheckpoint, seed [32]byte) (retainedPrefixCheckpoint, uint64, error) {
 	unlock, err := d.lockRetainedPageStorage(ctx)
 	if err != nil {
 		return retainedPrefixCheckpoint{}, 0, err
@@ -50,21 +50,21 @@ func (d *DiskHandler) retainedPrefixSnapshot(ctx context.Context, generation Con
 	segment := d.segments[sort.Search(len(d.segments), func(i int) bool { return d.segments[i] > start })-1]
 	checkpoint := retainedPrefixCheckpoint{
 		cursor: rawFrameCursor{Generation: generation, Anchor: d.segments[0], End: segment, Segment: segment},
-		start:  start, chain: retainedPrefixSeed(start), complete: segment == start && start < tail,
+		start:  start, chain: seed, complete: segment == start && start < tail,
 	}
-	if len(d.retainedPrefixes) != 0 && d.retainedPrefixes[0].cursor.Generation != generation {
-		d.retainedPrefixes = nil
+	if len(*prefixes) != 0 && (*prefixes)[0].cursor.Generation != generation {
+		*prefixes = nil
 	}
 	best := -1
-	for i, candidate := range d.retainedPrefixes {
+	for i, candidate := range *prefixes {
 		if candidate.start == start && candidate.cursor.End <= end && candidate.cursor.End >= checkpoint.cursor.End {
 			checkpoint, best = candidate, i
 		}
 	}
 	if best >= 0 {
 		d.retainedPrefixWork.CacheHits++
-		copy(d.retainedPrefixes[best:], d.retainedPrefixes[best+1:])
-		d.retainedPrefixes[len(d.retainedPrefixes)-1] = checkpoint
+		copy((*prefixes)[best:], (*prefixes)[best+1:])
+		(*prefixes)[len(*prefixes)-1] = checkpoint
 	} else {
 		d.retainedPrefixWork.CacheMisses++
 	}
@@ -86,7 +86,7 @@ func (d *DiskHandler) captureRetainedPrefix(ctx context.Context, cursor rawFrame
 	return batch, nil
 }
 
-func (d *DiskHandler) commitRetainedPrefix(ctx context.Context, checkpoint retainedPrefixCheckpoint) error {
+func (d *DiskHandler) commitRetainedPrefix(ctx context.Context, checkpoint retainedPrefixCheckpoint, prefixes *[]retainedPrefixCheckpoint) error {
 	unlock, err := lockProofContext(ctx, &d.mu, proofReadMutex{&d.writeFailureMu})
 	if err != nil {
 		return err
@@ -106,36 +106,36 @@ func (d *DiskHandler) commitRetainedPrefix(ctx context.Context, checkpoint retai
 	if i == len(d.segments) || d.segments[i] != cursor.Segment {
 		return ErrStaleContentGeneration
 	}
-	d.rememberRetainedPrefix(checkpoint)
+	*prefixes = rememberRetainedPrefix(*prefixes, checkpoint)
+	d.retainedPrefixWork.PeakCheckpoints = max(d.retainedPrefixWork.PeakCheckpoints, uint64(len(*prefixes)))
 	return nil
 }
 
 // LRU eviction preserves the furthest certified boundary, so historical probes
 // cannot evict the prefix needed by the next suffix request. Evicted historical
 // requests may rescan; no payloads or unbounded checkpoint history are retained.
-func (d *DiskHandler) rememberRetainedPrefix(checkpoint retainedPrefixCheckpoint) {
-	for i, old := range d.retainedPrefixes {
+func rememberRetainedPrefix(prefixes []retainedPrefixCheckpoint, checkpoint retainedPrefixCheckpoint) []retainedPrefixCheckpoint {
+	for i, old := range prefixes {
 		if old.start == checkpoint.start && old.cursor.End == checkpoint.cursor.End {
-			copy(d.retainedPrefixes[i:], d.retainedPrefixes[i+1:])
-			d.retainedPrefixes = d.retainedPrefixes[:len(d.retainedPrefixes)-1]
+			copy(prefixes[i:], prefixes[i+1:])
+			prefixes = prefixes[:len(prefixes)-1]
 			break
 		}
 	}
-	if len(d.retainedPrefixes) == retainedPrefixCheckpointLimit {
+	if len(prefixes) == retainedPrefixCheckpointLimit {
 		furthest := uint64(0)
-		for _, old := range d.retainedPrefixes {
+		for _, old := range prefixes {
 			furthest = max(furthest, old.cursor.End)
 		}
 		evict := 0
-		if d.retainedPrefixes[0].cursor.End == furthest && checkpoint.cursor.End < furthest {
+		if prefixes[0].cursor.End == furthest && checkpoint.cursor.End < furthest {
 			evict = 1
 		}
-		copy(d.retainedPrefixes[evict:], d.retainedPrefixes[evict+1:])
-		d.retainedPrefixes = d.retainedPrefixes[:retainedPrefixCheckpointLimit-1]
+		copy(prefixes[evict:], prefixes[evict+1:])
+		prefixes = prefixes[:retainedPrefixCheckpointLimit-1]
 	}
-	if d.retainedPrefixes == nil {
-		d.retainedPrefixes = make([]retainedPrefixCheckpoint, 0, retainedPrefixCheckpointLimit)
+	if prefixes == nil {
+		prefixes = make([]retainedPrefixCheckpoint, 0, retainedPrefixCheckpointLimit)
 	}
-	d.retainedPrefixes = append(d.retainedPrefixes, checkpoint)
-	d.retainedPrefixWork.PeakCheckpoints = max(d.retainedPrefixWork.PeakCheckpoints, uint64(len(d.retainedPrefixes)))
+	return append(prefixes, checkpoint)
 }
