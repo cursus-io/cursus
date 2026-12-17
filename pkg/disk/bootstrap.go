@@ -264,6 +264,12 @@ func (t *bootstrapTransfer) startTTL() {
 	t.timer = time.AfterFunc(BootstrapTTL, func() { _ = t.close() })
 }
 
+func (t *bootstrapTransfer) stopTTL() {
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+}
+
 // releaseTransientOwnership is used only after successful deletion, before a
 // staging directory was created, or after ownership passes to durable intent.
 // The caller holds t.mu or has not published t yet.
@@ -291,9 +297,7 @@ func (t *bootstrapTransfer) cleanupLocked() error {
 		return nil
 	}
 	t.closed = true
-	if t.timer != nil {
-		t.timer.Stop()
-	}
+	t.stopTTL()
 	if err := t.removeAll(t.dir); err != nil {
 		if t.detached == nil || !t.detached.adopted {
 			retainBootstrapCleanup(t)
@@ -608,6 +612,16 @@ func validateBootstrapMetadata(m BootstrapMetadata) (int64, error) {
 
 // StageBootstrap accepts descriptors only, never sender-selected filesystem paths.
 func (d *DiskHandler) StageBootstrap(m BootstrapMetadata) (*BootstrapReceiver, error) {
+	return d.stageBootstrap(m, true)
+}
+
+// StageBootstrapOwned leaves the stage lifetime to the bounded recovery
+// attempt. The caller must defer Abort until installation completes.
+func (d *DiskHandler) StageBootstrapOwned(m BootstrapMetadata) (*BootstrapReceiver, error) {
+	return d.stageBootstrap(m, false)
+}
+
+func (d *DiskHandler) stageBootstrap(m BootstrapMetadata, automaticTTL bool) (*BootstrapReceiver, error) {
 	size, err := validateBootstrapMetadata(m)
 	if err != nil {
 		return nil, err
@@ -676,7 +690,9 @@ func (d *DiskHandler) StageBootstrap(m BootstrapMetadata) (*BootstrapReceiver, e
 			return nil, err
 		}
 	}
-	t.startTTL()
+	if automaticTTL {
+		t.startTTL()
+	}
 	return &BootstrapReceiver{transfer: t, handler: d}, nil
 }
 

@@ -459,7 +459,7 @@ func (r *BootstrapReceiver) Install() error {
 			d.bootstrapPending.Store(true)
 			d.bootstrapInstalled.Store(false)
 			t.installed = true
-			t.timer.Stop()
+			t.stopTTL()
 			t.releaseTransientOwnership()
 		}
 		return err
@@ -467,7 +467,7 @@ func (r *BootstrapReceiver) Install() error {
 	d.bootstrapPending.Store(true)
 	d.bootstrapInstalled.Store(false)
 	t.installed = true
-	t.timer.Stop()
+	t.stopTTL()
 	t.releaseTransientOwnership()
 	if err = d.segmentReaders.invalidateAll(); err != nil {
 		return err

@@ -89,7 +89,7 @@ func (r *replicaBootstrapRecovery) receive(ctx context.Context, a *replicaBootst
 		return err
 	}
 	transferID = response.Manifest.TransferID
-	stage, err := ticket.Partition().StageBootstrap(response.Manifest)
+	stage, err := ticket.Partition().StageBootstrapOwned(response.Manifest)
 	if err != nil {
 		return err
 	}
