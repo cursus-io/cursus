@@ -574,10 +574,10 @@ func TestPendingCompactedReplicaRangeCompletesDuringRestart(t *testing.T) {
 		{Topic: "state", Partition: 0, Offset: 2, Key: "a", Payload: "current-a"},
 		{Topic: "state", Partition: 0, Offset: 4, Key: "b", Payload: "current-b"},
 	}
-	_, err = handler.stageCompactedReplicaRange(0, 5, records)
+	_, err = handler.stageCompactedReplicaRange(0, 5, records, nil)
 	require.NoError(t, err)
 	require.FileExists(t, compactedRangePendingPath(handler.BaseName))
-	_, err = handler.stageCompactedReplicaRange(0, 5, records)
+	_, err = handler.stageCompactedReplicaRange(0, 5, records, nil)
 	require.ErrorContains(t, err, "pending compacted replica range already exists")
 	require.FileExists(t, compactedRangeTempPath(handler.GetSegmentPath(0)))
 	require.FileExists(t, compactedRangeTempPath(handler.GetIndexPath(0)))
@@ -622,7 +622,7 @@ func TestPendingCompactedReplicaRangeRecoveryIsIdempotentAfterLogInstall(t *test
 	records := []types.DiskMessage{
 		{Topic: "state", Partition: 0, Offset: 3, Key: "key", Payload: "current"},
 	}
-	_, err = handler.stageCompactedReplicaRange(0, 5, records)
+	_, err = handler.stageCompactedReplicaRange(0, 5, records, nil)
 	require.NoError(t, err)
 	require.NoError(t, handler.Close())
 	logPath := handler.GetSegmentPath(0)
@@ -644,7 +644,7 @@ func TestPendingCompactedReplicaRangeFailsClosedOnCorruptStage(t *testing.T) {
 	require.NoError(t, err)
 	_, err = handler.stageCompactedReplicaRange(0, 5, []types.DiskMessage{
 		{Topic: "state", Partition: 0, Offset: 3, Key: "key", Payload: "current"},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.NoError(t, handler.Close())
 	logTemp := compactedRangeTempPath(handler.GetSegmentPath(0))

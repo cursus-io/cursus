@@ -74,8 +74,9 @@ type ReplicaCatchupBatch struct {
 	MatchedPrefix     *disk.LineagePrefix `json:"matched_prefix,omitempty"`
 	BootstrapRequired bool                `json:"bootstrap_required,omitempty"`
 	// RetainedPrefix echoes the exact challenge even when bootstrap is required.
-	RetainedPrefix        *disk.RetainedPrefix `json:"retained_prefix,omitempty"`
-	MatchedRetainedPrefix *disk.RetainedPrefix `json:"matched_retained_prefix,omitempty"`
+	RetainedPrefix        *disk.RetainedPrefix      `json:"retained_prefix,omitempty"`
+	MatchedRetainedPrefix *disk.RetainedPrefix      `json:"matched_retained_prefix,omitempty"`
+	HistoryGaps           []disk.ConsumerHistoryGap `json:"history_gaps,omitempty"`
 	// LocalRollbackPreparation is receiver-owned evidence, never wire authority.
 	LocalRollbackPreparation *topic.ReplicaRollbackPreparation `json:"-"`
 }
@@ -650,7 +651,7 @@ func (f *BrokerFSM) fetchReplicaCatchup(ctx context.Context, request ReplicaCatc
 		return sealed, nil
 	}
 	readPage := func(start, end uint64, max int) (disk.RetainedPage, error) {
-		page, err := readRecoveryPage(ctx, partition, start, end, max, request.MaxBytes)
+		page, err := readRecoveryPage(ctx, partition.ReadReplicaRetainedPage, start, end, max, request.MaxBytes)
 		if err != nil {
 			return disk.RetainedPage{}, err
 		}

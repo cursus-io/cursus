@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -306,7 +307,7 @@ func (h *ClusterServer) handleReplicaCatchupContext(ctx context.Context, payload
 		return nil, internalClusterError(err)
 	}
 	if request.MaxBytes > 0 && request.MaxBytes < wire.MaxFramePayload {
-		for len(batch.Messages) > 1 {
+		for {
 			data, encodeErr := json.Marshal(batch)
 			if encodeErr != nil {
 				return nil, internalClusterError(encodeErr)
@@ -314,13 +315,13 @@ func (h *ClusterServer) handleReplicaCatchupContext(ctx context.Context, payload
 			if len(data) <= request.MaxBytes {
 				break
 			}
-			count := len(batch.Messages) / 2
-			batch.EndOffset = batch.Messages[count].Offset
-			batch.Messages = batch.Messages[:count]
-			batch.Verified = false
-			batch, err = fsm.SealReplicaCatchupBatch(batch)
+			var shortened bool
+			batch, shortened, err = shortenReplicaCatchupBatch(batch)
 			if err != nil {
 				return nil, internalClusterError(err)
+			}
+			if !shortened {
+				break
 			}
 		}
 	}
@@ -343,20 +344,37 @@ func fitReplicaCatchupBatchToLimit(batch fsm.ReplicaCatchupBatch, limit int) (fs
 		if len(data) <= limit {
 			return batch, nil
 		}
-		if len(batch.Messages) <= 1 {
-			return fsm.ReplicaCatchupBatch{}, fmt.Errorf("replica catch-up record exceeds Wire v2 frame limit")
-		}
-		messageCount := len(batch.Messages) / 2
-		// The first unsent retained record is the exclusive boundary of this
-		// fitted logical range. Keeping the original EndOffset would skip it.
-		batch.EndOffset = batch.Messages[messageCount].Offset
-		batch.Verified = false
-		batch.Messages = batch.Messages[:messageCount]
-		batch, err = fsm.SealReplicaCatchupBatch(batch)
+		var shortened bool
+		batch, shortened, err = shortenReplicaCatchupBatch(batch)
 		if err != nil {
 			return fsm.ReplicaCatchupBatch{}, err
 		}
+		if !shortened {
+			return fsm.ReplicaCatchupBatch{}, fmt.Errorf("replica catch-up record exceeds Wire v2 frame limit")
+		}
 	}
+}
+
+// A shortened range must end before any unsent record or history evidence.
+func shortenReplicaCatchupBatch(batch fsm.ReplicaCatchupBatch) (fsm.ReplicaCatchupBatch, bool, error) {
+	if len(batch.HistoryGaps) != 0 {
+		if batch.EndOffset <= batch.StartOffset || batch.EndOffset-batch.StartOffset == 1 {
+			return batch, false, nil
+		}
+		end := batch.StartOffset + (batch.EndOffset-batch.StartOffset)/2
+		messages := sort.Search(len(batch.Messages), func(i int) bool { return batch.Messages[i].Offset >= end })
+		gaps := sort.Search(len(batch.HistoryGaps), func(i int) bool { return batch.HistoryGaps[i].Offset >= end })
+		batch.EndOffset, batch.Messages, batch.HistoryGaps = end, batch.Messages[:messages], batch.HistoryGaps[:gaps]
+	} else {
+		if len(batch.Messages) <= 1 {
+			return batch, false, nil
+		}
+		count := len(batch.Messages) / 2
+		batch.EndOffset, batch.Messages = batch.Messages[count].Offset, batch.Messages[:count]
+	}
+	batch.Verified = false
+	sealed, err := fsm.SealReplicaCatchupBatch(batch)
+	return sealed, true, err
 }
 
 func (h *ClusterServer) handleJoinCluster(payload wire.CommandPayload) (any, *wire.ErrorPayload) {

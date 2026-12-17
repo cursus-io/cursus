@@ -2,6 +2,7 @@ package disk
 
 import (
 	"context"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -147,6 +148,51 @@ func TestConsumerHistoryProofResumesCompletedChunks(t *testing.T) {
 	want, _, err := fresh.ConsumerHistoryPrefixDigest(context.Background(), 0, 600)
 	require.NoError(t, err)
 	require.Equal(t, want, digest)
+}
+
+func TestPendingCompactedRangeRecoversAlreadyInstalledHistory(t *testing.T) {
+	ctx := context.Background()
+	cfg := consumerHistoryDiskConfig(t, t.TempDir())
+	d, err := NewDiskHandler(cfg, config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	record := types.DiskMessage{Topic: config.ConsumerOffsetsTopicName, Offset: 1, Payload: "retained"}
+	gaps := []ConsumerHistoryGap{
+		{Offset: 0, Digest: hex.EncodeToString(make([]byte, 32))},
+		{Offset: 2, Digest: hex.EncodeToString(make([]byte, 32))},
+	}
+	for _, invalid := range [][]ConsumerHistoryGap{
+		gaps[:1], {gaps[0], gaps[0]}, {gaps[0], {Offset: 1, Digest: gaps[1].Digest}},
+		{gaps[0], {Offset: 3, Digest: gaps[1].Digest}}, {gaps[0], {Offset: 2, Digest: "invalid"}},
+	} {
+		require.Error(t, d.WriteCompactedReplicaRangeWithHistory(0, 3, []types.DiskMessage{record}, invalid))
+		require.Equal(t, uint64(0), d.GetAbsoluteOffset())
+		require.NoFileExists(t, compactedRangePendingPath(d.BaseName))
+	}
+
+	history, err := decodeCompactedRangeHistory(0, 3, []types.DiskMessage{record}, gaps)
+	require.NoError(t, err)
+	transaction, err := d.stageCompactedReplicaRange(0, 3, []types.DiskMessage{record}, history)
+	require.NoError(t, err)
+	logPath := d.GetSegmentPath(0)
+	require.NoError(t, d.Close())
+
+	// Simulate interruption after marker and proof publication, before pending cleanup.
+	require.NoError(t, replaceCompactedFile(compactedRangeTempPath(logPath), logPath))
+	indexPath := d.GetIndexPath(0)
+	require.NoError(t, replaceCompactedFile(compactedRangeTempPath(indexPath), indexPath))
+	require.NoError(t, writeCompactionMarker(logPath, transaction.LogSize, true))
+	require.NoError(t, replaceCompactedFile(compactedRangeHistoryTempPath(logPath), historyDigestPath(logPath, transaction.LogSize)))
+	d, err = NewDiskHandler(cfg, config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, d.Close()) }()
+	require.NoFileExists(t, compactedRangePendingPath(d.BaseName))
+	require.Equal(t, uint64(3), d.GetAbsoluteOffset())
+	page, err := d.ReadConsumerHistoryRetainedPage(ctx, 0, 3, 2, 4096)
+	require.NoError(t, err)
+	require.Equal(t, gaps, page.HistoryGaps)
+	require.Equal(t, []uint64{1}, messageOffsets(page.Messages))
+	_, _, err = d.ConsumerHistoryPrefixDigest(ctx, 0, 3)
+	require.NoError(t, err)
 }
 
 func TestConsumerHistoryBootstrapInventoriesDigestEvidence(t *testing.T) {

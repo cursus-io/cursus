@@ -27,6 +27,12 @@ const (
 
 var ErrConsumerHistoryProofUnavailable = errors.New("consumer history proof unavailable")
 
+// ConsumerHistoryGap carries the original record hash for one compacted offset.
+type ConsumerHistoryGap struct {
+	Offset uint64 `json:"offset"`
+	Digest string `json:"digest"`
+}
+
 type historyDigest struct {
 	offset uint64
 	digest [sha256.Size]byte
@@ -44,7 +50,7 @@ func historyDigestPath(logPath string, size int64) string {
 	return compactionMarkerPath(logPath, size) + historyDigestSuffix
 }
 
-func writeHistoryDigests(path string, entries []historyDigest) error {
+func encodeHistoryDigests(entries []historyDigest) []byte {
 	data := make([]byte, 0, len(historyDigestMagic)+len(entries)*historyDigestEntrySize+sha256.Size)
 	data = append(data, historyDigestMagic...)
 	for _, entry := range entries {
@@ -52,12 +58,20 @@ func writeHistoryDigests(path string, entries []historyDigest) error {
 		data = append(data, entry.digest[:]...)
 	}
 	checksum := sha256.Sum256(data)
+	return append(data, checksum[:]...)
+}
+
+func writeHistoryDigests(path string, entries []historyDigest) error {
+	return writeHistoryDigestFile(path, encodeHistoryDigests(entries))
+}
+
+func writeHistoryDigestFile(path string, data []byte) error {
 	// #nosec G304 -- fixed staging path derived from the local compacted log.
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err = file.Write(append(data, checksum[:]...)); err == nil {
+	if _, err = file.Write(data); err == nil {
 		err = file.Sync()
 	}
 	return errors.Join(err, file.Close())
@@ -137,6 +151,37 @@ func mergePrunedHistoryDigests(previous string, previousSize int64, empty string
 	return true, syncDirectory(filepath.Dir(path))
 }
 
+type historyGapReader struct {
+	base    uint64
+	entries []historyDigest
+	loaded  bool
+}
+
+func (r *historyGapReader) read(logPath string, frame rawFrame, start, end uint64) ([]historyDigest, error) {
+	if !frame.Marked {
+		return nil, ErrConsumerHistoryProofUnavailable
+	}
+	if !r.loaded || r.base != frame.Base {
+		entries, err := readHistoryDigests(historyDigestPath(logPath, frame.Size))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrConsumerHistoryProofUnavailable, err)
+		}
+		r.entries, r.base, r.loaded = entries, frame.Base, true
+	}
+	first := sort.Search(len(r.entries), func(i int) bool { return r.entries[i].offset >= start })
+	count := end - start
+	// #nosec G115 -- the slice length and indices are bounded by the sidecar limit.
+	if count > uint64(len(r.entries)-first) {
+		return nil, ErrConsumerHistoryProofUnavailable
+	}
+	// #nosec G115 -- count is bounded by the remaining slice length above.
+	entries := r.entries[first : first+int(count)]
+	if entries[0].offset != start || entries[len(entries)-1].offset != end-1 {
+		return nil, ErrConsumerHistoryProofUnavailable
+	}
+	return entries, nil
+}
+
 func chainHistoryDigest(previous, record [sha256.Size]byte) [sha256.Size]byte {
 	var entry [2 * sha256.Size]byte
 	copy(entry[:sha256.Size], previous[:])
@@ -185,9 +230,7 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 	if cursor.End == end && checkpoint.complete {
 		return finish()
 	}
-	var sidecar []historyDigest
-	var sidecarBase uint64
-	var loaded bool
+	var evidence historyGapReader
 	for {
 		batch, err := d.captureRetainedPrefix(ctx, cursor, rawFrameBudget{
 			Bytes: retainedPageChunkBytes, Records: retainedPageChunkRecords, SegmentTransitions: retainedPageChunkTransitions,
@@ -211,20 +254,12 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 				gapEnd = message.Offset
 			}
 			if gapEnd > cursor.End {
-				if !loaded || sidecarBase != frame.Base {
-					sidecar, err = readHistoryDigests(historyDigestPath(d.GetSegmentPath(frame.Base), frame.Size))
-					if err != nil {
-						return "", ContentGeneration{}, fmt.Errorf("%w: %v", ErrConsumerHistoryProofUnavailable, err)
-					}
-					sidecarBase, loaded = frame.Base, true
+				entries, err := evidence.read(d.GetSegmentPath(frame.Base), frame, cursor.End, gapEnd)
+				if err != nil {
+					return "", ContentGeneration{}, err
 				}
-				first := sort.Search(len(sidecar), func(i int) bool { return sidecar[i].offset >= cursor.End })
-				for offset := cursor.End; offset < gapEnd; offset++ {
-					if first == len(sidecar) || sidecar[first].offset != offset {
-						return "", ContentGeneration{}, ErrConsumerHistoryProofUnavailable
-					}
-					chain = chainHistoryDigest(chain, sidecar[first].digest)
-					first++
+				for _, entry := range entries {
+					chain = chainHistoryDigest(chain, entry.digest)
 				}
 			}
 			if included {

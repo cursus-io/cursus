@@ -190,6 +190,12 @@ func ValidateReplicaRecoveryMode(batch ReplicaCatchupBatch) error {
 	if batch.RecoveryProtocol != BootstrapRecoveryProtocolVersion && (batch.RetainedPrefix != nil || batch.MatchedRetainedPrefix != nil) {
 		return fmt.Errorf("unexpected retained fields in recovery response")
 	}
+	if len(batch.HistoryGaps) != 0 && (batch.RecoveryProtocol != BootstrapRecoveryProtocolVersion ||
+		batch.Topic != config.ConsumerOffsetsTopicName || batch.RetainedPrefix == nil || batch.RetainedPrefix.HistoryDigest == "" ||
+		!batch.Compacted || batch.BootstrapRequired || batch.EndOffset <= batch.StartOffset ||
+		batch.EndOffset-batch.StartOffset > disk.MaxConsumerHistoryPageOffsets || len(batch.HistoryGaps) > disk.MaxConsumerHistoryPageOffsets) {
+		return fmt.Errorf("unexpected consumer history gaps in recovery response")
+	}
 	switch batch.RecoveryProtocol {
 	case 0:
 		if batch.MatchedPrefix != nil || batch.BootstrapRequired {

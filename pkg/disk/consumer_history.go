@@ -285,7 +285,7 @@ func (d *DiskHandler) pruneEmptyConsumerHistorySegment(segment uint64, afterStag
 		if err := d.advanceContentGenerationLocked(); err != nil {
 			return err
 		}
-		if err := writeCompactionMarker(previousPath, previousInfo.Size()); err != nil {
+		if err := writeCompactionMarker(previousPath, previousInfo.Size(), false); err != nil {
 			return d.markWriteUnavailable(err)
 		}
 		d.recordCompactedSegment(previous, previousInfo.Size())

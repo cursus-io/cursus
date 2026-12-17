@@ -334,7 +334,7 @@ func (ch *CommandHandler) applyReplicaCatchup(ctx context.Context, request *repl
 		if batch.RecoveryProtocol != replicationFSM.BootstrapRecoveryProtocolVersion && !config.HasCleanupPolicy(localTopic.PolicySnapshot().CleanupPolicy, config.CleanupPolicyCompact) {
 			return fmt.Errorf("compacted replica catch-up is not allowed for topic policy")
 		}
-		if err := partition.ReplicaAppendCompactedRange(batch.Messages, endOffset); err != nil {
+		if err := partition.ReplicaAppendCompactedRangeWithHistory(batch.Messages, endOffset, batch.HistoryGaps); err != nil {
 			return err
 		}
 	} else if err := partition.ReplicaAppendWithMode(batch.Messages, true); err != nil {
