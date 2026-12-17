@@ -38,13 +38,18 @@ or removed by the same atomic segment publication. Control sequence numbers are
 the positive coordinator epoch; ownership movement advances sequence without
 creating another producer ID. Old control identities remain protected.
 
-A whole closed-prefix certificate can be reused for an ordered segment sweep
-only when every target group's ordinary state has one physical source, each semantic key advances
-epoch/revision, and lifecycle formats stay constant within an epoch. The retained
-final witnesses then preserve **every intermediate state**, not just final replay
-equivalence. Other histories use the conservative single-segment path. Each
-publication reacquires admission/FSM/storage fences and validates all identities;
-only its own successful rewrite can advance the certificate generation. Scanning
+A whole closed-prefix certificate can be reused for an ordered segment sweep.
+Groups with one physical source can reclaim their superseded ordinary state
+when each semantic key advances epoch/revision and lifecycle formats stay
+constant within an epoch. For other groups, the sweep keeps registrations,
+lifecycle snapshots and reservation records. It can still reclaim superseded
+offset snapshots. Replay sorts those snapshots by epoch and revision, and the
+retained witnesses preserve the latest offsets and physical provenance after
+each segment. The sweep retains legacy records under the checkpoint cut. When
+the ordered proof cannot authorize any useful reclamation, maintenance can
+still certify one segment independently.
+Each publication reacquires admission/FSM/storage fences and validates all identities.
+Only its own successful rewrite can advance the certificate generation. Scanning
 uses the monitor's cancellation context, avoiding a fixed one-minute deadline
 that could restart a large scan forever. Each individual admission acquisition
 still has a 250 ms bound. When the FSM fence was never entered, publication can
@@ -56,8 +61,9 @@ Version-7 transactional intents may reside on another physical partition. They
 do not supply materialized offset state and use the separate retirement proof;
 the final intent preserves that source's provenance and producer continuity.
 Cross-partition transaction tests replay after every single-frame publication,
-including each gap between intent and control removal. Ordinary multi-source
-histories still require conservative single-segment certification.
+including each gap between intent and control removal. Mixed-source ordinary
+history tests replay after each publication and compare both offsets and
+physical provenance.
 
 Nonreplica partitions use the existing budgeted detached-transfer cache, with
 raw reads and immutable adopted-prefix generation. Before publication, refresh
@@ -290,8 +296,12 @@ Each broker limits the combined certification passes to 2,000 scanned records/s
 and 4 MiB/s of decoded data by default. Configure `consumer.history.scan.records.per.second`
 and `consumer.history.scan.bytes.per.second` (or
 `CONSUMER_HISTORY_SCAN_RECORDS_PER_SECOND` and
-`CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND`) to lower these limits on a busy host.
-Both limits apply per broker; they are not a cluster-wide physical disk-I/O cap.
+`CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND`) to set the limits for each broker.
+For a supervised initial backfill, `CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND=33554432`
+sets the decoded-byte limit to 32 MiB/s. Start with one broker after all partitions
+have full ISR. Watch request latency, disk pressure, and recovery before moving
+to the next broker. Use a lower limit for continuous maintenance. The record rate
+also limits certification, and physical I/O depends on the host and cache.
 Source identities, committed cuts, replay equivalence, and the final fenced
 installation checks still decide whether a scan may delete records. A changed
 source aborts the attempt and starts a fresh proof on the next pass. Large

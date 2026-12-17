@@ -5,22 +5,26 @@ import (
 	"sort"
 )
 
-// A sweep certifies a closed prefix once, then publishes its segments in physical
-// order. It is available only for a subsequence-closed history: every target
-// group has one physical source, each semantic key advances epoch/revision, and
-// lifecycle versions do not change within an epoch. Keeping the final witness
-// of every key then preserves every intermediate replay, not only the final one.
-// Histories outside this conservative proof keep the single-segment path.
+// A sweep certifies a closed prefix once and publishes its segments in physical
+// order. Each publication must preserve replay on its own. Ordinary state
+// outside the ordered proof can contribute superseded offset snapshots while
+// retaining the rest of that group's records.
 type ConsumerHistorySweep struct {
 	plan    *ConsumerHistoryCompactionPlan
 	next    uint64
 	pending *ConsumerHistoryCompactionPlan
 }
 
+type historyRecordOrder struct {
+	epoch, revision uint64
+	version         int
+}
+
 type historySubsequenceProof struct {
-	valid   bool
-	last    map[replayIndexKey]ConsumerMetadataRecord
-	sources map[string]map[int]bool
+	valid     bool
+	last      map[replayIndexKey]historyRecordOrder
+	sources   map[string]map[int]bool
+	unordered map[string]bool
 }
 
 func (s *historySubsequenceProof) observe(p, target int, r ConsumerMetadataRecord) {
@@ -45,19 +49,24 @@ func (s *historySubsequenceProof) observe(p, target int, r ConsumerMetadataRecor
 	}
 	key := replayIndexRecordKey(r)
 	if old, exists := s.last[key]; exists {
-		if r.Epoch < old.Epoch || r.Epoch == old.Epoch && (r.Revision < old.Revision || r.Type == ConsumerMetadataRecordLifecycleSnapshot && r.Version != old.Version) {
-			s.valid = false
+		if r.Epoch < old.epoch || r.Epoch == old.epoch && (r.Revision < old.revision || r.Type == ConsumerMetadataRecordLifecycleSnapshot && r.Version != old.version) {
+			s.unordered[r.Group] = true
 		}
 	}
-	s.last[key] = r
+	s.last[key] = historyRecordOrder{r.Epoch, r.Revision, r.Version}
+}
+
+func (s *historySubsequenceProof) orderedGroup(group string, target int) bool {
+	partitions := s.sources[group]
+	return partitions[target] && len(partitions) == 1 && !s.unordered[group]
 }
 
 func (s *historySubsequenceProof) safe(target int) bool {
 	if !s.valid {
 		return false
 	}
-	for _, partitions := range s.sources {
-		if partitions[target] && len(partitions) != 1 {
+	for group, partitions := range s.sources {
+		if partitions[target] && !s.orderedGroup(group, target) {
 			return false
 		}
 	}

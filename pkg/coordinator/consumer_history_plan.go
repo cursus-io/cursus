@@ -28,6 +28,12 @@ type ConsumerHistoryCompactionPlan struct {
 	readRecords, readPayloadBytes int64
 }
 
+type consumerHistoryRemovalCandidate struct {
+	removal        types.ConsumerHistoryRemoval
+	group          string
+	offsetSnapshot bool
+}
+
 type historyProducerWitness struct {
 	epoch    int64
 	sequence uint64
@@ -77,6 +83,10 @@ func (r *historyPlanReader) ReadCommittedConsumerMetadata(topic string, p int, n
 // writes a cache. The caller must separately prove a durable cluster activation
 // and that this range is one atomically replaceable closed storage segment.
 func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIndexReader, partition int, first, end uint64) (*ConsumerHistoryCompactionPlan, error) {
+	return c.prepareConsumerHistoryCompaction(source, partition, first, end, false)
+}
+
+func (c *Coordinator) prepareConsumerHistoryCompaction(source ConsumerMetadataIndexReader, partition int, first, end uint64, orderedSweep bool) (*ConsumerHistoryCompactionPlan, error) {
 	stamp, err := c.captureConsumerMetadataReplayStamp()
 	if err != nil {
 		return nil, err
@@ -116,7 +126,7 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 	if first < b.first || end > b.end {
 		return nil, fmt.Errorf("consumer history candidate exceeds committed range")
 	}
-	var candidates []types.ConsumerHistoryRemoval
+	var candidates []consumerHistoryRemovalCandidate
 	// Match partition recovery's producer ordering, which is epoch/sequence/
 	// offset, not simply physical arrival order. Also keep the last physical
 	// producer record for legacy sequence-zero writers.
@@ -124,7 +134,12 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 	producerLast := make(map[string]uint64)
 	transactions := make(map[historyTransactionKey]*historyTransaction)
 	intentSources := make(map[string]uint64)
-	subsequence := historySubsequenceProof{valid: true, last: make(map[replayIndexKey]ConsumerMetadataRecord), sources: make(map[string]map[int]bool)}
+	subsequence := historySubsequenceProof{
+		valid:     true,
+		last:      make(map[replayIndexKey]historyRecordOrder),
+		sources:   make(map[string]map[int]bool),
+		unordered: make(map[string]bool),
+	}
 	fullReader := &historyPlanReader{ConsumerMetadataCommittedReader: source}
 	prefixScan := false
 	fullReader.read = func(topic string, p int, next uint64, max int) ([]types.Message, error) {
@@ -170,7 +185,9 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 				if err != nil {
 					return nil, err
 				}
-				candidates = append(candidates, candidate)
+				candidates = append(candidates, consumerHistoryRemovalCandidate{
+					removal: candidate, group: record.Group, offsetSnapshot: record.Type == ConsumerMetadataRecordOffsetSnapshot,
+				})
 			}
 		}
 		return messages, selectors[p].observe(p, messages, false)
@@ -233,9 +250,10 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 				next = m.Offset + 1
 				if m.TransactionMarker == types.TransactionMarkerNone {
 					r, versioned, decodeErr := decodeConsumerMetadataRecord(m.Payload)
-					if decodeErr != nil || !versioned {
+					legacyPrefix := orderedSweep && p < len(c.checkpointStartOffsets) && m.Offset < c.checkpointStartOffsets[p]
+					if decodeErr != nil || !versioned && !legacyPrefix {
 						subsequence.valid = false
-					} else {
+					} else if versioned {
 						subsequence.observe(p, partition, r)
 					}
 				}
@@ -299,15 +317,28 @@ func (c *Coordinator) PrepareConsumerHistoryCompaction(source ConsumerMetadataIn
 	for _, witness := range producerHigh {
 		keep[witness.offset] = true
 	}
-	remove := make(map[uint64]bool)
+	preservedForSweep := false
 	for _, candidate := range candidates {
-		if !keep[candidate.Offset] {
-			remove[candidate.Offset] = true
-			plan.removed = append(plan.removed, candidate)
+		if keep[candidate.removal.Offset] {
+			continue
 		}
+		// Keep legacy checkpoint coverage and the ordering-sensitive metadata
+		// of mixed or unordered groups. Replay sorts offset snapshots by
+		// epoch/revision and checks monotonically complete offsets. With those
+		// groups' other records fixed, retaining their newest offset witnesses
+		// makes every intermediate subset a valid replay of the same state.
+		if orderedSweep && subsequence.valid && (candidate.group == "" || !candidate.offsetSnapshot && !subsequence.orderedGroup(candidate.group, partition)) {
+			preservedForSweep = true
+			continue
+		}
+		plan.removed = append(plan.removed, candidate.removal)
 	}
 	plan.selectRetiredTransactions(transactions, keep)
 	plan.subsequenceSafe = subsequence.safe(partition)
+	if orderedSweep && subsequence.valid {
+		plan.subsequenceSafe = len(plan.removed) != 0 || plan.subsequenceSafe && !preservedForSweep
+	}
+	remove := make(map[uint64]bool, len(plan.removed))
 	for _, m := range plan.removed {
 		remove[m.Offset] = true
 	}
