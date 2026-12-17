@@ -353,12 +353,24 @@ func (s *BootstrapSession) ClosedOutcome() BootstrapOutcome {
 // StageBootstrap prepares immutable bytes without acquiring a visibility view.
 // Network transfer belongs outside the exclusive install session.
 func (p *Partition) StageBootstrap(m disk.BootstrapMetadata) (*disk.BootstrapReceiver, error) {
+	return p.stageBootstrap(m, false)
+}
+
+// StageBootstrapOwned prepares a stage the recovery attempt must close with Abort.
+func (p *Partition) StageBootstrapOwned(m disk.BootstrapMetadata) (*disk.BootstrapReceiver, error) {
+	return p.stageBootstrap(m, true)
+}
+
+func (p *Partition) stageBootstrap(m disk.BootstrapMetadata, owned bool) (*disk.BootstrapReceiver, error) {
 	d, ok := p.dh.(*disk.DiskHandler)
 	if !ok {
 		return nil, fmt.Errorf("bootstrap requires disk storage")
 	}
 	if m.Fence.Topic != p.topic || m.Fence.Partition != p.id {
 		return nil, fmt.Errorf("bootstrap partition identity mismatch")
+	}
+	if owned {
+		return d.StageBootstrapOwned(m)
 	}
 	return d.StageBootstrap(m)
 }
