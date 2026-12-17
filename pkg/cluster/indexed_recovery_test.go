@@ -3,6 +3,7 @@ package cluster
 import (
 	"encoding/json"
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/disk"
 	"github.com/cursus-io/cursus/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -29,6 +30,31 @@ func TestFitIndexedRecoveryBatchPreservesMatchedPrefix(t *testing.T) {
 	require.False(t, fitted.Verified)
 	require.NoError(t, fsm.ValidateReplicaRecoveryMode(fitted))
 	require.NoError(t, fsm.ValidateReplicaCatchupBatchDigest(fitted))
+}
+
+func TestFitRetainedRecoveryBatchKeepsOnlySentHistoryGaps(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	prefix := disk.RetainedPrefix{Version: 1, End: 1, Digest: digest, HistoryDigest: digest}
+	batch, err := fsm.SealReplicaCatchupBatch(fsm.ReplicaCatchupBatch{
+		Topic: config.ConsumerOffsetsTopicName, StartOffset: 1, EndOffset: 5, CommittedHWM: 5, Verified: true, Compacted: true,
+		RecoveryProtocol: fsm.BootstrapRecoveryProtocolVersion, RetainedPrefix: &prefix, MatchedRetainedPrefix: &prefix,
+		HistoryGaps: []disk.ConsumerHistoryGap{{Offset: 1, Digest: digest}, {Offset: 2, Digest: digest}, {Offset: 4, Digest: digest}},
+		Messages:    []types.Message{{Offset: 3, Payload: "retained"}},
+	})
+	require.NoError(t, err)
+	expected := batch
+	expected.EndOffset, expected.Verified, expected.Messages, expected.HistoryGaps = 3, false, nil, batch.HistoryGaps[:2]
+	encoded, err := json.Marshal(expected)
+	require.NoError(t, err)
+	fitted, err := fitReplicaCatchupBatchToLimit(batch, len(encoded))
+	require.NoError(t, err)
+	require.Equal(t, expected.EndOffset, fitted.EndOffset)
+	require.Empty(t, fitted.Messages)
+	require.Equal(t, expected.HistoryGaps, fitted.HistoryGaps)
+	require.NoError(t, fsm.ValidateReplicaRecoveryMode(fitted))
+	require.NoError(t, fsm.ValidateReplicaCatchupBatchDigest(fitted))
+	fitted.HistoryGaps[0].Digest = strings.Repeat("b", 64)
+	require.ErrorContains(t, fsm.ValidateReplicaCatchupBatchDigest(fitted), "checksum mismatch")
 }
 
 func TestFitRetainedRecoveryBatchPreservesExactChallenge(t *testing.T) {

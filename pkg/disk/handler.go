@@ -112,6 +112,7 @@ type DiskHandler struct {
 	retainedPrefixMu        sync.Mutex // builder gate, acquired before storage locks
 	retainedPrefixWork      RetainedPrefixWork
 	retainedPrefixes        []retainedPrefixCheckpoint
+	consumerHistoryPrefixes []retainedPrefixCheckpoint // same builder gate, separate digest domain
 	retainedBootstrapWorkMu sync.Mutex
 	retainedBootstrapWork   RetainedBootstrapWork
 	retainedCursors         []rawFrameCursor

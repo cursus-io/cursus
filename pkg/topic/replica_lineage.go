@@ -3,8 +3,9 @@ package topic
 import (
 	"context"
 	"errors"
-	"github.com/cursus-io/cursus/pkg/disk"
 	"time"
+
+	"github.com/cursus-io/cursus/pkg/disk"
 )
 
 type replicaLineageStorage interface {
@@ -86,6 +87,18 @@ func (p *Partition) ReplicaRetainedPrefixContext(ctx context.Context, start, end
 	return storage.RetainedPrefixContext(ctx, start, end)
 }
 
+// ReplicaConsumerHistoryDigest proves the original contents through an exact
+// offset using evidence left by certified consumer-history compaction.
+func (p *Partition) ReplicaConsumerHistoryDigest(ctx context.Context, start, end uint64) (string, disk.ContentGeneration, error) {
+	storage, ok := p.dh.(interface {
+		ConsumerHistoryPrefixDigest(context.Context, uint64, uint64) (string, disk.ContentGeneration, error)
+	})
+	if !ok {
+		return "", disk.ContentGeneration{}, disk.ErrConsumerHistoryProofUnavailable
+	}
+	return storage.ConsumerHistoryPrefixDigest(ctx, start, end)
+}
+
 // CommitPrefixContext certifies flushed records without requiring an fsync.
 func (p *Partition) CommitPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, error) {
 	storage, ok := p.dh.(interface {
@@ -142,6 +155,18 @@ func (p *Partition) ReadReplicaRetainedPage(ctx context.Context, start, end uint
 	}
 	return storage.ReadRetainedPage(ctx, start, end, maxRecords, maxBytes)
 }
+
+// ReadReplicaConsumerHistoryPage attaches original hashes to certified gaps.
+func (p *Partition) ReadReplicaConsumerHistoryPage(ctx context.Context, start, end uint64, maxRecords, maxBytes int) (disk.RetainedPage, error) {
+	storage, ok := p.dh.(interface {
+		ReadConsumerHistoryRetainedPage(context.Context, uint64, uint64, int, int) (disk.RetainedPage, error)
+	})
+	if !ok {
+		return p.ReadReplicaRetainedPage(ctx, start, end, maxRecords, maxBytes)
+	}
+	return storage.ReadConsumerHistoryRetainedPage(ctx, start, end, maxRecords, maxBytes)
+}
+
 func (p *Partition) MatchReplicaLineageContext(ctx context.Context, candidates []disk.LineagePrefix, hwm uint64) (*disk.LineagePrefix, error) {
 	storage, ok := p.dh.(replicaLineageContextStorage)
 	if !ok {

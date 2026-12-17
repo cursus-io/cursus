@@ -344,7 +344,16 @@ func validateReplicaCatchupBatch(request fsm.ReplicaCatchupRequest, batch fsm.Re
 		return fmt.Errorf("replica catch-up response boundary mismatch")
 	}
 	if batch.RecoveryProtocol == fsm.BootstrapRecoveryProtocolVersion {
-		if request.RetainedPrefix == nil || batch.RetainedPrefix == nil || *request.RetainedPrefix != *batch.RetainedPrefix {
+		if request.RetainedPrefix == nil || batch.RetainedPrefix == nil {
+			return fmt.Errorf("retained recovery response challenge mismatch")
+		}
+		expected := *request.RetainedPrefix
+		// Old peers echo only the physical challenge. An echoed extension,
+		// when present, must match the original request exactly.
+		if batch.RetainedPrefix.HistoryDigest == "" {
+			expected.HistoryDigest = ""
+		}
+		if expected != *batch.RetainedPrefix {
 			return fmt.Errorf("retained recovery response challenge mismatch")
 		}
 	}

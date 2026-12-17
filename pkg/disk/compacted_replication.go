@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/metrics"
 	"github.com/cursus-io/cursus/pkg/types"
 	"github.com/cursus-io/cursus/util"
@@ -22,13 +23,19 @@ import (
 const compactedRangeTransactionVersion = 1
 
 type compactedRangeTransaction struct {
-	Version       int    `json:"version"`
-	StartOffset   uint64 `json:"start_offset"`
-	EndOffset     uint64 `json:"end_offset"`
-	LogSize       int64  `json:"log_size"`
-	IndexSize     int64  `json:"index_size"`
-	LogChecksum   string `json:"log_checksum"`
-	IndexChecksum string `json:"index_checksum"`
+	Version       int                    `json:"version"`
+	StartOffset   uint64                 `json:"start_offset"`
+	EndOffset     uint64                 `json:"end_offset"`
+	LogSize       int64                  `json:"log_size"`
+	IndexSize     int64                  `json:"index_size"`
+	LogChecksum   string                 `json:"log_checksum"`
+	IndexChecksum string                 `json:"index_checksum"`
+	History       *compactedRangeHistory `json:"history,omitempty"`
+}
+
+type compactedRangeHistory struct {
+	Size     int64  `json:"size"`
+	Checksum string `json:"checksum"`
 }
 
 // WriteCompactedReplicaRange appends a committed logical range from a
@@ -36,8 +43,25 @@ type compactedRangeTransaction struct {
 // compacted-segment marker, never by synthetic consumer-visible records.
 // A durable pending manifest makes the multi-file installation restart-safe.
 func (d *DiskHandler) WriteCompactedReplicaRange(startOffset, endOffset uint64, batch []types.DiskMessage) error {
+	return d.WriteCompactedReplicaRangeWithHistory(startOffset, endOffset, batch, nil)
+}
+
+// WriteCompactedReplicaRangeWithHistory persists original digests in the same
+// restart-recoverable transaction as the compacted log and index.
+func (d *DiskHandler) WriteCompactedReplicaRangeWithHistory(startOffset, endOffset uint64, batch []types.DiskMessage, gaps []ConsumerHistoryGap) error {
 	if err := validateCompactedReplicaRange(startOffset, endOffset, batch); err != nil {
 		return err
+	}
+	var history []historyDigest
+	if len(gaps) != 0 {
+		if d.topicName != config.ConsumerOffsetsTopicName {
+			return fmt.Errorf("compacted range history requires the consumer offsets topic")
+		}
+		var err error
+		history, err = decodeCompactedRangeHistory(startOffset, endOffset, batch, gaps)
+		if err != nil {
+			return err
+		}
 	}
 
 	d.maintenanceMu.Lock()
@@ -71,7 +95,7 @@ func (d *DiskHandler) WriteCompactedReplicaRange(startOffset, endOffset uint64, 
 		}
 	}
 
-	transaction, err := d.stageCompactedReplicaRange(startOffset, endOffset, batch)
+	transaction, err := d.stageCompactedReplicaRange(startOffset, endOffset, batch, history)
 	if err != nil {
 		return fmt.Errorf("stage compacted replica range: %w", err)
 	}
@@ -118,7 +142,38 @@ func validateCompactedReplicaRange(startOffset, endOffset uint64, batch []types.
 	return nil
 }
 
-func (d *DiskHandler) stageCompactedReplicaRange(startOffset, endOffset uint64, batch []types.DiskMessage) (compactedRangeTransaction, error) {
+// The range and records have already been validated. Counting the holes and
+// requiring ordered, disjoint offsets ensures exact coverage.
+func decodeCompactedRangeHistory(start, end uint64, batch []types.DiskMessage, gaps []ConsumerHistoryGap) ([]historyDigest, error) {
+	// #nosec G115 -- batch and gap counts are slice lengths.
+	if end-start > MaxConsumerHistoryPageOffsets || uint64(len(gaps)) != end-start-uint64(len(batch)) {
+		return nil, fmt.Errorf("compacted range history must cover every gap")
+	}
+	history := make([]historyDigest, len(gaps))
+	record := 0
+	for i, gap := range gaps {
+		if gap.Offset < start || gap.Offset >= end || i > 0 && gap.Offset <= gaps[i-1].Offset {
+			return nil, fmt.Errorf("invalid compacted range history offset %d", gap.Offset)
+		}
+		for record < len(batch) && batch[record].Offset < gap.Offset {
+			record++
+		}
+		if record < len(batch) && batch[record].Offset == gap.Offset {
+			return nil, fmt.Errorf("compacted range history overlaps record %d", gap.Offset)
+		}
+		entry := &history[i]
+		entry.offset = gap.Offset
+		if len(gap.Digest) != hex.EncodedLen(len(entry.digest)) {
+			return nil, fmt.Errorf("invalid compacted range history digest at %d", gap.Offset)
+		}
+		if _, err := hex.Decode(entry.digest[:], []byte(gap.Digest)); err != nil {
+			return nil, fmt.Errorf("decode compacted range history at %d: %w", gap.Offset, err)
+		}
+	}
+	return history, nil
+}
+
+func (d *DiskHandler) stageCompactedReplicaRange(startOffset, endOffset uint64, batch []types.DiskMessage, history []historyDigest) (compactedRangeTransaction, error) {
 	transaction := compactedRangeTransaction{
 		Version: compactedRangeTransactionVersion, StartOffset: startOffset, EndOffset: endOffset,
 	}
@@ -126,6 +181,7 @@ func (d *DiskHandler) stageCompactedReplicaRange(startOffset, endOffset uint64, 
 	indexPath := d.GetIndexPath(startOffset)
 	logTemp := compactedRangeTempPath(logPath)
 	indexTemp := compactedRangeTempPath(indexPath)
+	historyTemp := compactedRangeHistoryTempPath(logPath)
 	pendingPath := compactedRangePendingPath(d.BaseName)
 	pendingTemp := compactedRangePendingTempPath(d.BaseName)
 	if _, err := os.Stat(pendingPath); err == nil {
@@ -133,7 +189,7 @@ func (d *DiskHandler) stageCompactedReplicaRange(startOffset, endOffset uint64, 
 	} else if !os.IsNotExist(err) {
 		return transaction, err
 	}
-	for _, path := range []string{logTemp, indexTemp, pendingTemp} {
+	for _, path := range []string{logTemp, indexTemp, historyTemp, pendingTemp} {
 		_ = os.Remove(path)
 	}
 
@@ -156,6 +212,7 @@ func (d *DiskHandler) stageCompactedReplicaRange(startOffset, endOffset uint64, 
 		if !keepStaged {
 			_ = os.Remove(logTemp)
 			_ = os.Remove(indexTemp)
+			_ = os.Remove(historyTemp)
 			_ = os.Remove(pendingTemp)
 		}
 	}()
@@ -222,10 +279,22 @@ func (d *DiskHandler) stageCompactedReplicaRange(startOffset, endOffset uint64, 
 	transaction.IndexSize = indexInfo.Size()
 	transaction.LogChecksum = hex.EncodeToString(logDigest.Sum(nil))
 	transaction.IndexChecksum = hex.EncodeToString(indexDigest.Sum(nil))
-	if err := writeCompactedRangePending(pendingTemp, pendingPath, transaction); err != nil {
+	if len(history) != 0 {
+		data := encodeHistoryDigests(history)
+		if err := writeHistoryDigestFile(historyTemp, data); err != nil {
+			return transaction, err
+		}
+		sum := sha256.Sum256(data)
+		transaction.History = &compactedRangeHistory{Size: int64(len(data)), Checksum: hex.EncodeToString(sum[:])}
+	}
+	published, err := writeCompactedRangePending(pendingTemp, pendingPath, transaction)
+	keepStaged = published
+	if err != nil {
+		if published {
+			err = d.markWriteUnavailable(err)
+		}
 		return transaction, err
 	}
-	keepStaged = true
 	return transaction, nil
 }
 
@@ -257,33 +326,31 @@ func (d *DiskHandler) closeActiveSegmentForCompactedRange() error {
 	return nil
 }
 
-func writeCompactedRangePending(tempPath, pendingPath string, transaction compactedRangeTransaction) error {
+func writeCompactedRangePending(tempPath, pendingPath string, transaction compactedRangeTransaction) (published bool, err error) {
 	// #nosec G304 -- paths are derived from the broker-owned partition base.
 	file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return false, err
 	}
-	removeTemp := true
 	defer func() {
 		_ = file.Close()
-		if removeTemp {
+		if !published {
 			_ = os.Remove(tempPath)
 		}
 	}()
 	if err := json.NewEncoder(file).Encode(transaction); err != nil {
-		return err
+		return false, err
 	}
 	if err := file.Sync(); err != nil {
-		return err
+		return false, err
 	}
 	if err := file.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := replaceCompactedFile(tempPath, pendingPath); err != nil {
-		return err
+		return false, err
 	}
-	removeTemp = false
-	return syncDirectory(filepath.Dir(pendingPath))
+	return true, syncDirectory(filepath.Dir(pendingPath))
 }
 
 func recoverPendingCompactedRange(base string) error {
@@ -312,6 +379,14 @@ func completeCompactedRangeTransaction(base string, transaction compactedRangeTr
 		transaction.LogSize < 0 || transaction.IndexSize < 0 || transaction.LogChecksum == "" || transaction.IndexChecksum == "" {
 		return fmt.Errorf("invalid pending compacted range")
 	}
+	if history := transaction.History; history != nil {
+		const overhead = int64(len(historyDigestMagic) + sha256.Size)
+		entries := history.Size - overhead
+		if history.Size <= overhead || history.Size > overhead+MaxConsumerHistoryPageOffsets*historyDigestEntrySize ||
+			entries%historyDigestEntrySize != 0 || len(history.Checksum) != hex.EncodedLen(sha256.Size) {
+			return fmt.Errorf("invalid pending compacted range history")
+		}
+	}
 	tempHandler := &DiskHandler{BaseName: base}
 	logPath := tempHandler.GetSegmentPath(transaction.StartOffset)
 	indexPath := tempHandler.GetIndexPath(transaction.StartOffset)
@@ -321,8 +396,15 @@ func completeCompactedRangeTransaction(base string, transaction compactedRangeTr
 	if err := installCompactedRangeFile(compactedRangeTempPath(indexPath), indexPath, transaction.IndexSize, transaction.IndexChecksum); err != nil {
 		return fmt.Errorf("install compacted range index: %w", err)
 	}
-	if err := writeCompactionMarker(logPath, transaction.LogSize); err != nil {
+	history := transaction.History
+	if err := writeCompactionMarker(logPath, transaction.LogSize, history != nil); err != nil {
 		return fmt.Errorf("install compacted range marker: %w", err)
+	}
+	if history != nil {
+		path := historyDigestPath(logPath, transaction.LogSize)
+		if err := installCompactedRangeFile(compactedRangeHistoryTempPath(logPath), path, history.Size, history.Checksum); err != nil {
+			return fmt.Errorf("install compacted range history: %w", err)
+		}
 	}
 	if err := ensureEmptyCompactedRangeTail(tempHandler.GetSegmentPath(transaction.EndOffset)); err != nil {
 		return fmt.Errorf("create compacted range tail: %w", err)
@@ -420,6 +502,10 @@ func compactedRangeTempPath(path string) string {
 	return path + ".range.compacting"
 }
 
+func compactedRangeHistoryTempPath(logPath string) string {
+	return compactedRangeTempPath(logPath + historyDigestSuffix)
+}
+
 func compactedRangePendingPath(base string) string {
 	return base + "_compacted_range.pending"
 }
@@ -428,8 +514,14 @@ func compactedRangePendingTempPath(base string) string {
 	return compactedRangePendingPath(base) + ".compacting"
 }
 
-func writeCompactionMarker(logPath string, size int64) error {
-	if err := cleanupCompactionMarkersForLog(logPath, -1); err != nil {
+func writeCompactionMarker(logPath string, size int64, keepHistory bool) error {
+	keepSize := int64(-1)
+	if keepHistory {
+		// An interrupted installation may already have published the evidence.
+		// The pending manifest verifies its exact checksum again.
+		keepSize = size
+	}
+	if err := cleanupCompactionMarkersForLog(logPath, keepSize); err != nil {
 		return err
 	}
 	markerPath := compactionMarkerPath(logPath, size)

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/disk"
 	"github.com/cursus-io/cursus/pkg/topic"
 	"github.com/cursus-io/cursus/pkg/types"
@@ -268,6 +269,22 @@ func TestRetainedRecoveryRejectsModesAndMutualCapability(t *testing.T) {
 		_, err := f.FetchReplicaCatchup(r)
 		require.Error(t, err, variant)
 	}
+}
+
+func TestRetainedRecoveryHistoryProofRequiresConsumerOffsets(t *testing.T) {
+	request := ReplicaCatchupRequest{
+		Topic: config.ConsumerOffsetsTopicName, BrokerID: "receiver", NextOffset: 4,
+		RecoveryProtocol: BootstrapRecoveryProtocolVersion,
+		RetainedPrefix: &disk.RetainedPrefix{Version: 1, Start: 0, End: 4,
+			Digest: strings.Repeat("a", 64), HistoryDigest: strings.Repeat("b", 64)},
+	}
+	peer := BrokerInfo{RecoveryProtocol: BootstrapRecoveryProtocolVersion}
+	require.NoError(t, validateReplicaRecoveryRequest(request, peer, peer, PartitionMetadata{}))
+	request.Topic = "orders"
+	require.ErrorContains(t, validateReplicaRecoveryRequest(request, peer, peer, PartitionMetadata{}), "unexpected consumer history continuity proof")
+	request.Topic = config.ConsumerOffsetsTopicName
+	request.RetainedPrefix.HistoryDigest = strings.Repeat("z", 64)
+	require.ErrorContains(t, validateReplicaRecoveryRequest(request, peer, peer, PartitionMetadata{}), "invalid retained recovery challenge")
 }
 
 func TestRetainedRecoveryContextAndWarmProofWork(t *testing.T) {

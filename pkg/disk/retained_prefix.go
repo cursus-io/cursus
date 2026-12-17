@@ -14,10 +14,11 @@ import (
 // RetainedPrefix binds canonical records and marked holes to exact retained
 // bounds. Its version is independent of bootstrap manifest and lineage formats.
 type RetainedPrefix struct {
-	Version uint32 `json:"version"`
-	Start   uint64 `json:"start"`
-	End     uint64 `json:"end"`
-	Digest  string `json:"digest"`
+	Version       uint32 `json:"version"`
+	Start         uint64 `json:"start"`
+	End           uint64 `json:"end"`
+	Digest        string `json:"digest"`
+	HistoryDigest string `json:"history_digest,omitempty"`
 }
 
 // RetainedPrefixResult keeps local publication authority separate from the
@@ -116,12 +117,12 @@ func (d *DiskHandler) retainedPrefixContext(ctx context.Context, start, end uint
 	if err != nil {
 		return RetainedPrefixResult{}, err
 	}
-	checkpoint, tail, err := d.retainedPrefixSnapshot(ctx, generation, start, end, syncData, allowLaterStart)
+	checkpoint, tail, err := d.retainedPrefixSnapshot(ctx, generation, start, end, syncData, allowLaterStart, &d.retainedPrefixes, retainedPrefixSeed(start))
 	if err != nil {
 		return RetainedPrefixResult{}, err
 	}
 	finish := func() (RetainedPrefixResult, error) {
-		if err := d.commitRetainedPrefix(ctx, checkpoint); err != nil {
+		if err := d.commitRetainedPrefix(ctx, checkpoint, &d.retainedPrefixes); err != nil {
 			return RetainedPrefixResult{}, err
 		}
 		return checkpoint.result(), nil
@@ -172,7 +173,7 @@ func (d *DiskHandler) retainedPrefixContext(ctx context.Context, start, end uint
 		if len(batch.Frames) == 0 {
 			return RetainedPrefixResult{}, fmt.Errorf("retained prefix scan made no progress")
 		}
-		if err := d.commitRetainedPrefix(ctx, checkpoint); err != nil {
+		if err := d.commitRetainedPrefix(ctx, checkpoint, &d.retainedPrefixes); err != nil {
 			return RetainedPrefixResult{}, err
 		}
 	}

@@ -981,6 +981,11 @@ func (p *Partition) ReplicaAppendWithMode(msgs []types.Message, forceIdempotent 
 // preserving holes created by compaction and advancing only LEO. HWM remains a
 // separate authoritative transition.
 func (p *Partition) ReplicaAppendCompactedRange(msgs []types.Message, endOffset uint64) error {
+	return p.ReplicaAppendCompactedRangeWithHistory(msgs, endOffset, nil)
+}
+
+// ReplicaAppendCompactedRangeWithHistory also persists certified missing-record hashes.
+func (p *Partition) ReplicaAppendCompactedRangeWithHistory(msgs []types.Message, endOffset uint64, gaps []disk.ConsumerHistoryGap) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.appendTimeSeeded = false
@@ -1011,7 +1016,19 @@ func (p *Partition) ReplicaAppendCompactedRange(msgs []types.Message, endOffset 
 		previous = msgs[i].Offset
 		diskBatch = append(diskBatch, diskMessageFromMessage(p.topic, partitionID, msgs[i]))
 	}
-	if err := storage.WriteCompactedReplicaRange(startOffset, endOffset, diskBatch); err != nil {
+	write := storage.WriteCompactedReplicaRange
+	if len(gaps) != 0 {
+		historyStorage, ok := storage.(interface {
+			WriteCompactedReplicaRangeWithHistory(uint64, uint64, []types.DiskMessage, []disk.ConsumerHistoryGap) error
+		})
+		if !ok {
+			return fmt.Errorf("storage does not support compacted replica history")
+		}
+		write = func(start, end uint64, records []types.DiskMessage) error {
+			return historyStorage.WriteCompactedReplicaRangeWithHistory(start, end, records, gaps)
+		}
+	}
+	if err := write(startOffset, endOffset, diskBatch); err != nil {
 		return fmt.Errorf("compacted replica range append failed: %w", err)
 	}
 	for i := range msgs {

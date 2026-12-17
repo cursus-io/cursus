@@ -308,6 +308,26 @@ source aborts the attempt and starts a fresh proof on the next pass. Large
 histories can therefore take longer to shrink, but certification does not hold
 partition read views while waiting for its budget.
 
+Certified compaction records the SHA-256 of each removed frame in a checksummed,
+size-bound segment companion file. It publishes the evidence before replacing
+the log. The recovery verifier compares every logical offset in the challenged
+prefix, using the retained frame if present and the certified hash for a marked
+gap. A peer can acknowledge the compacted prefix even while it retains the
+original records. No committed offset, leader fence, or ISR admission
+requirement changes. Unavailable, invalid or unmatched evidence falls back to
+the existing retained-prefix and snapshot rules. Older peers echo the physical
+challenge and continue to use those rules. A canceled scan resumes from a
+validated checkpoint while the local storage generation is current.
+Previously compacted segments and segments received through a full bootstrap
+may lack the evidence.
+
+The companion file uses 40 bytes per removed frame plus a fixed header and
+checksum. Before deleting an empty interior segment, the compactor merges its evidence
+into the predecessor. If that merge would exceed the evidence limit, it keeps
+the empty boundary and its proof.
+Retained log byte metrics exclude the companion files. Use filesystem usage
+when measuring the net savings after a restart.
+
 Observe `cursus_consumer_history_runs_total{result}` for completed/deferred/skipped
 attempts, `cursus_consumer_history_phase_seconds{phase}` for capture/certify/publish
 wall time, `cursus_consumer_history_source_records_total` and
