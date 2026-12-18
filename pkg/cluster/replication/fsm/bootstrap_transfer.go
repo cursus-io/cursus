@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	BootstrapTransferVersion = 1
-	BootstrapPurposeMetadata = "metadata"
-	BootstrapPurposeReplica  = "replica"
-	BootstrapCaptureFull     = "full"
-	BootstrapCaptureSuffix   = "suffix"
+	BootstrapTransferVersion     = 1
+	BootstrapHistoryBeginVersion = 2 // Negotiates the optional evidence file; chunk and release envelopes stay at v1.
+	BootstrapPurposeMetadata     = "metadata"
+	BootstrapPurposeReplica      = "replica"
+	BootstrapCaptureFull         = "full"
+	BootstrapCaptureSuffix       = "suffix"
 )
 
 // BootstrapTransferError is a stable classification for the future transport.
@@ -70,7 +71,10 @@ type BootstrapBeginRequest struct {
 }
 
 func (r BootstrapBeginRequest) Validate() error {
-	if r.Version != BootstrapTransferVersion || (r.Purpose != BootstrapPurposeMetadata && r.Purpose != BootstrapPurposeReplica) {
+	if r.Purpose != BootstrapPurposeMetadata && r.Purpose != BootstrapPurposeReplica {
+		return ErrBootstrapTransferUnsupported
+	}
+	if r.Version != BootstrapTransferVersion && !r.IncludesConsumerHistory() {
 		return ErrBootstrapTransferUnsupported
 	}
 	if !r.Requester.valid() || !r.Source.valid() || topic.ValidateName(r.Topic) != nil || r.Partition < 0 || r.Leader == "" || r.LeaderEpoch < 0 || r.LifecycleEpoch == 0 || !validTransferID(r.AttemptID) {
@@ -94,6 +98,12 @@ func (r BootstrapBeginRequest) Validate() error {
 	}
 	return nil
 }
+
+// IncludesConsumerHistory is valid only for durable consumer-offset replica installs.
+func (r BootstrapBeginRequest) IncludesConsumerHistory() bool {
+	return r.Version == BootstrapHistoryBeginVersion && r.Purpose == BootstrapPurposeReplica && r.Topic == config.ConsumerOffsetsTopicName
+}
+
 func (r BootstrapBeginRequest) diskFence() disk.BootstrapFence {
 	return disk.BootstrapFence{Topic: r.Topic, Partition: r.Partition, ReceiverID: r.Requester.BrokerID, SourceID: r.Source.BrokerID, LeaderID: r.Leader, LeaderEpoch: r.LeaderEpoch, LifecycleEpoch: r.LifecycleEpoch, CommittedHWM: r.FixedEnd, RecoveryProtocol: BootstrapRecoveryProtocolVersion}
 }
@@ -136,17 +146,11 @@ func (r BootstrapBeginResponse) ValidateFor(request BootstrapBeginRequest) error
 	if r.CaptureMode == BootstrapCaptureSuffix && (request.PriorCertificateID == "" || r.StartOffset != request.SuffixStart) {
 		return fmt.Errorf("bootstrap suffix mismatch")
 	}
-	if len(m.Files) != 2 {
-		return fmt.Errorf("bootstrap requires records and catalog")
+	if err := m.Validate(); err != nil {
+		return err
 	}
-	for i, f := range m.Files {
-		id, role := "records", "canonical-log"
-		if i == 1 {
-			id, role = "catalog", "snapshot-catalog"
-		}
-		if f.ID != id || f.Role != role || f.Size < 0 || !validHex(f.SHA256, 32) || (i == 1 && (f.Size > disk.BootstrapCatalogBytes || (request.Purpose == BootstrapPurposeMetadata && f.Size != 0))) {
-			return fmt.Errorf("invalid bootstrap file")
-		}
+	if (!request.IncludesConsumerHistory() && len(m.Files) != 2) || (request.Purpose == BootstrapPurposeMetadata && m.Files[1].Size != 0) {
+		return fmt.Errorf("invalid bootstrap files for requested mode")
 	}
 	return nil
 }
@@ -165,7 +169,7 @@ func (r BootstrapChunkRequest) Validate() error {
 	if r.Version != BootstrapTransferVersion {
 		return ErrBootstrapTransferUnsupported
 	}
-	if !r.Requester.valid() || !validTransferID(r.AttemptID) || !validTransferID(r.TransferID) || (r.FileID != "records" && r.FileID != "catalog") || r.Offset < 0 {
+	if !r.Requester.valid() || !validTransferID(r.AttemptID) || !validTransferID(r.TransferID) || (r.FileID != "records" && r.FileID != "catalog" && r.FileID != disk.BootstrapHistoryFileID) || r.Offset < 0 {
 		return fmt.Errorf("invalid bootstrap chunk identity")
 	}
 	if r.Size < 1 || r.Size > disk.BootstrapChunkBytes {

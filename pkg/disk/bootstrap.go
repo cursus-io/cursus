@@ -27,6 +27,7 @@ const (
 	BootstrapVersion                       = 1
 	BootstrapChunkBytes                    = 256 << 10
 	BootstrapCatalogBytes                  = 16 << 20
+	BootstrapHistoryFileID                 = "consumer-history"
 	DefaultBootstrapMaxTransferBytes int64 = config.DefaultBootstrapMaxTransferBytes
 	DefaultBootstrapMaxTotalBytes    int64 = config.DefaultBootstrapMaxTotalBytes
 	BootstrapMaxActive                     = 8
@@ -172,8 +173,8 @@ type BootstrapExport struct {
 // Write/hash counts are user-space file I/O, never physical device I/O. Catalog
 // certification/replay is separate and is not included in these counters.
 type FullBootstrapWork struct {
-	DecodedFrames, DecodedFrameBytes                      uint64
-	CanonicalWriteBytes, CatalogWriteBytes, HashReadBytes uint64
+	DecodedFrames, DecodedFrameBytes                                         uint64
+	CanonicalWriteBytes, CatalogWriteBytes, HistoryWriteBytes, HashReadBytes uint64
 }
 
 func (e *BootstrapExport) FullWork() FullBootstrapWork { return e.fullWork }
@@ -371,17 +372,25 @@ func (d *DiskHandler) ExportBootstrap(start, end uint64, fence BootstrapFence, c
 // Mutex acquisition and individual filesystem calls (including an in-flight
 // fsync) remain synchronous; cancellation is rechecked after each lock boundary.
 func (d *DiskHandler) ExportBootstrapContext(ctx context.Context, start, end uint64, fence BootstrapFence, catalog []byte) (*BootstrapExport, error) {
-	return d.exportBootstrapContext(ctx, start, end, fence, catalog, true)
+	return d.exportBootstrapContext(ctx, start, end, fence, catalog, true, false)
 }
 
 // ExportBootstrapOwnedContext transfers lifetime responsibility to the caller.
 // The caller must Close every returned export, including unpublished captures.
 // No inner timer may race a registry's ready lifetime or pinned chunk reads.
 func (d *DiskHandler) ExportBootstrapOwnedContext(ctx context.Context, start, end uint64, fence BootstrapFence, catalog []byte) (*BootstrapExport, error) {
-	return d.exportBootstrapContext(ctx, start, end, fence, catalog, false)
+	return d.exportBootstrapContext(ctx, start, end, fence, catalog, false, false)
 }
 
-func (d *DiskHandler) exportBootstrapContext(ctx context.Context, start, end uint64, fence BootstrapFence, catalog []byte, automaticTTL bool) (_ *BootstrapExport, resultErr error) {
+// ExportBootstrapWithHistoryOwnedContext includes certified consumer compaction evidence.
+func (d *DiskHandler) ExportBootstrapWithHistoryOwnedContext(ctx context.Context, start, end uint64, fence BootstrapFence, catalog []byte) (*BootstrapExport, error) {
+	if fence.Topic != config.ConsumerOffsetsTopicName {
+		return nil, fmt.Errorf("bootstrap history evidence requires the consumer offsets topic")
+	}
+	return d.exportBootstrapContext(ctx, start, end, fence, catalog, false, true)
+}
+
+func (d *DiskHandler) exportBootstrapContext(ctx context.Context, start, end uint64, fence BootstrapFence, catalog []byte, automaticTTL, includeHistory bool) (_ *BootstrapExport, resultErr error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("bootstrap export context is nil")
 	}
@@ -434,6 +443,7 @@ func (d *DiskHandler) exportBootstrapContext(ctx context.Context, start, end uin
 		return nil, fmt.Errorf("bootstrap range outside durable retained bounds")
 	}
 	size := int64(len(catalog))
+	var history []historyDigest
 	for i, segment := range d.segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -448,12 +458,38 @@ func (d *DiskHandler) exportBootstrapContext(ctx context.Context, start, end uin
 		if err != nil {
 			return nil, err
 		}
+		if includeHistory && d.segmentAllowsOffsetGaps(segment, info.Size()) {
+			segmentEnd := end
+			if i+1 < len(d.segments) {
+				segmentEnd = min(end, d.segments[i+1])
+			}
+			entries, readErr := bootstrapSegmentHistory(d.GetSegmentPath(segment), info.Size(), max(start, segment), segmentEnd)
+			if readErr != nil {
+				return nil, readErr
+			}
+			remaining := maxHistoryDigestEntries - len(history)
+			history = append(history, entries[:min(remaining, len(entries))]...)
+			// The receiver installs one canonical segment. Keep its existing
+			// evidence bound; offsets beyond it remain ordinary marked gaps.
+			includeHistory = len(history) < maxHistoryDigestEntries
+		}
 		size, err = addBootstrapBytes(size, info.Size())
 		if err != nil {
 			return nil, err
 		}
 		if size > limits.MaxTransferBytes {
 			return nil, &BootstrapLimitError{Resource: "source bytes", Requested: size, Limit: limits.MaxTransferBytes}
+		}
+	}
+	historySize := int64(0)
+	if len(history) != 0 {
+		historySize = int64(historyDigestFileOverhead + len(history)*historyDigestEntrySize)
+		size, err = addBootstrapBytes(size, historySize)
+		if err != nil {
+			return nil, err
+		}
+		if size > limits.MaxTransferBytes {
+			return nil, &BootstrapLimitError{Resource: "source with history bytes", Requested: size, Limit: limits.MaxTransferBytes}
 		}
 	}
 	retryBootstrapCleanup()
@@ -480,7 +516,7 @@ func (d *DiskHandler) exportBootstrapContext(ctx context.Context, start, end uin
 	defer func() {
 		metrics.RecordRecoveryWork(metrics.RecoveryFullExport, metrics.RecoveryDecodedFrames, work.DecodedFrames)
 		metrics.RecordRecoveryWork(metrics.RecoveryFullExport, metrics.RecoveryDecodedBytes, work.DecodedFrameBytes)
-		metrics.RecordRecoveryWork(metrics.RecoveryFullExport, metrics.RecoveryWriteBytes, work.CanonicalWriteBytes)
+		metrics.RecordRecoveryWork(metrics.RecoveryFullExport, metrics.RecoveryWriteBytes, work.CanonicalWriteBytes+work.HistoryWriteBytes)
 		metrics.RecordRecoveryAttempt(metrics.RecoveryFullExport, resultErr)
 	}()
 	scan, err := d.scanRetainedFramesLocked(ctx, start, end, false, func(frame compactionFrame) (bool, error) {
@@ -500,7 +536,7 @@ func (d *DiskHandler) exportBootstrapContext(ctx context.Context, start, end uin
 			return false, fmt.Errorf("bootstrap canonical frame too large")
 		}
 		outputBytes += 4 + int64(len(canonical))
-		if err = reserveBootstrapGrowth(d, t, outputBytes+int64(len(catalog))); err != nil {
+		if err = reserveBootstrapGrowth(d, t, outputBytes+int64(len(catalog))+historySize); err != nil {
 			return false, err
 		}
 		var header [4]byte
@@ -539,7 +575,15 @@ func (d *DiskHandler) exportBootstrapContext(ctx context.Context, start, end uin
 		return nil, err
 	}
 	work.CatalogWriteBytes = uint64(len(catalog))
-	for _, entry := range []struct{ id, role string }{{"records", "canonical-log"}, {"catalog", "snapshot-catalog"}} {
+	entries := []struct{ id, role string }{{"records", "canonical-log"}, {"catalog", "snapshot-catalog"}}
+	if len(history) != 0 {
+		if err = writeHistoryDigests(filepath.Join(t.dir, BootstrapHistoryFileID), history); err != nil {
+			return nil, err
+		}
+		work.HistoryWriteBytes = uint64(historySize) // #nosec G115 -- size is a bounded nonnegative evidence length.
+		entries = append(entries, struct{ id, role string }{BootstrapHistoryFileID, "consumer-history-evidence"})
+	}
+	for _, entry := range entries {
 		f, readBytes, err := describeBootstrapFileWorkContext(ctx, filepath.Join(t.dir, entry.id), entry.id, entry.role)
 		// #nosec G115 -- the helper returns zero or io.CopyBuffer's nonnegative byte count, including partial failures.
 		work.HashReadBytes += uint64(readBytes)
@@ -577,20 +621,41 @@ func validateBootstrapBounds(m BootstrapMetadata) error {
 	return nil
 }
 
+// Validate checks the stable snapshot format independently of admission limits.
+func (m BootstrapMetadata) Validate() error {
+	_, err := validateBootstrapMetadata(m)
+	return err
+}
+
 // validateBootstrapMetadata checks persistent format structure only. Never apply
 // current admission limits here: a lower setting must not strand durable intent.
 func validateBootstrapMetadata(m BootstrapMetadata) (int64, error) {
 	if err := validateBootstrapBounds(m); err != nil {
 		return 0, err
 	}
-	if len(m.Files) != 2 {
-		return 0, fmt.Errorf("bootstrap requires records and catalog")
+	if len(m.Files) < 2 || len(m.Files) > 3 {
+		return 0, fmt.Errorf("bootstrap requires records and catalog with optional consumer history evidence")
 	}
-	var total int64
-	for i, expected := range []struct {
+	type descriptor struct {
 		id, role string
 		limit    int64
-	}{{"records", "canonical-log", bootstrapStructuralMaxBytes}, {"catalog", "snapshot-catalog", BootstrapCatalogBytes}} {
+	}
+	files := []descriptor{{"records", "canonical-log", bootstrapStructuralMaxBytes}, {"catalog", "snapshot-catalog", BootstrapCatalogBytes}}
+	if len(m.Files) == 3 {
+		evidence := m.Files[2]
+		const overhead = int64(historyDigestFileOverhead)
+		if m.Fence.Topic != config.ConsumerOffsetsTopicName || !m.Compacted || m.EndOffset == m.StartOffset ||
+			evidence.Size <= overhead || (evidence.Size-overhead)%historyDigestEntrySize != 0 {
+			return 0, fmt.Errorf("invalid bootstrap consumer history evidence")
+		}
+		// #nosec G115 -- the evidence size above is greater than its fixed overhead.
+		if uint64((evidence.Size-overhead)/historyDigestEntrySize) > m.EndOffset-m.StartOffset {
+			return 0, fmt.Errorf("bootstrap consumer history evidence exceeds logical interval")
+		}
+		files = append(files, descriptor{BootstrapHistoryFileID, "consumer-history-evidence", overhead + maxHistoryDigestEntries*historyDigestEntrySize})
+	}
+	var total int64
+	for i, expected := range files {
 		f := m.Files[i]
 		sum, err := hex.DecodeString(f.SHA256)
 		if f.ID != expected.id || f.Role != expected.role || f.Size < 0 || err != nil || len(sum) != sha256.Size || hex.EncodeToString(sum) != f.SHA256 {

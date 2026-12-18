@@ -318,8 +318,16 @@ requirement changes. Unavailable, invalid or unmatched evidence falls back to
 the existing retained-prefix and snapshot rules. Older peers echo the physical
 challenge and continue to use those rules. A canceled scan resumes from a
 validated checkpoint while the local storage generation is current.
-Previously compacted segments and segments received through a full bootstrap
-may lack the evidence.
+A durable replica bootstrap now negotiates a versioned Begin request for
+consumer history and carries the available certified gap hashes as a
+checksummed file alongside the canonical records. Installation maps the
+hashes to the canonical segment within the same crash-recoverable transaction.
+An older source explicitly rejects the new Begin version, allowing the
+receiver to retry the original format. Older compactions and older transfers
+can still lack the necessary hashes. A canonical segment carries at most
+262,144 evidence entries in the existing bounded format. If a merged snapshot
+exceeds that bound, remaining marked gaps cannot participate in a complete
+original-history proof, and recovery retains its safe fallback.
 
 The companion file uses 40 bytes per removed frame plus a fixed header and
 checksum. Before deleting an empty interior segment, the compactor merges its evidence

@@ -286,6 +286,40 @@ func TestReplicaBootstrapReceiverKeepsStagePastLegacyTTL(t *testing.T) {
 	}
 }
 
+func TestReplicaBootstrapHistoryBeginDowngradesOnlyUnsupported(t *testing.T) {
+	request := fsm.BootstrapBeginRequest{Version: fsm.BootstrapTransferVersion, Purpose: fsm.BootstrapPurposeReplica,
+		Topic: config.ConsumerOffsetsTopicName, AttemptID: strings.Repeat("a", 32)}
+	legacyError := errors.New("legacy source response")
+	for _, tc := range []struct {
+		name  string
+		first error
+		want  []int
+	}{
+		{"old source", fsm.ErrBootstrapTransferUnsupported, []int{2, 1}},
+		{"unavailable source", fsm.ErrBootstrapTransferUnavailable, []int{2}},
+		{"uncertain delivery", io.ErrUnexpectedEOF, []int{2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var versions []int
+			_, err := beginReplicaBootstrap(context.Background(), request, func(r fsm.BootstrapBeginRequest) (fsm.BootstrapBeginResponse, error) {
+				versions = append(versions, r.Version)
+				r.Version = request.Version
+				require.Equal(t, request, r)
+				if len(versions) == 1 {
+					return fsm.BootstrapBeginResponse{}, tc.first
+				}
+				return fsm.BootstrapBeginResponse{}, legacyError
+			})
+			require.Equal(t, tc.want, versions)
+			if len(tc.want) == 1 {
+				require.ErrorIs(t, err, tc.first)
+			} else {
+				require.ErrorIs(t, err, legacyError)
+			}
+		})
+	}
+}
+
 func TestReplicaBootstrapReceiverTransientRetriesKeepFingerprint(t *testing.T) {
 	h, _, client, request, batch := replicaReceiverFixture(t)
 	client.begin = func(_ context.Context, _ fsm.BootstrapBeginRequest, n int32) error {
