@@ -13,4 +13,6 @@ services:
       CONSUMER_HISTORY_COMPACTION_ENABLED: "${CURSUS_RESTART_HISTORY_COMPACTION:-false}"
       LOG_COMPACTION_CHECK_INTERVAL_MS: "1000"
   broker-3:
-    environment: *restart-environment
+    environment:
+      <<: *restart-environment
+      CONSUMER_HISTORY_COMPACTION_ENABLED: "${CURSUS_RESTART_HISTORY_PEER_COMPACTION:-true}"

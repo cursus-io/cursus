@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	historyDigestSuffix     = ".history"
-	historyDigestMagic      = "cursus-consumer-history-digests-v1\n"
-	historyDigestEntrySize  = 8 + sha256.Size
-	maxHistoryDigestEntries = 1 << 18
+	historyDigestSuffix       = ".history"
+	historyDigestMagic        = "cursus-consumer-history-digests-v1\n"
+	historyDigestEntrySize    = 8 + sha256.Size
+	historyDigestFileOverhead = len(historyDigestMagic) + sha256.Size
+	maxHistoryDigestEntries   = 1 << 18
 )
 
 var ErrConsumerHistoryProofUnavailable = errors.New("consumer history proof unavailable")

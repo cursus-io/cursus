@@ -196,7 +196,7 @@ func (r *DetachedBootstrapRoot) Stage(topic string, partition int, metadata Boot
 		return nil, fmt.Errorf("detached bootstrap identity mismatch")
 	}
 	empty := sha256.Sum256(nil)
-	if metadata.Files[1].Size != 0 || metadata.Files[1].SHA256 != hex.EncodeToString(empty[:]) {
+	if len(metadata.Files) != 2 || metadata.Files[1].Size != 0 || metadata.Files[1].SHA256 != hex.EncodeToString(empty[:]) {
 		return nil, fmt.Errorf("detached bootstrap requires empty catalog")
 	}
 	if metadata.Files[0].Size > 0 {

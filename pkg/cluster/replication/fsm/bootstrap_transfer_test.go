@@ -7,8 +7,48 @@ import (
 	"testing"
 
 	"github.com/cursus-io/cursus/pkg/config"
+	"github.com/cursus-io/cursus/pkg/disk"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBootstrapTransferNegotiatesConsumerHistory(t *testing.T) {
+	request := metadataBeginRequest()
+	request.Purpose = BootstrapPurposeReplica
+	request.Version = BootstrapHistoryBeginVersion
+	request.MinimumEnd = 2
+	require.NoError(t, request.Validate())
+	data, err := json.Marshal(request)
+	require.NoError(t, err)
+	var decoded BootstrapBeginRequest
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.Equal(t, request, decoded)
+	fence := request.diskFence()
+	fence.CommittedHWM = 2
+	digest := strings.Repeat("a", 64)
+	response := BootstrapBeginResponse{Version: BootstrapTransferVersion, Request: request, CaptureMode: BootstrapCaptureFull,
+		Manifest: disk.BootstrapMetadata{Version: disk.BootstrapVersion, TransferID: strings.Repeat("b", 32), EndOffset: 2, Compacted: true, Fence: fence,
+			Files: []disk.BootstrapFile{
+				{ID: "records", Role: "canonical-log", SHA256: digest},
+				{ID: "catalog", Role: "snapshot-catalog", SHA256: digest},
+				{ID: disk.BootstrapHistoryFileID, Role: "consumer-history-evidence", Size: int64(len("cursus-consumer-history-digests-v1\n") + 32 + 40), SHA256: digest},
+			}}}
+	require.NoError(t, response.ValidateFor(request))
+	data, err = json.Marshal(response)
+	require.NoError(t, err)
+	var actual BootstrapBeginResponse
+	require.NoError(t, json.Unmarshal(data, &actual))
+	require.Equal(t, response, actual)
+	legacy := request
+	legacy.Version = BootstrapTransferVersion
+	response.Request = legacy
+	require.Error(t, response.ValidateFor(legacy))
+	response.Manifest.Files = response.Manifest.Files[:2]
+	require.NoError(t, response.ValidateFor(legacy))
+	request.Topic = "orders"
+	require.ErrorIs(t, request.Validate(), ErrBootstrapTransferUnsupported)
+	request.Topic, request.Purpose = config.ConsumerOffsetsTopicName, BootstrapPurposeMetadata
+	require.ErrorIs(t, request.Validate(), ErrBootstrapTransferUnsupported)
+}
 
 func TestBootstrapTransferStrictResponseManifest(t *testing.T) {
 	f, _, _, request := metadataSourceFSM(t)
