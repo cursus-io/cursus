@@ -175,5 +175,6 @@ func requestFramePayload(payload []byte) (Command, []byte, bool, error) {
 	if err != nil {
 		return CommandUnknown, nil, false, err
 	}
-	return command, encoded, command == CommandPublish && request.Fields["acks"] == "0", nil
+	_, tagged := request.Fields["event_id"]
+	return command, encoded, command == CommandPublish && request.Fields["acks"] == "0" && !tagged, nil
 }
