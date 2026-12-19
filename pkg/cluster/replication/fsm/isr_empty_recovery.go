@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+
+	"github.com/cursus-io/cursus/pkg/config"
+	"github.com/cursus-io/cursus/pkg/metrics"
 )
 
 // ISREmptyRecoveryCommand atomically restores the first proven ISR after all
@@ -44,6 +47,19 @@ func (f *BrokerFSM) ValidateEmptyISRRecoveryProof(proof ISRCatchupProof) error {
 }
 
 func (f *BrokerFSM) validateEmptyISRRecoveryProofLocked(proof ISRCatchupProof) error {
+	return f.validateCertifiedISRRecoveryWitnessLocked(proof, false)
+}
+
+func (f *BrokerFSM) ValidateConsumerCertifiedReadmissionWitness(proof ISRCatchupProof) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.validateCertifiedISRRecoveryWitnessLocked(proof, true)
+}
+
+func (f *BrokerFSM) validateCertifiedISRRecoveryWitnessLocked(proof ISRCatchupProof, readmission bool) error {
+	if proof.ConsumerReadmission != readmission || readmission && proof.ConsumerHistory == nil {
+		return fmt.Errorf("invalid certified ISR proof purpose")
+	}
 	if proof.Topic == "" || proof.Partition < 0 || proof.BrokerID == "" {
 		return fmt.Errorf("invalid empty ISR recovery proof identity")
 	}
@@ -55,7 +71,11 @@ func (f *BrokerFSM) validateEmptyISRRecoveryProofLocked(proof ISRCatchupProof) e
 	if metadata.LocalCommit {
 		return ErrPartitionCommitFenced
 	}
-	if len(metadata.ISR) != 0 {
+	if readmission {
+		if len(metadata.ISR) == 0 || len(metadata.ISR) == len(metadata.Replicas) || (containsString(metadata.ISR, proof.BrokerID) && metadata.Leader != proof.BrokerID) || !containsString(metadata.ISR, metadata.Leader) {
+			return fmt.Errorf("consumer certified readmission source or ISR changed")
+		}
+	} else if len(metadata.ISR) != 0 {
 		return fmt.Errorf("partition %s ISR is no longer empty", key)
 	}
 	if !metadata.CommittedHWMKnown {
@@ -88,6 +108,20 @@ func (f *BrokerFSM) validateEmptyISRRecoveryProofLocked(proof ISRCatchupProof) e
 	if definition == nil || definition.LifecycleEpoch != metadata.LifecycleEpoch {
 		return fmt.Errorf("partition lifecycle epoch conflicts with topic %s", proof.Topic)
 	}
+	if proof.ConsumerHistory != nil {
+		if !f.consumerEmptyISRActivated || !consumerEmptyISRCapable(broker) || !config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
+			return fmt.Errorf("consumer empty ISR proof capability is unavailable")
+		}
+		authority, _, err := f.consumerEmptyISRAuthorityLocked()
+		if err != nil || authority != proof.ConsumerHistory.AuthorityDigest {
+			return fmt.Errorf("consumer empty ISR proof authority changed")
+		}
+		if authority == f.consumerEmptyISRConflictAuthority {
+			return errConsumerEmptyISRConflict
+		}
+	} else if proof.Topic == config.ConsumerOffsetsTopicName && f.consumerEmptyISRActivated && config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
+		return fmt.Errorf("consumer empty ISR requires complete original history and replay proof")
+	}
 	return validateEmptyISRPrefix(proof, metadata.CommittedHWM)
 }
 
@@ -97,12 +131,25 @@ func validateEmptyISRPrefix(proof ISRCatchupProof, hwm uint64) error {
 	}
 	if proof.LineagePrefix != nil {
 		prefix := proof.LineagePrefix
-		if proof.RecoveryProtocol != IndexedRecoveryProtocolVersion || prefix.StartOffset > prefix.EndOffset || prefix.EndOffset != hwm {
+		if proof.ConsumerHistory != nil || proof.RecoveryProtocol != IndexedRecoveryProtocolVersion || prefix.StartOffset > prefix.EndOffset || prefix.EndOffset != hwm {
 			return fmt.Errorf("invalid lineage prefix boundary")
 		}
 		return validateRecoveryDigest(prefix.Digest)
 	}
 	prefix := proof.RetainedPrefix
+	if proof.ConsumerHistory != nil {
+		if proof.Topic != config.ConsumerOffsetsTopicName || proof.RecoveryProtocol != ConsumerEmptyISRRecoveryProtocolVersion ||
+			prefix.Version != 1 || prefix.Start != 0 || prefix.End != hwm {
+			return fmt.Errorf("invalid original consumer history prefix boundary")
+		}
+		for _, digest := range []string{prefix.Digest, prefix.HistoryDigest, proof.ConsumerHistory.AuthorityDigest,
+			proof.ConsumerHistory.HistoryVectorDigest, proof.ConsumerHistory.ReplayDigest, proof.ConsumerHistory.LocalWitnessID} {
+			if err := validateRecoveryDigest(digest); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if proof.RecoveryProtocol != BootstrapRecoveryProtocolVersion || prefix.Version == 0 || prefix.Start > prefix.End || prefix.End != hwm {
 		return fmt.Errorf("invalid retained prefix boundary")
 	}
@@ -118,12 +165,39 @@ func validateRecoveryDigest(value string) error {
 }
 
 func emptyISRProofIdentity(proof ISRCatchupProof) string {
+	if proof.ConsumerHistory != nil {
+		p := proof.RetainedPrefix
+		h := proof.ConsumerHistory
+		return fmt.Sprintf("consumer-history:%d:%d:%s:%s:%s:%s", p.Start, p.End, p.HistoryDigest, h.AuthorityDigest, h.HistoryVectorDigest, h.ReplayDigest)
+	}
 	if proof.LineagePrefix != nil {
 		p := proof.LineagePrefix
 		return fmt.Sprintf("lineage:%d:%d:%s", p.StartOffset, p.EndOffset, p.Digest)
 	}
 	p := proof.RetainedPrefix
 	return fmt.Sprintf("retained:%d:%d:%d:%s", p.Version, p.Start, p.End, p.Digest)
+}
+
+func emptyISRRequiredProofs(minimum, replicas int, consumerHistory bool) int {
+	if consumerHistory {
+		// Two independently sufficient consumer-history quorums must overlap.
+		return max(minimum, replicas/2+1)
+	}
+	return minimum
+}
+
+func (f *BrokerFSM) EmptyISRRequiredProofCount(name string, partition int) (int, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	meta := f.partitionMetadata[name+"-"+strconv.Itoa(partition)]
+	if meta == nil {
+		return 0, fmt.Errorf("partition metadata unavailable")
+	}
+	minimum, err := f.effectiveMinISRLocked(name)
+	if err != nil {
+		return 0, err
+	}
+	return emptyISRRequiredProofs(minimum, len(meta.Replicas), name == config.ConsumerOffsetsTopicName && f.consumerEmptyISRActivated && config.HasCleanupPolicy(f.topicState[name].Policy.CleanupPolicy, config.CleanupPolicyCompact)), nil
 }
 
 // BuildISREmptyRecoveryCommand selects one unambiguous matching quorum and
@@ -144,7 +218,11 @@ func (f *BrokerFSM) BuildISREmptyRecoveryCommand(proofs []ISRCatchupProof) (ISRE
 	if err != nil {
 		return ISREmptyRecoveryCommand{}, false, err
 	}
+	required := emptyISRRequiredProofs(minimum, len(metadata.Replicas), first.Topic == config.ConsumerOffsetsTopicName && f.consumerEmptyISRActivated &&
+		config.HasCleanupPolicy(f.topicState[first.Topic].Policy.CleanupPolicy, config.CleanupPolicyCompact))
 	groups := make(map[string]map[string]ISRCatchupProof)
+	brokerIdentity := make(map[string]ISRCatchupProof)
+	historyReplay := make(map[string]ISRCatchupProof)
 	for _, proof := range proofs {
 		if proof.Topic != first.Topic || proof.Partition != first.Partition {
 			continue
@@ -153,14 +231,30 @@ func (f *BrokerFSM) BuildISREmptyRecoveryCommand(proofs []ISRCatchupProof) (ISRE
 			continue
 		}
 		identity := emptyISRProofIdentity(proof)
+		if proof.ConsumerHistory != nil {
+			if old, ok := brokerIdentity[proof.BrokerID]; ok && emptyISRProofIdentity(old) != identity {
+				return ISREmptyRecoveryCommand{}, false, &ConsumerEmptyISRConflictError{First: old, Second: proof}
+			}
+			brokerIdentity[proof.BrokerID] = proof
+			// A common original digest with different replay state is a
+			// contradictory witness, regardless of the winning group size.
+			history := proof.ConsumerHistory.HistoryVectorDigest
+			if old, ok := historyReplay[history]; ok && consumerEmptyISRConflictReason(old, proof) != "" {
+				metrics.EmptyISRProofAttempts.WithLabelValues("conflicting_history_or_replay").Inc()
+				return ISREmptyRecoveryCommand{}, false, &ConsumerEmptyISRConflictError{First: old, Second: proof}
+			}
+			historyReplay[history] = proof
+		}
 		if groups[identity] == nil {
 			groups[identity] = make(map[string]ISRCatchupProof)
 		}
 		groups[identity][proof.BrokerID] = proof
 	}
 	var quorum map[string]ISRCatchupProof
+	matching := 0
 	for _, group := range groups {
-		if len(group) < minimum {
+		matching = max(matching, len(group))
+		if len(group) < required {
 			continue
 		}
 		if quorum != nil {
@@ -168,19 +262,21 @@ func (f *BrokerFSM) BuildISREmptyRecoveryCommand(proofs []ISRCatchupProof) (ISRE
 		}
 		quorum = group
 	}
+	metrics.EmptyISRRequired.WithLabelValues(first.Topic, strconv.Itoa(first.Partition)).Set(float64(required))
+	metrics.EmptyISRMatch.WithLabelValues(first.Topic, strconv.Itoa(first.Partition)).Set(float64(matching))
 	if quorum == nil {
 		return ISREmptyRecoveryCommand{}, false, nil
 	}
-	selected := make([]ISRCatchupProof, 0, minimum)
+	selected := make([]ISRCatchupProof, 0, required)
 	for _, brokerID := range metadata.Replicas {
 		if proof, ok := quorum[brokerID]; ok {
 			selected = append(selected, proof)
-			if len(selected) == minimum {
+			if len(selected) == required {
 				break
 			}
 		}
 	}
-	if len(selected) != minimum {
+	if len(selected) != required {
 		return ISREmptyRecoveryCommand{}, false, fmt.Errorf("matching proofs are outside replica assignment for %s", key)
 	}
 	return ISREmptyRecoveryCommand{
@@ -213,7 +309,9 @@ func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand)
 	if err != nil {
 		return err
 	}
-	if command.RequiredMinISR != minimum || len(command.Proofs) != minimum {
+	consumerHistory := len(command.Proofs) > 0 && command.Proofs[0].ConsumerHistory != nil
+	required := emptyISRRequiredProofs(minimum, len(metadata.Replicas), consumerHistory)
+	if command.RequiredMinISR != minimum || len(command.Proofs) != required {
 		return fmt.Errorf("effective minimum ISR mismatch for %s", key)
 	}
 	seen := make(map[string]struct{}, len(command.Proofs))
@@ -245,7 +343,7 @@ func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand)
 			selected = append(selected, brokerID)
 		}
 	}
-	if len(selected) != minimum {
+	if len(selected) != required {
 		return fmt.Errorf("empty ISR proofs do not match replica assignment for %s", key)
 	}
 	for index, proof := range command.Proofs {

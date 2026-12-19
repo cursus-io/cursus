@@ -52,6 +52,46 @@ func (v *PartitionReadView) ConsumerHistoryVisibility() (ConsumerHistoryVisibili
 	return ConsumerHistoryVisibility{p, v.generation, binding, evidence, decision}, unchanged
 }
 
+// TryCheckConsumerHistoryVisibility rejects a changed committed boundary or
+// local transaction witness without waiting on partition or transaction I/O.
+func (p *Partition) TryCheckConsumerHistoryVisibility(expected ConsumerHistoryVisibility, end uint64, exactEnd bool) bool {
+	if expected.partition != p || !p.visibilityMu.TryRLock() {
+		return false
+	}
+	defer p.visibilityMu.RUnlock()
+	if !p.mu.TryRLock() {
+		return false
+	}
+	defer p.mu.RUnlock()
+	leo := p.LEO.Load()
+	if p.closed || p.HWM != end || leo < end || exactEnd && leo != end || p.visibilityGeneration != expected.visibility {
+		return false
+	}
+	if !p.recoveryMu.TryRLock() {
+		return false
+	}
+	defer p.recoveryMu.RUnlock()
+	if p.snapshotRecovery || p.recoveryErr != nil || p.txnRecoveryErr != nil || p.producerRecoveryErr != nil || p.reconciliationErr != nil || p.bootstrapErrorLocked() != nil || p.rollbackErrorLocked() != nil {
+		return false
+	}
+	if !p.txnMarkerMu.TryRLock() {
+		return false
+	}
+	defer p.txnMarkerMu.RUnlock()
+	if p.txnResolverRevision != expected.binding || p.txnEvidenceRevision != expected.evidence {
+		return false
+	}
+	if p.txnResolver == nil {
+		return expected.decision == 0
+	}
+	resolver, ok := p.txnResolver.(interface{ TryCaptureTransactionDecisionGeneration() (uint64, bool) })
+	if !ok {
+		return false
+	}
+	decision, ok := resolver.TryCaptureTransactionDecisionGeneration()
+	return ok && decision == expected.decision
+}
+
 type consumerHistoryStorage interface {
 	ConsumerHistorySegments(context.Context, uint64) ([]disk.ConsumerHistorySegment, error)
 	RefreshConsumerHistorySegment(context.Context, disk.ConsumerHistorySegment) (disk.ConsumerHistorySegment, error)

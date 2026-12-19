@@ -88,6 +88,21 @@ func idleHistoryReadBytes(t *testing.T) float64 {
 	return metric.GetCounter().GetValue()
 }
 
+func TestConsumerHistoryCompactionBackoffOnExpensiveNoProgress(t *testing.T) {
+	interval := time.Second
+	delay := interval
+	noRemoval := disk.CompactionResult{SkippedReason: "no_superseded_records"}
+	for _, seconds := range []int{2, 4, 8, 16, 30, 30} {
+		delay = nextConsumerHistoryDelay(interval, delay, noRemoval, nil)
+		require.Equal(t, time.Duration(seconds)*time.Second, delay)
+	}
+	require.Equal(t, interval, nextConsumerHistoryDelay(interval, delay, disk.CompactionResult{SkippedReason: "unchanged_history"}, nil))
+	require.Equal(t, interval, nextConsumerHistoryDelay(interval, delay, disk.CompactionResult{RecordsRemoved: 1}, nil))
+	require.Equal(t, interval, nextConsumerHistoryDelay(interval, delay, disk.CompactionResult{SegmentsRewritten: 1}, fmt.Errorf("later segment deferred")))
+	require.Equal(t, 2*time.Second, nextConsumerHistoryDelay(interval, interval, disk.CompactionResult{}, fmt.Errorf("authority changed")))
+	require.Equal(t, 5*time.Minute, nextConsumerHistoryDelay(5*time.Minute, 5*time.Minute, noRemoval, nil))
+}
+
 func TestConsumerHistoryIdleCacheInvalidatesAndReclaims(t *testing.T) {
 	h, state, p := idleConsumerHistoryFixture(t, 64)
 	ctx := context.Background()

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/types"
@@ -195,6 +196,13 @@ func chainHistoryDigest(previous, record [sha256.Size]byte) [sha256.Size]byte {
 // missing offsets. Old segment marks still authorize the physical scan, but
 // cannot authenticate the content of a missing record.
 func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, end uint64) (string, ContentGeneration, error) {
+	return d.ConsumerHistoryPrefixDigestPaced(ctx, start, end, 0)
+}
+
+// ConsumerHistoryPrefixDigestPaced limits logical reads, including companion
+// evidence, for background quorum certification. Existing recovery callers may
+// request an unpaced scan. The wait happens outside storage locks.
+func (d *DiskHandler) ConsumerHistoryPrefixDigestPaced(ctx context.Context, start, end uint64, bytesPerSecond uint64) (string, ContentGeneration, error) {
 	if ctx == nil {
 		return "", ContentGeneration{}, fmt.Errorf("consumer history proof requires context")
 	}
@@ -206,6 +214,26 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 		return "", ContentGeneration{}, err
 	}
 	defer unlock()
+	started := time.Now()
+	before := d.retainedPrefixWork.BytesRead + d.retainedPrefixWork.HistoryEvidenceBytes
+	pace := func() error {
+		if bytesPerSecond == 0 {
+			return ctx.Err()
+		}
+		bytes := d.retainedPrefixWork.BytesRead + d.retainedPrefixWork.HistoryEvidenceBytes - before
+		delay := time.Duration(float64(bytes)/float64(bytesPerSecond)*float64(time.Second)) - time.Since(started)
+		if delay <= 0 {
+			return ctx.Err()
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
 	generation, err := d.CaptureContentGenerationContext(ctx)
 	if err != nil {
 		return "", ContentGeneration{}, err
@@ -222,6 +250,9 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 	}
 	finish := func() (string, ContentGeneration, error) {
 		if err := save(); err != nil {
+			return "", ContentGeneration{}, err
+		}
+		if err := pace(); err != nil {
 			return "", ContentGeneration{}, err
 		}
 		final := binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-end-v1\x00"), end)
@@ -255,12 +286,22 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 				gapEnd = message.Offset
 			}
 			if gapEnd > cursor.End {
+				loaded := evidence.loaded && evidence.base == frame.Base
 				entries, err := evidence.read(d.GetSegmentPath(frame.Base), frame, cursor.End, gapEnd)
 				if err != nil {
 					return "", ContentGeneration{}, err
 				}
-				for _, entry := range entries {
+				if !loaded {
+					d.retainedPrefixWork.HistoryEvidenceBytes += uint64(historyDigestFileOverhead + len(evidence.entries)*historyDigestEntrySize)
+				}
+				for i, entry := range entries {
+					if i%1024 == 0 {
+						if err := ctx.Err(); err != nil {
+							return "", ContentGeneration{}, err
+						}
+					}
 					chain = chainHistoryDigest(chain, entry.digest)
+					d.retainedPrefixWork.HistoryHashBytes += 2 * sha256.Size
 				}
 			}
 			if included {
@@ -269,6 +310,7 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 					return "", ContentGeneration{}, err
 				}
 				chain = chainHistoryDigest(chain, digest)
+				d.retainedPrefixWork.HistoryHashBytes += 2 * sha256.Size
 			}
 			cursor = next
 			checkpoint.complete = done || cursor.End < tail
@@ -283,6 +325,9 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigest(ctx context.Context, start, en
 			return "", ContentGeneration{}, fmt.Errorf("consumer history proof did not progress from %d", cursor.End)
 		}
 		if err := save(); err != nil {
+			return "", ContentGeneration{}, err
+		}
+		if err := pace(); err != nil {
 			return "", ContentGeneration{}, err
 		}
 	}

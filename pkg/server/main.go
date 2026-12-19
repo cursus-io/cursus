@@ -289,6 +289,11 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 							util.Debug("consumer transaction history activation pending: %v", err)
 						}
 					}
+					if cfg.ConsumerEmptyISRRecoveryEnabled {
+						if err := clusterController.ActivateConsumerEmptyISRRecovery(rm); err != nil {
+							util.Debug("consumer empty ISR recovery activation pending: %v", err)
+						}
+					}
 					if cfg.ConsumerCooperativeEnabled {
 						if err := clusterController.ActivateCooperativeConsumer(rm); err != nil {
 							util.Debug("cooperative consumer activation pending: %v", err)

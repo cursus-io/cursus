@@ -856,6 +856,10 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
+	if f.consumerEmptyISRActivated && (info.RecoveryProtocol < ConsumerEmptyISRRecoveryProtocolVersion || info.IncarnationID == "") {
+		f.mu.Unlock()
+		return fmt.Errorf("broker_registration_fenced reason=consumer_empty_isr_recovery_protocol")
+	}
 	if (!info.PartitionCommitEvidence || !info.PartitionLocalCommit || !info.PartitionLocalReadmission) && f.hasPartitionLocalCommitAuthorityLocked("") {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_commit_authority", info.ID)
@@ -968,9 +972,21 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	}
 	if previous := f.brokers[info.ID]; previous != nil &&
 		(previous.IncarnationID != info.IncarnationID || previous.IncarnationEpoch != info.IncarnationEpoch) {
-		for _, metadata := range f.partitionMetadata {
+		for key, metadata := range f.partitionMetadata {
 			if metadata != nil && containsString(metadata.ISR, info.ID) {
-				metadata.bumpISRRevision()
+				name, _, _ := splitPartitionMetadataKey(key)
+				definition := f.topicState[name]
+				if f.consumerEmptyISRActivated && name == config.ConsumerOffsetsTopicName && !metadata.LocalCommit && definition != nil &&
+					config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
+					// A proof pin belonged to the previous process. The new process
+					// must recover its membership from committed evidence again.
+					metadata.setISR(removeString(metadata.ISR, info.ID))
+					if !containsString(metadata.RecoveryReplicas, info.ID) {
+						metadata.RecoveryReplicas = append(metadata.RecoveryReplicas, info.ID)
+					}
+				} else {
+					metadata.bumpISRRevision()
+				}
 			}
 		}
 	}

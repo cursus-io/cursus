@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
@@ -414,6 +415,7 @@ func (ch *CommandHandler) startConsumerHistoryMonitor(ctx context.Context) error
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 		cursor := consumerHistoryCursor{}
+		delay := interval
 		for {
 			select {
 			case <-ctx.Done():
@@ -426,11 +428,33 @@ func (ch *CommandHandler) startConsumerHistoryMonitor(ctx context.Context) error
 				} else if result.RecordsRemoved > 0 {
 					util.Info("Consumer history compaction removed=%d bytes_before=%d bytes_after=%d elapsed=%s", result.RecordsRemoved, result.BytesBefore, result.BytesAfter, time.Since(start))
 				}
-				// A long pass must not consume an already queued ticker event and
-				// immediately start another exclusive publication pass.
-				timer.Reset(interval)
+				// A long pass must not consume an already queued ticker event.
+				// Back off expensive unsuccessful certifications so continuing
+				// writes cannot immediately trigger another complete replay.
+				delay = nextConsumerHistoryDelay(interval, delay, result, err)
+				wait := delay
+				if delay > interval {
+					spread := min(delay/4, 30*time.Second-delay)
+					if spread > 0 {
+						wait += time.Duration(rand.Int64N(int64(spread)))
+					}
+				}
+				timer.Reset(wait)
 			}
 		}
 	}()
 	return nil
+}
+
+func nextConsumerHistoryDelay(interval, previous time.Duration, result disk.CompactionResult, err error) time.Duration {
+	// Successful reclamation and cheap idle checks keep the configured cadence.
+	if result.SegmentsRewritten > 0 || result.RecordsRemoved > 0 ||
+		(err == nil && result.SkippedReason != "no_superseded_records") {
+		return interval
+	}
+	const maximum = 30 * time.Second
+	if interval >= maximum {
+		return interval
+	}
+	return min(maximum, 2*max(interval, previous))
 }

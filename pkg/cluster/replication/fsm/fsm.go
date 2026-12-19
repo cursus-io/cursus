@@ -42,10 +42,11 @@ const (
 	FailureDomainPlacementProtocolVersion     = 14
 	BrokerProtocolVersionCurrent              = FailureDomainPlacementProtocolVersion
 	// Recovery capabilities are additive and do not raise lifecycle requirements.
-	IndexedRecoveryProtocolVersion   = 1
-	BootstrapRecoveryProtocolVersion = 2
-	EmptyISRRecoveryProtocolVersion  = 3
-	RecoveryProtocolVersionCurrent   = EmptyISRRecoveryProtocolVersion
+	IndexedRecoveryProtocolVersion          = 1
+	BootstrapRecoveryProtocolVersion        = 2
+	EmptyISRRecoveryProtocolVersion         = 3
+	ConsumerEmptyISRRecoveryProtocolVersion = 4
+	RecoveryProtocolVersionCurrent          = ConsumerEmptyISRRecoveryProtocolVersion
 )
 
 type ReplicationEntry struct {
@@ -89,6 +90,9 @@ type TransactionCoordinatorShard struct {
 }
 
 type BrokerFSMState struct {
+	ConsumerEmptyISRActivated           bool                                           `json:"consumerEmptyISRActivated,omitempty"`
+	ConsumerEmptyISRRevision            uint64                                         `json:"consumerEmptyISRRevision,omitempty"`
+	ConsumerEmptyISRConflictAuthority   string                                         `json:"consumerEmptyISRConflictAuthority,omitempty"`
 	FailureDomainPlacementActivated     bool                                           `json:"failureDomainPlacementActivated,omitempty"`
 	ConsumerTransactionHistoryActivated bool                                           `json:"consumerTransactionHistoryActivated,omitempty"`
 	CooperativePartitionGrowthActivated bool                                           `json:"cooperativePartitionGrowthActivated,omitempty"`
@@ -115,6 +119,14 @@ type BrokerFSMState struct {
 }
 
 type BrokerFSM struct {
+	consumerEmptyISRActivated           bool
+	consumerEmptyISRProofDisabled       atomic.Bool
+	consumerEmptyISRRevision            uint64
+	consumerEmptyISRConflictAuthority   string
+	consumerEmptyISRScanMu              sync.Mutex
+	consumerEmptyISRReplay              *consumerEmptyISRReplayResult
+	consumerEmptyISRCache               *consumerEmptyISRReplayResult // Guarded by consumerEmptyISRScanMu across authority refreshes.
+	consumerEmptyISRFailure             consumerEmptyISRFailure
 	consumerTransactionHistoryActivated bool
 	consumerTransactionHistoryFlag      atomic.Bool
 	cooperativePartitionGrowthActivated bool
@@ -378,6 +390,12 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyISRCatchupCommand(strings.TrimPrefix(data, "ISR_CATCHUP:"))
 	case strings.HasPrefix(data, "ISR_EMPTY_RECOVER:"):
 		res = f.applyISREmptyRecoveryCommand(strings.TrimPrefix(data, "ISR_EMPTY_RECOVER:"))
+	case strings.HasPrefix(data, "ISR_CONSUMER_READMIT:"):
+		res = f.applyConsumerCertifiedReadmission(strings.TrimPrefix(data, "ISR_CONSUMER_READMIT:"))
+	case strings.HasPrefix(data, "CONSUMER_EMPTY_ISR_ACTIVATE:"):
+		res = f.applyConsumerEmptyISRActivation(strings.TrimPrefix(data, "CONSUMER_EMPTY_ISR_ACTIVATE:"))
+	case strings.HasPrefix(data, "CONSUMER_EMPTY_ISR_CONFLICT:"):
+		res = f.applyConsumerEmptyISRConflict(strings.TrimPrefix(data, "CONSUMER_EMPTY_ISR_CONFLICT:"))
 	case strings.HasPrefix(data, "ISR_QUARANTINE:"):
 		res = f.applyISRQuarantineCommand(strings.TrimPrefix(data, "ISR_QUARANTINE:"))
 	case strings.HasPrefix(data, "LEADER_ELECTION:"):
@@ -408,6 +426,9 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 
 	f.mu.Lock()
 	f.applied = log.Index
+	if f.consumerEmptyISRActivated && changesConsumerEmptyISRAuthority(data) {
+		f.consumerEmptyISRRevision = log.Index
+	}
 	f.mu.Unlock()
 
 	return res
@@ -436,7 +457,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot: %v", err)
 		return fmt.Errorf("failed to restore snapshot: %w", err)
 	}
-	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement && header.Version != SnapshotVersionPartitionLocalCommits {
+	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement && header.Version != SnapshotVersionPartitionLocalCommits && header.Version != SnapshotVersionConsumerEmptyISR {
 		return fmt.Errorf("%w: snapshot version %d is not supported; remove all Cursus persistent state and clean bootstrap version %d", ErrUnsupportedRecoveryProtocol, header.Version, SnapshotVersionCurrent)
 	}
 	var state BrokerFSMState
@@ -455,12 +476,28 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		(localCommit && !f.HasPartitionCommitStore()) {
 		return fmt.Errorf("%w: partition-local snapshot authority or commit store unavailable", ErrUnsupportedRecoveryProtocol)
 	}
-	if state.Version != SnapshotVersionPartitionLocalCommits && state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
+	if state.Version != SnapshotVersionPartitionLocalCommits && state.Version != SnapshotVersionConsumerEmptyISR && state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
 		return fmt.Errorf("invalid failure domain placement snapshot activation")
 	}
 	if state.FailureDomainPlacementActivated {
 		if err := validateFailureDomainPlacementBrokers(state.Brokers); err != nil {
 			return err
+		}
+	}
+	if state.ConsumerEmptyISRActivated != (state.Version == SnapshotVersionConsumerEmptyISR) {
+		return fmt.Errorf("invalid consumer empty ISR snapshot activation")
+	}
+	if state.ConsumerEmptyISRActivated {
+		if !state.ConsumerHistoryActivated || state.ConsumerEmptyISRRevision == 0 || state.ConsumerEmptyISRRevision > state.Applied {
+			return fmt.Errorf("invalid consumer empty ISR snapshot authority")
+		}
+		if err := validateConsumerEmptyISRCapabilities(state.Brokers); err != nil {
+			return err
+		}
+	}
+	if state.ConsumerEmptyISRConflictAuthority != "" {
+		if !state.ConsumerEmptyISRActivated || validateRecoveryDigest(state.ConsumerEmptyISRConflictAuthority) != nil {
+			return fmt.Errorf("invalid consumer empty ISR conflict authority")
 		}
 	}
 	if (state.Version == SnapshotVersionCooperativePartitionGrowth && !state.CooperativePartitionGrowthActivated) ||
@@ -604,6 +641,14 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 	f.consumerTransactionHistoryActivated = state.ConsumerTransactionHistoryActivated
 	f.consumerTransactionHistoryFlag.Store(state.ConsumerTransactionHistoryActivated)
 	f.consumerHistoryActivated = state.ConsumerHistoryActivated
+	f.consumerEmptyISRActivated = state.ConsumerEmptyISRActivated
+	if state.ConsumerEmptyISRActivated {
+		metrics.ConsumerEmptyISRActivated.Set(1)
+	} else {
+		metrics.ConsumerEmptyISRActivated.Set(0)
+	}
+	f.consumerEmptyISRRevision = state.ConsumerEmptyISRRevision
+	f.consumerEmptyISRConflictAuthority = state.ConsumerEmptyISRConflictAuthority
 	f.consumerHistoryFlag.Store(state.ConsumerHistoryActivated)
 	f.cooperativePartitionGrowthActivated = state.CooperativePartitionGrowthActivated
 	f.failureDomainPlacementActivated = state.FailureDomainPlacementActivated
@@ -1093,6 +1138,9 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 	util.Debug("Creating FSM snapshot")
 	metrics.ConsumerSnapshotBusyConsecutive.Set(0)
 	return &BrokerFSMSnapshot{
+		consumerEmptyISRActivated:           f.consumerEmptyISRActivated,
+		consumerEmptyISRRevision:            f.consumerEmptyISRRevision,
+		consumerEmptyISRConflictAuthority:   f.consumerEmptyISRConflictAuthority,
 		partitionLocalCommits:               partitionLocalCommits,
 		failureDomainPlacementActivated:     f.failureDomainPlacementActivated,
 		consumerTransactionHistoryActivated: f.consumerTransactionHistoryActivated,

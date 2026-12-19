@@ -1,0 +1,275 @@
+# Certified consumer-offset empty ISR recovery
+
+## Incident and compatibility baseline
+
+The deployed source revision was `63061f15f93431d14dff490e2ea0d45d5b77de4d`. The inspected upstream main revision was `327b7121fb2b66e7d5a8eaf52f792f4920ef9f7c`. The intervening change moves consumer-history certification scheduling; it leaves the empty ISR proof identity and storage history proof unchanged.
+
+The December 19–20, 2026 incident (KST) had three registered brokers and assigned leaders. Two `__consumer_offsets` partitions had empty ISRs with min ISR 2. Partition 2 had committed HWM 45,608 and local ends 45,608 / 45,601 / 45,608. Partition 3 had committed HWM and local ends 155,916. Independent certified compaction generated different physical retained-prefix digests. An isolated investigation matched the original history of the synchronized replicas; an offset comparison alone does not establish this property.
+
+The old decision groups candidates by the retained-prefix digest, which excludes deleted physical records. Distinct layouts therefore fail to produce a quorum even when the original committed history is equivalent. Ordinary topic lineage and retained-prefix recovery remain available through their existing protocol.
+
+## Kafka comparison
+
+- Apache Kafka [KIP-101](https://cwiki.apache.org/confluence/pages/viewpage.action?pageId=67634337) and [Kafka 4.2.0 Partition.scala](https://github.com/apache/kafka/blob/4.2.0/core/src/main/scala/kafka/cluster/Partition.scala) use leader epochs and the high watermark as authority for replica divergence and leader changes. Cursus retains replicated leader/lifecycle epochs, known HWM, and fenced catch-up as the corresponding authority. A locally equivalent log end alone cannot authorize a synchronized replica.
+- Kafka [design documentation](https://kafka.apache.org/42/design/design/) describes independent log compaction, immutable offsets, and deletion markers. Cursus additionally maintains per-offset SHA-256 removal evidence. The cost of original-history certification includes reading both retained frames and omission evidence. That evidence is required from offset zero through the authoritative commit boundary.
+- [KIP-98](https://cwiki.apache.org/confluence/pages/viewpage.action?pageId=67642257) describes transaction markers and read-committed visibility. [KIP-848](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/217387038/KIP-848%2BThe%2BNext%2BGeneration%2Bof%2Bthe%2BConsumer%2BRebalance%2BProtocol) describes durable consumer group metadata. Cursus uses its existing strict coordinator replay, durable registration epochs, tombstones, offset revisions, transaction decisions and producer fences to establish equivalent reconstructed state. A raw digest of removed records alone cannot establish replay equivalence.
+
+## Recovery decision
+
+1. Gather the fixed Raft authority vector for every consumer-offset partition, including definition, assignment, leader and ISR revisions, committed end, and consumer state authority revision.
+2. Require the local replica to have all committed ranges and current durable history evidence. For each offset before HWM, hash the retained serialized original record or verify the matching certified omission entry. Stop on missing, malformed, or inconsistent evidence.
+3. Replay the fixed committed ranges from the coordinator's detached compatibility baseline, without publishing live group state. Hash reconstructed groups and provenance. Compare normalized raw transaction and producer evidence, using the existing compaction transaction-retirement rules. A candidate with the same original digest and different replay state is contradictory.
+4. Revalidate process-local storage generations, transaction visibility, coordinator authority, and Raft metadata. Pin the committed data generations before heartbeat publication, excluding managed destructive writes until replicated authority changes. The local witness has an opaque per-generation identity. Exchange the original-history vector and replay digests with each proof. Require a matching majority of the assignment and at least effective min ISR. Count distinct active broker incarnations. Revalidate the replicated authority at Raft apply; select the first member in assignment order as leader, increment the epoch, and restore the proven ISR. A repeated application is idempotent. A broker re-registering under a new incarnation loses its compacted consumer-offset ISR membership and must establish synchronization again.
+5. A lagging broker contributes no vote. The existing compacted-history catch-up protocol supplies committed records and gap evidence. After the receiver verifies that transfer, the new certified readmission command compares the receiver's full original-history and replay witness with a fresh witness from the current in-ISR leader. The receiver must be fully caught up, registered under the current incarnation, and still own the checked local transfer witness. A matching original hash with different required retained state cannot enter ISR through the ordinary catch-up command. A verified transfer is not repeatedly scanned by the catch-up scheduler while its independent replay witness is pending. Any mutation of the authority vector invalidates proofs for the next partition.
+
+If a common original-history vector produces conflicting replay results, or an incarnation presents conflicting witnesses under the same authority, record the contradictory certificates through Raft and hold recovery for that authority. The hold survives leadership changes and snapshot restore. A later replicated authority change requires fresh certification. SHA-256 continuity evidence and quorum agreement assume the broker-owned evidence was generated by the certified cleaner. Coordinated falsification of a majority's original content and omission certificates cannot be reconstructed from hashes alone.
+
+The proof protocol deliberately requires complete local coverage of the consumer metadata vector. A broker without all consumer-offset partitions, an unprovable legacy prefix, an unavailable replay baseline, or contradictory evidence can require operator investigation. The proof generates no replacement files from a different broker.
+
+## Work scheduling and telemetry
+
+Local proof generation runs independently of heartbeats. A separate consumer recovery worker handles quorum attempts and Raft application. Ordinary replica proof scheduling has its own bounded worker. Local evidence is cached against the authority and storage generations, with per-authority jittered backoff on failure. Candidate scanning uses detached metadata and does not hold the FSM gates during storage generation capture. Verified history scanning limits logical bytes to 8 MiB/s and pages; semantic replay limits decoded data to 8 MiB/s and 4,000 records/s, with a bounded raw transaction/producer witness inventory. These limits measure logical proof work, not physical block-device I/O.
+
+### Incremental local verification
+
+Kafka's [replication design](https://kafka.apache.org/42/design/design/) and [leader/HWM handling in Partition.scala](https://github.com/apache/kafka/blob/4.2.0/core/src/main/scala/kafka/cluster/Partition.scala) use a stable committed boundary and incremental replica progress. Cursus adopts that boundary for local proof checkpoints. Its additional deletion evidence and coordinator state equivalence require more than replica offset progress. The optimization therefore preserves the original history hash chain and the same strict replay and raw witness digests.
+
+- Each partition caches the validated retained records, visibility, and raw transaction/producer digest against the local storage identity, content generation, committed end, and transaction visibility token. A single retained-page scan supplies both raw witness construction and strict coordinator replay.
+- When only the replicated authority changes, construct a new wire proof and witness ID. Retain the local partition results when their tokens and durable history digest still match. The existing disk history checkpoint verifies durability again and hashes only a newly committed suffix. A matching complete replay vector and coordinator baseline generation permit reuse of the composite replay digest.
+- When the end advances on the same content generation, read only the newly committed raw range. Resolve transaction visibility for the cached prefix at the new end, because a later commit or abort marker can alter an earlier intent. When any partition cut or the coordinator baseline changes, run the existing strict cross-partition replay over the validated inputs. This retains group deletion, offset revision, transaction and provenance conflict checks.
+- A storage replacement, rewrite, truncate or lower boundary requires a new partition scan. A restart has no process-local cache. Missing or contradictory evidence, changed authority, unresolved local recovery, and failed pin acquisition continue to prevent publication. The same Raft command, proof identity, quorum, and activation checks apply.
+- Limit the cache to 32 MiB of accounted decoded data per broker, including allowance for message objects and slice capacity. A partition that exceeds the remaining allowance uses bounded disk streaming. An in-flight refresh can transiently hold the previous cache and its replacement (up to twice the accounted budget). The existing raw witness and coordinator replay also allocate their own working state. Drop the cache after all consumer ISR members recover or recovery authority is unavailable or conflicting. No retained payload is added to the wire, snapshots, metrics, or logs.
+
+Managed storage generations fence cache reuse. The same exclusive data-directory ownership assumption applies to the disk's existing incremental hash checkpoints and the recovery publication pin. Restart after independent storage replacement or offline repair so all content is independently validated again.
+
+Monitor the following Prometheus metrics (per-broker scrapes; quorum metrics on the Raft leader):
+
+| Metric | Meaning |
+| --- | --- |
+| `cursus_consumer_empty_isr_activated` | Durable feature activation applied locally (0 or 1) |
+| `cursus_empty_isr_age_seconds` | Time since the current observer first saw an empty ISR |
+| `cursus_empty_isr_proofs_required` | Required matching quorum |
+| `cursus_empty_isr_proofs_matching` | Largest matching current proof group |
+| `cursus_empty_isr_local_offset_lag` | Committed HWM less local LEO, clamped at zero |
+| `cursus_empty_isr_last_progress_timestamp_seconds` | Last successful recovery or certified readmission Raft application on the initiating broker |
+| `cursus_empty_isr_proof_attempts_total` | Bounded outcome label, including history evidence, stale generation, cancellation and conflicts |
+| `cursus_empty_isr_proof_duration_seconds` | Time distribution for local candidate construction |
+| `cursus_consumer_empty_isr_replay_cache_total` | Successfully validated partition reuse, suffix checks, full scans, and complete replay reuse (bounded mode label) |
+
+Existing recovery work counters include retained-frame and history-evidence reads. Log only proof failures and metadata identities, never raw records or authentication credentials. Repeated failures use backoff. `/live` remains a process/HTTP liveness check. `/ready` reflects broker dependencies and published readiness, including recovery. A failed readiness probe must not trigger a container restart by itself.
+
+## Activation and operational procedure
+
+This change introduces recovery capability 4 and snapshot version 18. The new configuration is opt-in (`consumer_empty_isr_recovery_enabled`, CLI `--consumer-empty-isr-recovery`, environment `CONSUMER_EMPTY_ISR_RECOVERY_ENABLED=true`). A mixed-version cluster uses the existing capability-3 empty ISR behavior before activation. Activation requires the configured switch, certified consumer history already activated, an empty offsets ISR with known HWM, and capability 4 for every registered broker and every current Raft member. Once the activation command is committed, old broker registrations are refused and old binaries cannot restore the new snapshot format safely.
+
+The incremental verification optimization adds no capability, snapshot, or on-disk format change to the first certified implementation. A rolling replacement with that protocol-4 implementation discards local cached verification work and returns to the original certified scanning cost. Preserve the existing activation and replica-safety checks during this rollback. A rollback to a binary predating capability 4 remains subject to the durable activation boundary below.
+
+### Foreground and background work
+
+The periodic in-ISR catch-up scheduler applies the authoritative committed watermark and uses the same committed-data flush barrier as Raft partition commits. The storage implementation drains pending data and publishes checkpoints. It can reuse a synchronous append only when the current file, content revision, complete written tail, and committed boundary match the durable proof. A dirty suffix, replacement, failed storage operation or zero boundary still takes the existing synchronization path.
+
+The certified compaction monitor also backs off unsuccessful full certifications. Kafka's [cleaner configuration](https://kafka.apache.org/42/configuration/broker-configs/#brokerconfigs_log.cleaner.backoff.ms) provides a wait between cleaning attempts and separate I/O and memory budget options. Cursus retains its stricter original-history, group-state, transaction and deletion evidence checks. For configurations polling faster than 30 seconds, a deferred certificate or a completed expensive no-removal certification doubles the previous delay up to 30 seconds, with bounded jitter. Actual reclamation or an inexpensive unchanged/no-eligible-segment check resets the delay. The existing five-minute default remains unchanged. This reduces the frequency of unsuccessful scans during continuous metadata changes at the cost of delaying reclamation after a transient failure. Peak working memory for any individual certificate remains governed by the existing strict replay and compaction state.
+
+Before rollout, run the synthetic regression and package tests below on the intended build, capture a recoverable application-consistent backup of Raft and all broker volumes, and record the existing PVC UIDs, broker incarnations, all HWM/ISR values, group offset revisions and transaction outcomes. Backup operations must use the normal storage and cluster procedures. Increase health-probe tolerance only through separately reviewed infrastructure changes based on measured HTTP latency.
+
+Roll out the image with the feature disabled to all broker/Raft members, preserving their volumes and the existing health checks. Confirm normal liveness and readiness, capabilities, Raft quorum, current leaders/ISRs, and no watermark or consumer state regression. Then configure the switch on all members in a second rolling deployment and confirm every member remains ready. Activation is committed only when a qualifying empty ISR is observed. Observe proof metrics and compare committed state before/after; do not generate an outage in the production cluster.
+
+For rollback before activation, disable the setting and verify the activation gauge is 0 on all brokers and that no activation command or version-18 snapshot exists, then roll back the image while retaining volumes. After activation, disable new empty-ISR proof issuance and keep a version-18-capable binary. Certified readmission remains required and operational for nonempty ISRs so a rolling restart can recover each member before restarting the next. Stop any rolling change if a partition has an empty ISR or cannot rejoin. Existing Raft commands and snapshots must remain readable; use a tested forward repair if the feature needs correction. A previously transmitted proof can remain eligible for proposal during its bounded receipt window. An already admitted Raft entry resolves according to the replicated fences. Verify state after rollback and do not restore an older data snapshot merely to reverse code behavior.
+
+If proofs remain unavailable, inspect the current authoritative HWM and replica log ends, local recovery fences, certified sidecar checksums, replay state and registration generations using isolated copies. Preserve the original volumes and logs. Do not lower min ISR, force leader promotion, reset offsets, or delete volumes to obtain readiness.
+
+For the observed K3s installation, the following inspection commands can be used before and after each separately authorized deployment step:
+
+```sh
+k3s kubectl -n cursus-prod get statefulset home-cursus -o wide
+k3s kubectl -n cursus-prod get pods home-cursus-0 home-cursus-1 home-cursus-2 -o wide
+k3s kubectl -n cursus-prod get pvc -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,STATUS:.status.phase
+k3s kubectl -n cursus-prod rollout status statefulset/home-cursus --timeout=10m
+```
+
+Confirm the exact deployed image digest, broker capability and durable state with the normal read-only cluster diagnostics. The feature switch should be managed by the existing deployment source of truth. To observe the recovery window, query `max by(topic,partition) (cursus_empty_isr_age_seconds)` and the required/matching proof metrics on the Raft leader. `time() - cursus_empty_isr_last_progress_timestamp_seconds` identifies an extended interval without a recovery application. A missing progress series on a never-recovered partition is expected. Investigate `conflict_quarantine`, `history_evidence`, `committed_coverage`, `strict_replay` and `readmission_history_mismatch` before attempting repair.
+
+## Verification and outstanding release gates
+
+Run from the repository root with Go installed:
+
+```powershell
+go test ./pkg/cluster/replication/fsm -run 'TestEmptyISRConsumerHistory|TestConsumerEmptyISR' -count=1 -v
+$env:RUN_CONSUMER_EMPTY_ISR_INCIDENT_SCALE='1'
+go test ./pkg/cluster/replication/fsm -run '^TestEmptyISRConsumerHistoryIncidentScale$' -count=1 -v -timeout=15m
+go test ./pkg/cluster/replication/fsm -run '^TestConsumerEmptyISRAutomaticQuorumWithRealRaft$' -count=1 -v -timeout=15m
+Remove-Item Env:RUN_CONSUMER_EMPTY_ISR_INCIDENT_SCALE
+go test ./pkg/cluster/replication/fsm ./pkg/cluster/replication ./pkg/cluster/controller ./pkg/coordinator ./pkg/disk ./pkg/topic ./pkg/transaction ./pkg/config ./pkg/controller ./pkg/server
+```
+
+On the Windows host used for this investigation, the final broad regression command adds `./pkg/metrics` and `-skip 'TestStageConsumerProofSnapshotPreservesRaftState|TestRetainedPageCursorColdSeekValidatesSkippedHistory|TestReplicaRollbackPartialDiskFailureRemainsUnavailable' -count=1 -timeout=12m`. These three tests are the reproduced unchanged-main Windows failures and are exercised separately on Linux.
+
+The incident-scale fixture has three independent on-disk replicas with different retained records and segment boundaries, seven missing logical offsets on one replica, and both real incident watermarks. It closes and reopens every disk/coordinator before proof generation and after recovery. It exercises the existing catch-up request, checked batch, storage append, HWM and certified ISR readmission paths. Both comparison phases inject 5 ms at the same storage method boundaries. The fixture checks original-history and reconstructed state digests across all three replicas, tombstones, committed versus aborted transaction visibility, and an acknowledged synthetic coordinator commit after recovery (offset 46,608). It then reopens all stores and reads the new state, checking that the original committed prefix digest is unchanged.
+
+`TestConsumerEmptyISRAutomaticQuorumWithRealRaft` uses the production ISR manager and three real Raft members with an in-memory Raft transport, actual disk files, and checked catch-up pages. It restarts the lagging Raft member and storage during recovery, re-registers it with a different incarnation, and waits for ISR recovery without client writes. The exact-scale Linux container run passed in 145.94 s including fixture creation and one mid-recovery restart, with 633 injected 20 ms storage delays and maximum observed heartbeat proof preparation of 390.082 microseconds. Both target partitions and the other two offsets partitions recovered 3/3. The subsequently strengthened small-scale test restarted the lagging member twice during recovery, verified each new incarnation and unchanged HWM, and passed in 25.31 s with 151 delayed storage calls and maximum heartbeat proof preparation of 2.823 ms. The Linux blocked-storage test measured maximum heartbeat preparation of 35.438 microseconds and verified a concurrent Raft apply. These are in-process Raft members and simulated data-transfer delivery through the existing source/receiver APIs, with no separately running broker executables or physical block-device latency injection.
+
+Measured local Windows incident-scale fixture including certified readmission (independently reopened files, same 5 ms delay in both phases). The baseline toggles off certified recovery in the same test binary and exercises the historical retained-prefix quorum decision. This isolates the proof-path work on identical synthetic layouts; the timing is not an execution of the deployed historical image.
+
+| Measurement | Legacy first quorum attempt | Certified recovery and reopened verification |
+| --- | ---: | ---: |
+| Result | unavailable | 3/3 both partitions |
+| Elapsed | 0.666 s (one unsuccessful attempt) | 39.823 s |
+| Process read transfer | 3,687,748 B | 124,425,278 B |
+| Process write transfer | 454 B | 3,631 B |
+| Sampled maximum Go heap | 11,155,728 B | 20,808,936 B |
+| Sampled maximum RSS/working set | 253,452,288 B | 46,907,392 B |
+| Go cumulative allocations | 17,268,256 B | 1,132,826,336 B |
+| Delayed storage calls | 4 | 593 |
+| Catch-up attempts and logical transfer, partition 2 | no recoverable quorum | 1 / 736 B |
+| Catch-up attempts and logical transfer, partition 3 | no recoverable quorum | 1 / 0 B |
+
+Full fixture wall time including file generation and post-recovery commit verification was 196.29 s. The two initial certified voters read 7,813,426 and 7,959,846 bytes of omission evidence respectively. Windows process transfer counters include cached I/O and test activity; logical transfer measures keys, payloads and omission entries and excludes framing. The sampled RSS includes fixture memory and the sequential test order, so its difference cannot establish lower memory usage. The old behavior never reaches successful recovery; its time is a single failed decision, not a completed recovery time. Each result is a single observation, not a statistically controlled benchmark.
+
+The Linux container also ran the exact-scale comparison, including the independent original-prefix expectation calculated from all generated pre-compaction record hashes. Both target partition digests matched those expectations before recovery and after all replicas reopened.
+
+| Linux measurement | Legacy first quorum attempt | Certified recovery and reopened verification |
+| --- | ---: | ---: |
+| Result | unavailable | 3/3 both partitions |
+| Elapsed | 0.082 s | 33.168 s |
+| Guest process backing read bytes | 0 B | 0 B |
+| Guest process backing write bytes | 0 B | 24,576 B |
+| Sampled maximum Go heap | 10,155,024 B | 20,456,160 B |
+| Sampled maximum RSS | 259,604,480 B | 43,204,608 B |
+| Go cumulative allocations | 16,935,776 B | 1,153,823,736 B |
+
+The complete Linux fixture took 176.91 s. Linux backing-I/O counters come from `/proc/self/io`; zero backing reads reflect cache-resident files and do not indicate zero read work. The same proof and catch-up logical operations remain measured by the logical counters above. Neither run establishes the host physical disk's cold-cache latency. Maximum network heartbeat RTT was not measured; the heartbeat timing is local proof preparation and the independent stalled-storage test verifies Raft progress under a blocked storage call.
+
+### Comparison with incremental verification
+
+The following runs compare the first certified implementation and the incremental implementation with the same independent compaction layouts, HWM vector, 5 ms injected storage delays, catch-up receiver, restarts, and post-recovery full replay. The before executable was compiled before the cache change. Both ran in the same isolated Linux container environment with synthetic data.
+
+| Measurement | First certified implementation | Incremental implementation |
+| --- | ---: | ---: |
+| Both affected partitions | 3/3 | 3/3 |
+| Certified recovery and reopened verification | 33.193 s | 16.429 s |
+| Initial two eligible voters' replay records read | 19,094 | 9,547 |
+| Initial two eligible voters' decoded replay bytes | 7,299,120 B | 3,649,560 B |
+| Delayed storage calls across all three replicas | 593 | 170 |
+| Cumulative Go allocation | 1,153,914,008 B | 752,059,568 B |
+| Sampled maximum Go heap (all three replicas in one process) | 20,337,592 B | 40,540,888 B |
+| Sampled peak RSS | 43,253,760 B | 67,272,704 B |
+| Guest process backing read bytes | 0 B | 0 B |
+| Guest process backing write bytes | 24,576 B | 24,576 B |
+| Catch-up attempts and logical transfer, partition 2 | 1 / 736 B | 1 / 736 B |
+| Catch-up attempts and logical transfer, partition 3 | 1 / 0 B | 1 / 0 B |
+| Whole fixture, including synthetic log construction and new commit | 173.94 s | 170.16 s |
+
+The recovery phase was 50.5% shorter, initial decoded replay reads halved, and delayed storage calls fell by 71.3%. All three replicas subsequently refreshed the authority with four partition cache hits each and zero additional replay records or decoded bytes. The full replay digest was reused on each refreshed replica. Accounted cache sizes were 5,830,766 B, 3,695,986 B, and 2,706,858 B. Retaining decoded evidence raises the aggregate peak heap and RSS during recovery. The measurements include independent reopened verification and all three simulated brokers in the same Go process. They do not estimate individual broker peak memory or host device read latency.
+
+The Windows test was repeated with the same incident-scale fixture and 5 ms hook and compared with the earlier Windows certified run documented above. These measurements use the Windows process transfer counters, which include cached file reads and test activity.
+
+| Windows measurement | First certified implementation (earlier run) | Incremental implementation |
+| --- | ---: | ---: |
+| Certified recovery and reopened verification | 39.823 s | 13.281 s |
+| Process read transfer | 124,425,278 B | 84,860,166 B |
+| Process write transfer | 3,631 B | 4,206 B |
+| Go cumulative allocation | 1,132,826,336 B | 743,641,336 B |
+| Sampled maximum Go heap | 20,808,936 B | 35,101,952 B |
+| Sampled maximum RSS | 46,907,392 B | 65,146,880 B |
+| Delayed storage calls | 593 | 170 |
+| Complete fixture | 196.29 s | 226.12 s |
+
+Both Windows runs reached 3/3, verified the original committed prefixes, and reopened all three replicas after the new offset commit. Process read transfer fell by 31.8% and recovery time by 66.7%, while process write transfer increased by 575 bytes. Synthetic file construction and other work outside the timed recovery phase made the complete second fixture slower. The paired Linux comparison above and both Windows observations retain their respective timing boundaries.
+
+The same before and after recovery executables also ran `TestConsumerEmptyISRAutomaticQuorumWithRealRaft` at the exact incident HWM vector with the 20 ms storage hook and two lagging broker re-registrations and restarts. Each implementation reached 3/3 on every offsets partition with unchanged committed HWM and no new client writes.
+
+| Measurement | First certified implementation | Incremental implementation |
+| --- | ---: | ---: |
+| Complete fixture and automatic recovery | 224.75 s | 126.14 s |
+| Injected delayed storage calls | 687 | 132 |
+| Maximum heartbeat proof preparation | 11.957 ms | 0.214 ms |
+
+This heartbeat measurement covers local proof preparation with actual concurrent Raft and recovery workers. The healthy broker benchmark below measures TCP request round trips separately.
+
+The cache regression cases also compare the incremental proof against a cold strict replay after a one-record append and after a transaction commit marker makes an older intent visible. Each reads one new retained record in the changed partition, reproduces the same original-history vector and replay digest, and verifies full-cache invalidation when healthy or after a damaged restart. A budget-constrained reader falls back to streaming and returns the same raw witness and visible records.
+
+The final Windows regression run exited successfully for the FSM, ISR manager and metrics packages:
+
+```text
+go test ./pkg/cluster/replication/fsm ./pkg/cluster/replication ./pkg/metrics -run 'Test(EmptyISRRecovery|BuildEmptyISRRecoveryProofs|SingleCatchupProofCannotRecoverEmptyISR|ISRManager|ConsumerEmptyISRReplayCache)' -count=1 -timeout=5m
+```
+
+The targeted FSM tests passed in 52.016 s and the ISR manager tests in 2.041 s. The metrics package compiled with no matching tests. These cases include the ordinary-topic quorum and stale proof safeguards, retry idempotence, the new cache checks, and a verified absence of recovery scan work when the activated consumer-offset partitions return to full ISR. The earlier focused consumer history suite, the incident-scale tests, and the twelve steady-state trials also passed. The current optimization leaves the existing distributed crash/fault release gates in place.
+
+### Healthy steady-state comparison
+
+`TestConsumerISRSteadyStatePerformance` starts three local broker command handlers, actual TCP replication and discovery endpoints, and three real Raft members. The workload uses one ordinary partition with three replicas, min ISR 2, durable partition-local commit receipts, synchronous flush, a 512-byte message, and sequential idempotent `acks=all` publishes (10 warmup, 100 measured). A concurrent worker prepares heartbeat proofs and performs authenticated Wire v2 heartbeat requests over TCP to all three brokers every 20 ms. Each latency sample covers one sender's preparation and three sequential TCP round trips. This exercises steady-state ordinary broker traffic and local heartbeat handling. Consumer-group commit throughput and production network RTT are not measured by this workload.
+
+Both the disk-backed container and a separate tmpfs-backed container were tested twice per implementation. The latter keeps temporary broker files and captured test logs in memory to reduce host storage variability. All eight runs acknowledged every record with the expected offset, retained ISR 3/3, verified each broker's durable receipt and LEO of 110, and verified the leader HWM of 110. The follower HWM was 109 in both builds. The partition-local replication protocol advertises the current HWM on a subsequent request. The initial harness incorrectly required the final follower HWM to equal the acknowledged receipt, even after a wait. The corrected harness checks the durable receipt and LEO on each member and the leader HWM.
+
+| Storage | Build | Trial | Records/s | Heartbeat p50 | Heartbeat p95 | Heartbeat max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Disk-backed | First certified | 1 | 3.48 | 3.180 ms | 4.042 ms | 47.653 ms |
+| Disk-backed | Incremental | 2 | 2.33 | 3.052 ms | 3.903 ms | 156.086 ms |
+| Disk-backed | First certified | 3 | 2.02 | 3.161 ms | 3.983 ms | 111.204 ms |
+| Disk-backed | Incremental | 4 | 1.74 | 3.167 ms | 3.947 ms | 136.790 ms |
+| tmpfs | First certified | 1 | 69.81 | 2.788 ms | 25.865 ms | 87.045 ms |
+| tmpfs | Incremental | 2 | 71.99 | 2.944 ms | 17.235 ms | 37.955 ms |
+| tmpfs | Incremental | 3 | 66.42 | 2.874 ms | 19.677 ms | 54.250 ms |
+| tmpfs | First certified | 4 | 66.07 | 2.928 ms | 22.399 ms | 56.160 ms |
+| Disk-backed, RAM test log | First certified | 1 | 5.09 | 2.354 ms | 3.268 ms | 19.015 ms |
+| Disk-backed, RAM test log | Incremental | 2 | 4.89 | 2.519 ms | 3.292 ms | 20.509 ms |
+| Disk-backed, RAM test log | Incremental | 3 | 1.97 | 3.106 ms | 3.917 ms | 48.924 ms |
+| Disk-backed, RAM test log | First certified | 4 | 3.44 | 3.045 ms | 3.866 ms | 61.791 ms |
+
+The combined tmpfs rates were approximately 67.9 records/s before and 69.1 records/s after, with overlapping individual runs. The additional four runs moved only test log writes into memory while retaining disk-backed broker storage. Their combined rates were approximately 4.11 and 2.81 records/s. The disk-backed runs varied significantly even within one build and the measured incremental-build throughput was lower overall. All twelve steady-state trials passed the same acknowledgment, receipt, ISR, and heartbeat assertions. The measured rates do not establish production throughput or disk-backed performance non-regression. The new payload cache is unused when there is no recovering consumer partition. All measured TCP heartbeat samples remained under the one-second test deadline.
+
+To reproduce the steady-state test, compile the unchanged first certified implementation and the incremental implementation with the same corrected test file using `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c ./pkg/server -o <test-file>`. In a disposable Linux container, execute `RUN_CONSUMER_ISR_STEADY_PERF=1 /tmp/server.test -test.run=^TestConsumerISRSteadyStatePerformance$ -test.v -test.timeout=3m`. For the controlled-memory comparison add `--tmpfs /tmp:rw,exec,size=1g` and capture the test log inside the container before exporting it. For the disk-backed RAM-log case use `--tmpfs /benchlogs:rw,size=128m` and capture only the test log in that mount. All use `--network none --pull never`, local loopback, and synthetic data.
+
+The certified implementation was still a local working tree change at measurement time. The original recovery test executable was saved before editing the production code. For the corrected steady-state harness, the local evidence directory `artifacts/consumer-isr-incremental` contains `prepare-steady-baseline.py`, the resulting Go overlay for the four previously edited production source files, and both final steady-state test executables. The before steady-state executable was built with `go test -c -overlay steady-baseline-overlay.json ./pkg/server -o <test-file>`. The after executable uses the current source directly. The two earlier unsuccessful steady-state harness runs are preserved separately and excluded from the comparison.
+
+The Linux tests were compiled using the local Go toolchain with `GOOS=linux`, `GOARCH=amd64`, `CGO_ENABLED=0`, and `go test -c ./pkg/cluster/replication/fsm -o <test-file>`. They were executed from a read-only test-binary bind mount in a disposable local `golang:1.25-bookworm` container, using `--network none --pull never`. The test command was `RUN_CONSUMER_EMPTY_ISR_INCIDENT_SCALE=1 /tmp/fsm.test -test.run=^TestEmptyISRConsumerHistoryIncidentScale$ -test.v -test.timeout=15m`; the automatic Raft case used `^TestConsumerEmptyISRAutomaticQuorumWithRealRaft$`. The tests use only synthetic data and no production storage or network resources.
+
+The initial broad Windows suite passed the FSM, cluster controller, coordinator, transaction, configuration, command controller and server packages. Three existing tests failed under Windows sandbox path casing or memory-mapped file semantics (`TestStageConsumerProofSnapshotPreservesRaftState`, `TestRetainedPageCursorColdSeekValidatesSkippedHistory`, `TestReplicaRollbackPartialDiskFailureRemainsUnavailable`). All three reproduced on unchanged upstream main at `327b7121fb2b66e7d5a8eaf52f792f4920ef9f7c` and passed with the recovery implementation in an isolated Linux container. Linux also passed the stalled-heartbeat and generation-pin tests.
+
+The final broad Windows run with only these three baseline failures excluded passed all 11 selected packages: FSM, replication, cluster controller, coordinator, disk, topic, transaction, config, command controller, server, and metrics (exit code 0). The focused suite includes contradictory witness persistence, stale leader/HWM/assignment/ISR/generation fences, actual different content, missing or corrupted evidence, speculative tail repair, incorrect receiver readmission, broker reincarnation and regular topic recovery. The separately run two-restart and post-activation feature-disable readmission tests passed as well. An additional Linux full-disk run, started as a backup while the long Windows disk suite was pending, was stopped after the Windows full suite passed; only the completed targeted Linux tests are counted as Linux results.
+
+## Actual broker process and storage-call delay verification
+
+The opt-in fixture creates independent synthetic volumes with the original incident cut, independent compaction ranges, seven missing logical offsets on broker 2, and a fresh Raft snapshot carrying the empty ISR. The pre-activation snapshot enables consumer history authority. Recovery activation and every ISR admission must be committed by the actual broker processes. The test does not call a recovery command to restore the ISR or replace files during recovery.
+
+`test/e2e-cluster/consumer_empty_isr_process.py` builds the current Linux broker and fixture test binary, creates unique Docker volumes and an internal network, and uses three independently running brokers. The process-test image includes strace. The tracer delays every eighth `pread64` and `pwrite64` system call by 5 ms and every `fsync` / `fdatasync` by 20 ms. It emits actual syscall delay markers, with string payload tracing disabled. The tracer adds overhead and simulates disk-call latency in the process. It does not change the host block-device configuration or operate on production volumes.
+
+Run the isolated harness from the repository root using:
+
+```text
+python test/e2e-cluster/consumer_empty_isr_process.py --artifacts <local-output-dir> --docker-context desktop-linux
+```
+
+Omit the context option for the local default Docker engine. The harness preserves the failure fixture for diagnosis and supports `--small` for a smaller synthetic cut and `--keep` to retain successful local test resources. The measured exact-scale run used the same fixture, broker, strace, and network/storage verification commands directly.
+
+The pilot and incident-scale networks both reached ISR 3/3. In the incident-scale run, broker 2 returned HTTP 200 on `/live` and HTTP 503 on `/ready` before each of two SIGKILL/restart cycles. With delays active, all three brokers then reported Ready, agreed on the durable cuts 45,608 and 155,916, and served the original group offsets and transaction results. The deleted groups returned their not-found error. The trace contained thousands of delayed reads and syncs on each broker. The original HWM vector was verified through actual Wire v2 TCP requests before any new client write.
+
+The network client subsequently received an idempotent `acks=all` publish and committed offset 1 for a new group. The agreed cut became 45,608 / 155,920 for the two affected partitions and 1 for the ordinary topic. All three actual processes were then killed and restarted with their original volumes and the same delay injection. The first five-minute verification timed out with two under-replicated partitions. Liveness and Raft continued to make progress, and all partitions reached 3/3 without intervention after that deadline. The subsequent network test passed at exactly the recorded post-write cut. The verification deadline was raised to ten minutes to cover the observed recovery time, keeping the same ISR, HWM, group and transaction assertions. Independent offline reads from the three stopped test stores matched both pre-compaction original-history digests, and every store contained the acknowledged normal message. No operational state was used in the tests.
+
+An additional restart with the committed post-write cut and flush-reuse change exposed a pinned witness whose coordinator visibility stamp changed before certified readmission. That ten-minute test timed out while the committed cuts remained intact. The fix preserves the original storage pin, renews local witness tokens only after independently reproducing the same authority, history and semantic replay identities over the exact same storage generations, and otherwise defers. The focused tests TestConsumerEmptyISRRevalidatesPinnedReplayAfterCoordinatorRecovery and TestConsumerEmptyISRRejectsChangedPinnedReplay passed. After rebuilding the broker with this fix, all three actual processes were restarted against the same synthetic volumes with syscall delays. The complete network verification passed in 214.67 s with all five partitions at ISR 3/3 and the identical committed cut, including the newly committed group and ordinary message.
+The process test closes the multi-process, syscall-delay, re-registration and network-acknowledgement checks. Dedicated physical block-device fault testing and exhaustive restore/storage-replacement crash interleavings remain release gates. The current local checks reject a changed generation before transmission, managed destructive changes are blocked by the pin, and Raft rejects changed replicated metadata at application. Unexpected out-of-band disk corruption after transmission cannot be re-read deterministically by remote Raft followers.
+
+### Actual healthy broker compaction cost
+
+Three independent broker processes used cloned synthetic volumes taken at the verified post-write cut. Each broker was constrained to one CPU and 1 GiB of container memory. The comparison used 64 KiB log segments, a one-second segment roll and a one-second compaction check interval to expose foreground interference. The normal compaction interval is five minutes. Compaction-enabled variants also enabled the recovery index. The test first waits for full ISR, samples five idle seconds, then runs sequential idempotent ordinary publishes and consumer offset commits (10 warmup and 50 timed operations each) with concurrent authenticated TCP heartbeats to all three brokers. CPU and heap/RSS metrics are summed across the three broker processes; the RSS and heap peaks are sampled sums and need not occur at the same time.
+
+| Measurement | First certified, compaction on | Incremental and flush reuse, compaction on | Incremental and flush reuse, compaction off | Final build with retry backoff, compaction on |
+| --- | ---: | ---: | ---: | ---: |
+| Idle CPU seconds / five seconds | 4.38 | 3.07 | 2.41 | 1.89 |
+| Idle source records scanned | 32,512 | 30,280 | 0 | 30,207 |
+| Active window | 39.62 s | 32.29 s | 31.54 s | 29.01 s |
+| Active CPU seconds | 51.78 | 31.82 | 25.23 | 19.83 |
+| Peak aggregate RSS | 877,539,328 B | 801,710,080 B | 672,206,848 B | 802,693,120 B |
+| Peak aggregate Go heap | 1,240,905,528 B | 1,257,662,656 B | 996,779,224 B | 1,196,078,048 B |
+| Compaction source records | 238,079 | 192,845 | 0 | 174,398 |
+| Compaction source payload bytes | 63,780,006 B | 51,623,942 B | 0 B | 46,699,642 B |
+| Records removed | 0 | 0 | 0 | 0 |
+| Ordinary publishes/s | 4.04 | 3.68 | 3.89 | 4.01 |
+| Consumer offset commits/s | 3.04 | 5.18 | 4.30 | 6.00 |
+| TCP heartbeat p95 | 45.43 ms | 27.82 ms | 25.74 ms | 11.16 ms |
+| TCP heartbeat maximum | 151.43 ms | 227.13 ms | 109.00 ms | 47.81 ms |
+
+All four runs passed the acknowledgment, full ISR, source-scan and heartbeat assertions. The final build consumed 0.68 aggregate CPU cores during the measured active window versus 1.31 for the first certified build (47.7% lower), with 26.7% fewer source records, 8.5% lower aggregate peak RSS and 3.6% lower aggregate peak Go heap. Ordinary publish throughput was nearly identical, consumer offset commits increased from 3.04 to 6.00 per second, and TCP heartbeat p95 was 75.4% lower. These are single-run observations on the same cloned synthetic cut; the timing variability does not isolate the independent contribution of the backoff. Compaction-enabled processes incurred measurable CPU, memory and source-read work without reclaiming records in the sampled workload. These counters include work in progress and do not establish that a complete certification was retried. The bounded retry delay addresses repeat attempts. Temporary memory of one in-flight certification remains a cost. Compaction throughput and production steady-state RSS at the five-minute cadence require longer, controlled measurements. The recovery cache has a separate per-broker 32 MiB accounting budget and is cleared when the recovery authority no longer needs a proof.
+
+The actual-process performance harness is the opt-in TestConsumerEmptyISRProcessSteadyPerformance in the FSM test binary. Start three disposable brokers on aliases broker-1 through broker-3 on a private Docker network with the above configuration and a copy of the verified synthetic cut. Execute the Linux FSM test binary inside a driver container on that network with CURSUS_PROCESS_STEADY_LABEL=<variant> and CURSUS_PROCESS_COMPACTION_ENABLED=1 (or 0), using -test.run=^TestConsumerEmptyISRProcessSteadyPerformance$ -test.v -test.timeout=12m. No tracing delays are enabled in the steady-state comparison. The first certified and incremental broker executables use the same earlier baseline overlay and direct build described above, respectively.

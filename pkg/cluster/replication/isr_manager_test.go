@@ -116,9 +116,14 @@ func TestISRManager_SubmitCatchupProofsFencesIdentityAndAppliesOnLeader(t *testi
 }
 
 func newEmptyISRManagerTest(t *testing.T) (*fsm.BrokerFSM, *ISRManager, *MockCommandApplier) {
+	return newEmptyISRManagerTestWithProvider(t, &FakeHandlerProvider{})
+}
+
+func newEmptyISRManagerTestWithProvider(t *testing.T, provider topic.HandlerProvider) (*fsm.BrokerFSM, *ISRManager, *MockCommandApplier) {
 	t.Helper()
 	cfg := &config.Config{LogDir: t.TempDir()}
-	tm := topic.NewTopicManager(cfg, &FakeHandlerProvider{}, nil)
+	tm := topic.NewTopicManager(cfg, provider, nil)
+	t.Cleanup(tm.Stop)
 	state := fsm.NewBrokerFSM(tm, nil)
 	for _, id := range []string{"node1", "node2", "node3"} {
 		data, err := json.Marshal(fsm.BrokerInfo{
@@ -147,6 +152,63 @@ func newEmptyISRManagerTest(t *testing.T) (*fsm.BrokerFSM, *ISRManager, *MockCom
 	applier := &MockCommandApplier{IsLeaderResult: true, fsm: state}
 	manager := NewISRManager(context.Background(), state, "node1", time.Second, applier, 2)
 	return state, manager, applier
+}
+
+type stalledEmptyISRStorage struct {
+	MockStorageHandler
+	started chan struct{}
+}
+
+func (s *stalledEmptyISRStorage) CaptureContentGenerationContext(ctx context.Context) (disk.ContentGeneration, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return disk.ContentGeneration{}, ctx.Err()
+}
+
+func (s *stalledEmptyISRStorage) CheckContentGenerationContext(ctx context.Context, _ disk.ContentGeneration) error {
+	return ctx.Err()
+}
+
+type stalledEmptyISRProvider struct{ storage *stalledEmptyISRStorage }
+
+func (p stalledEmptyISRProvider) GetHandler(_ string, _ int) (types.StorageHandler, error) {
+	return p.storage, nil
+}
+
+func TestISRManagerStalledProofDoesNotStarveHeartbeatOrRaft(t *testing.T) {
+	storage := &stalledEmptyISRStorage{started: make(chan struct{}, 1)}
+	state, manager, _ := newEmptyISRManagerTestWithProvider(t, stalledEmptyISRProvider{storage})
+	manager.Start()
+	t.Cleanup(manager.Stop)
+	select {
+	case <-storage.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("proof worker did not enter injected storage stall")
+	}
+	var maximum time.Duration
+	for range 100 {
+		started := time.Now()
+		require.Empty(t, manager.BuildCatchupProofs())
+		manager.UpdateHeartbeat("node2")
+		require.True(t, manager.IsBrokerAlive("node2"))
+		maximum = max(maximum, time.Since(started))
+	}
+	t.Logf("100 heartbeat preparation/liveness calls during blocked storage: maximum=%s", maximum)
+	require.Less(t, maximum, 250*time.Millisecond)
+	completed := make(chan interface{}, 1)
+	go func() {
+		completed <- state.Apply(&raft.Log{Index: 50, Data: []byte(`REGISTER:{"id":"node4","status":"active"}`)})
+	}()
+	select {
+	case result := <-completed:
+		require.Nil(t, result)
+		require.Equal(t, uint64(50), state.AppliedIndex())
+	case <-time.After(time.Second):
+		t.Fatal("Raft apply blocked behind proof storage")
+	}
 }
 
 func emptyISRManagerProof(state *fsm.BrokerFSM, brokerID, digest string) fsm.ISRCatchupProof {

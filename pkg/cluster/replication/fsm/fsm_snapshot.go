@@ -11,6 +11,9 @@ import (
 )
 
 type BrokerFSMSnapshot struct {
+	consumerEmptyISRActivated           bool
+	consumerEmptyISRRevision            uint64
+	consumerEmptyISRConflictAuthority   string
 	partitionLocalCommits               bool
 	failureDomainPlacementActivated     bool
 	consumerTransactionHistoryActivated bool
@@ -38,6 +41,9 @@ type BrokerFSMSnapshot struct {
 
 func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 	state := BrokerFSMState{
+		ConsumerEmptyISRActivated:           s.consumerEmptyISRActivated,
+		ConsumerEmptyISRRevision:            s.consumerEmptyISRRevision,
+		ConsumerEmptyISRConflictAuthority:   s.consumerEmptyISRConflictAuthority,
 		FailureDomainPlacementActivated:     s.failureDomainPlacementActivated,
 		ConsumerTransactionHistoryActivated: s.consumerTransactionHistoryActivated,
 		CooperativePartitionGrowthActivated: s.cooperativePartitionGrowthActivated,
@@ -76,6 +82,9 @@ func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 }
 
 func (s *BrokerFSMSnapshot) writeVersion() int {
+	if s.consumerEmptyISRActivated {
+		return SnapshotVersionConsumerEmptyISR
+	}
 	if s.partitionLocalCommits {
 		return SnapshotVersionPartitionLocalCommits
 	}

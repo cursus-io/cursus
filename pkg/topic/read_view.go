@@ -1,6 +1,7 @@
 package topic
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/cursus-io/cursus/pkg/types"
@@ -22,6 +23,17 @@ type PartitionReadView struct {
 
 func (p *Partition) WithReadView(fn func(*PartitionReadView) error) error {
 	p.visibilityMu.RLock()
+	defer p.visibilityMu.RUnlock()
+	if p.BootstrapPending() {
+		return ErrBootstrapPending
+	}
+	return p.withReadViewLocked(false, 0, fn)
+}
+
+func (p *Partition) WithReadViewContext(ctx context.Context, fn func(*PartitionReadView) error) error {
+	if err := p.visibilityMu.RLockContext(ctx); err != nil {
+		return err
+	}
 	defer p.visibilityMu.RUnlock()
 	if p.BootstrapPending() {
 		return ErrBootstrapPending

@@ -99,6 +99,16 @@ func (p *Partition) ReplicaConsumerHistoryDigest(ctx context.Context, start, end
 	return storage.ConsumerHistoryPrefixDigest(ctx, start, end)
 }
 
+func (p *Partition) ReplicaConsumerHistoryDigestPaced(ctx context.Context, start, end, bytesPerSecond uint64) (string, disk.ContentGeneration, error) {
+	storage, ok := p.dh.(interface {
+		ConsumerHistoryPrefixDigestPaced(context.Context, uint64, uint64, uint64) (string, disk.ContentGeneration, error)
+	})
+	if !ok {
+		return "", disk.ContentGeneration{}, disk.ErrConsumerHistoryProofUnavailable
+	}
+	return storage.ConsumerHistoryPrefixDigestPaced(ctx, start, end, bytesPerSecond)
+}
+
 // CommitPrefixContext certifies flushed records without requiring an fsync.
 func (p *Partition) CommitPrefixContext(ctx context.Context, start, end uint64) (disk.RetainedPrefixResult, error) {
 	storage, ok := p.dh.(interface {

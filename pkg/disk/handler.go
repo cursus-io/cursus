@@ -49,6 +49,7 @@ type DiskHandler struct {
 	// FlushedOffset, writtenTail remembers every successfully written offset.
 	writtenTail       uint64
 	contentRevision   uint64
+	contentPins       int
 	runtimeFilesMu    sync.Mutex // only acquired by storage observation
 	runtimeFilesCache runtimeFileCache
 	// Protected by mu and ioMu. Only a successful synchronous batch supplies

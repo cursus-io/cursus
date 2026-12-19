@@ -269,7 +269,7 @@ func (cc *ClusterController) catchupReplicaTurn(ctx context.Context, fetcher Rep
 		}
 		var proof fsm.ISRCatchupProof
 		found := false
-		for _, candidate := range cc.RaftManager.GetFSM().BuildISRCatchupProofs(request.BrokerID) {
+		for _, candidate := range cc.RaftManager.GetFSM().BuildOrdinaryISRCatchupProofsContext(ctx, request.BrokerID) {
 			if candidate.Topic == request.Topic && candidate.Partition == request.Partition {
 				proof = candidate
 				found = true
