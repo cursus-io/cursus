@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -68,6 +69,10 @@ func (c *TCPClusterClient) StartHeartbeat(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// Desynchronize proof publication from periodic replica flushes.
+				// The independent leader-liveness heartbeat keeps its cadence.
+				// #nosec G404 -- Heartbeat scheduling jitter is not security-sensitive randomness.
+				ticker.Reset(900*time.Millisecond + time.Duration(rand.Int64N(int64(200*time.Millisecond))))
 				var proofs []fsm.ISRCatchupProof
 				if proofProvider != nil {
 					proofs = proofProvider()

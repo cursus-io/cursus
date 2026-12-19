@@ -248,6 +248,11 @@ func TestVerifyConsumerEmptyISRProcessStorage(t *testing.T) {
 		t.Skip("requires stopped fixture volumes")
 	}
 	ends := processFixtureEnds()
+	var expectedCut map[string]uint64
+	if encoded := os.Getenv("CURSUS_PROCESS_EXPECTED_CUT"); encoded != "" {
+		require.NoError(t, json.Unmarshal([]byte(encoded), &expectedCut))
+	}
+	fullDigests := make(map[int]string)
 	for i := 1; i <= 3; i++ {
 		cfg := config.DefaultConfig()
 		cfg.LogDir = filepath.Join("/fixture", fmt.Sprintf("broker-%d", i))
@@ -260,6 +265,15 @@ func TestVerifyConsumerEmptyISRProcessStorage(t *testing.T) {
 			actual, _, err := storage.(*disk.DiskHandler).ConsumerHistoryPrefixDigest(context.Background(), 0, ends[partition])
 			require.NoError(t, err)
 			require.Equal(t, expected, actual, "broker=%d partition=%d", i, partition)
+			if cut, ok := expectedCut[fmt.Sprintf("%s-%d", config.ConsumerOffsetsTopicName, partition)]; ok {
+				digest, _, err := storage.(*disk.DiskHandler).ConsumerHistoryPrefixDigest(t.Context(), 0, cut)
+				require.NoError(t, err)
+				if i == 1 {
+					fullDigests[partition] = digest
+				} else {
+					require.Equal(t, fullDigests[partition], digest, "broker=%d full committed cut partition=%d", i, partition)
+				}
+			}
 		}
 		storage, err := dm.GetHandler("orders", 0)
 		require.NoError(t, err)

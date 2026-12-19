@@ -238,6 +238,26 @@ func TestISRManagerRecoversEmptyISRFromMatchingProofQuorum(t *testing.T) {
 	require.NotContains(t, metadata.ISR, "node3", "remaining replicas must use normal catch-up admission")
 }
 
+func TestISRManagerRetainsUnpublishedCertifiedProofUntilReceiptWindowExpires(t *testing.T) {
+	state, manager, _ := newEmptyISRManagerTest(t)
+	manager.heartbeatTimeout = 3 * time.Second
+	ordinary := emptyISRManagerProof(state, "node1", strings.Repeat("a", 64))
+	certified := ordinary
+	certified.ConsumerHistory = &fsm.ConsumerEmptyISRProof{AuthorityDigest: "unpublished"}
+	manager.localProofs = []fsm.ISRCatchupProof{ordinary, certified}
+	manager.localProofsAt = time.Now().Add(-500 * time.Millisecond)
+	// The ordinary proof is consumed. The certified proof cannot currently
+	// publish without a live local replay but remains available for retry.
+	require.Equal(t, []fsm.ISRCatchupProof{ordinary}, manager.BuildCatchupProofs())
+	require.Equal(t, []fsm.ISRCatchupProof{certified}, manager.localProofs)
+	manager.localProofsAt = time.Now().Add(-1500 * time.Millisecond)
+	require.Empty(t, manager.BuildCatchupProofs())
+	require.Len(t, manager.localProofs, 1)
+	manager.localProofsAt = time.Now().Add(-4 * time.Second)
+	require.Empty(t, manager.BuildCatchupProofs())
+	require.Empty(t, manager.localProofs)
+}
+
 func TestISRManagerRejectsInvalidOrdinaryEmptyProof(t *testing.T) {
 	state, manager, _ := newEmptyISRManagerTest(t)
 	proof := emptyISRManagerProof(state, "node1", strings.Repeat("a", 64))

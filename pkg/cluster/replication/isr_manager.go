@@ -289,11 +289,26 @@ func (i *ISRManager) isBrokerAliveLocked(brokerID string, now time.Time) bool {
 
 func (i *ISRManager) BuildCatchupProofs() []fsm.ISRCatchupProof {
 	i.proofMu.Lock()
-	if time.Since(i.localProofsAt) > time.Second {
-		i.localProofs = nil
+	age := time.Since(i.localProofsAt)
+	// Retry the same certified inputs on subsequent heartbeats until the
+	// worker replaces or expires them. A contended publication check must
+	// not consume the only opportunity to send an otherwise current witness.
+	var proofs []fsm.ISRCatchupProof
+	retained := i.localProofs[:0]
+	for _, proof := range i.localProofs {
+		if proof.ConsumerHistory != nil {
+			if age > i.heartbeatTimeout {
+				metrics.EmptyISRProofAttempts.WithLabelValues("publication_expired").Inc()
+				continue
+			}
+			retained = append(retained, proof)
+			proofs = append(proofs, proof)
+		} else if age <= time.Second {
+			proofs = append(proofs, proof)
+		}
 	}
-	proofs := i.localProofs
-	i.localProofs = nil
+	clear(i.localProofs[len(retained):])
+	i.localProofs = retained
 	if time.Since(i.ordinaryProofsAt) <= time.Second {
 		proofs = append(proofs, i.ordinaryProofs...)
 	}

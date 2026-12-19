@@ -129,7 +129,8 @@ def main():
                 raise RuntimeError(f"broker {i} did not observe both read and sync latency injection")
             run(*docker, "stop", "--time", "15", name)
         run(*docker, "run", "--rm", "--network", "none", "--pull", "never", *binaries,
-            *volumes, *scale, "-e", "RUN_CONSUMER_EMPTY_ISR_PROCESS_STORAGE=1", image,
+            *volumes, *scale, "-e", "RUN_CONSUMER_EMPTY_ISR_PROCESS_STORAGE=1",
+            "-e", "CURSUS_PROCESS_EXPECTED_CUT=" + json.dumps(committed, separators=(",", ":")), image,
             "/bin/sh", "-ec",
             "cp /tests/process.test /tmp/process.test; chmod +x /tmp/process.test; "
             "/tmp/process.test -test.run=^TestVerifyConsumerEmptyISRProcessStorage$ -test.v -test.timeout=7m",

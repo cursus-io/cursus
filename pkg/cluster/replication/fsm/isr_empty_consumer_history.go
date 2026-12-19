@@ -513,6 +513,8 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 	if proof.ConsumerHistory == nil {
 		return true
 	}
+	outcome := "publication_local_busy"
+	defer func() { metrics.EmptyISRProofAttempts.WithLabelValues(outcome).Inc() }()
 	if (f.consumerEmptyISRProofDisabled.Load() && !proof.ConsumerReadmission) || !f.consumerEmptyISRScanMu.TryLock() {
 		return false
 	}
@@ -522,11 +524,13 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 		return false
 	}
 	defer f.mu.RUnlock()
+	outcome = "publication_authority"
 	if f.cd == nil || f.validateCertifiedISRRecoveryWitnessLocked(proof, proof.ConsumerReadmission) != nil || !f.cd.CheckEmptyISRReplayWork(result.work) {
 		return false
 	}
 	tokens := make([]disk.ContentGeneration, len(result.reader.partitions))
 	for i, partition := range result.reader.partitions {
+		outcome = "publication_visibility"
 		metadata := f.partitionMetadata[proof.Topic+"-"+strconv.Itoa(i)]
 		// A non-ISR replica of another partition may still need destructive
 		// tail repair. Do not pin it while its speculative suffix remains.
@@ -534,21 +538,31 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 			i == proof.Partition || !containsString(metadata.ISR, proof.BrokerID)) {
 			return false
 		}
+		outcome = "publication_catchup"
 		if i == proof.Partition && proof.ConsumerReadmission && f.partitionMetadata[proof.Topic+"-"+strconv.Itoa(proof.Partition)].Leader != proof.BrokerID &&
 			!partition.partition.TryCheckReplicaCatchupWitness(proof.LeaderEpoch, proof.LifecycleEpoch, proof.CommittedHWM, partition.generation) {
 			return false
 		}
 		tokens[i] = partition.generation
 	}
+	outcome = "publication_generation"
 	if result.pin == nil {
 		pin, err := disk.TryPinContentGenerations(tokens)
 		if err != nil {
+			if errors.Is(err, disk.ErrContentPublicationBusy) {
+				outcome = "publication_generation_busy"
+			}
 			return false
 		}
 		result.pin = pin
-		return true
+	} else if err := disk.TryPublishIfContentGenerations(tokens, func() {}); err != nil {
+		if errors.Is(err, disk.ErrContentPublicationBusy) {
+			outcome = "publication_generation_busy"
+		}
+		return false
 	}
-	return disk.TryPublishIfContentGenerations(tokens, func() {}) == nil
+	outcome = "published"
+	return true
 }
 
 // Release a published proof's storage pin only when replicated authority has
