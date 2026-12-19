@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/disk"
@@ -13,6 +14,43 @@ import (
 // mutation can hold the partition gate while waiting for Raft apply, so history
 // publication must never wait for it under the caller's FSM transition fence.
 var ErrConsumerHistoryBusy = errors.New("consumer history partition busy")
+
+// ConsumerHistoryVisibility identifies process-local transaction visibility.
+// The durable log identity and committed bounds must be checked independently.
+// It only supports skipping maintenance; it never authorizes a rewrite.
+type ConsumerHistoryVisibility struct {
+	partition                     *Partition
+	visibility, binding, evidence uint64
+	decision                      uint64
+}
+
+func (v *PartitionReadView) ConsumerHistoryVisibility() (ConsumerHistoryVisibility, bool) {
+	if v.check() != nil || v.offline || v.snapshotCut != nil {
+		return ConsumerHistoryVisibility{}, false
+	}
+	p := v.p
+	p.txnMarkerMu.RLock()
+	binding, evidence, resolver := p.txnResolverRevision, p.txnEvidenceRevision, p.txnResolver
+	p.txnMarkerMu.RUnlock()
+	if binding == math.MaxUint64 || evidence == math.MaxUint64 {
+		return ConsumerHistoryVisibility{}, false
+	}
+	var decision uint64
+	if resolver != nil {
+		r, ok := resolver.(transactionDecisionGenerationResolver)
+		if !ok {
+			return ConsumerHistoryVisibility{}, false
+		}
+		decision, ok = r.CaptureTransactionDecisionGeneration()
+		if !ok {
+			return ConsumerHistoryVisibility{}, false
+		}
+	}
+	p.txnMarkerMu.RLock()
+	unchanged := binding == p.txnResolverRevision && evidence == p.txnEvidenceRevision
+	p.txnMarkerMu.RUnlock()
+	return ConsumerHistoryVisibility{p, v.generation, binding, evidence, decision}, unchanged
+}
 
 type consumerHistoryStorage interface {
 	ConsumerHistorySegments(context.Context, uint64) ([]disk.ConsumerHistorySegment, error)
