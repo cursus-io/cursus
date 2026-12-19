@@ -126,7 +126,6 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 				segments = append(segments, candidate.segment)
 			}
 		}
-		cursor.advance(target, first)
 		return nil
 	})
 	if err != nil {
@@ -150,6 +149,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		return result, err
 	}
 	first, end := selected.Range()
+	cursor.advance(target, first)
 	prepare := work.Prepare
 	if len(segments) > 1 {
 		_, end = segments[len(segments)-1].Range()
