@@ -185,7 +185,7 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 			return clusterClient.SubmitCatchupProof(ctx, rm.GetLeaderAddress(), brokerID, incarnationID, cfg.DiscoveryPort, proof)
 		})
 		runtimeStops = append(runtimeStops, clusterClient.StartLeaderHeartbeat(ctx, rm.GetLeaderAddress, brokerID, incarnationID, cfg.DiscoveryPort))
-		// ISR proof propagation remains peer based; coordinator membership does not.
+		// Include the elected Raft leader in proof delivery, including dynamic JOIN voters.
 		runtimeStops = append(runtimeStops, clusterClient.StartHeartbeat(
 			ctx,
 			cfg.StaticClusterMembers,
@@ -199,6 +199,7 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 				}
 				return nil
 			},
+			rm.GetLeaderAddress,
 		))
 
 		// Every node should attempt to join the cluster via seeds

@@ -74,11 +74,37 @@ func validateConsumerEmptyISRCapabilities(brokers map[string]*BrokerInfo) error 
 		return fmt.Errorf("consumer empty ISR activation requires registered brokers")
 	}
 	for id, b := range brokers {
-		if !consumerEmptyISRCapable(b) {
+		if (b == nil || b.Status != "inactive") && !consumerEmptyISRCapable(b) {
 			return fmt.Errorf("consumer empty ISR recovery capability unavailable on broker %s", id)
 		}
 	}
 	return nil
+}
+
+// ConsumerEmptyISRActivationCoverage requires all offsets partitions to share
+// a replica set. The current strict replay certificate spans all partitions.
+func (f *BrokerFSM) ConsumerEmptyISRActivationCoverage() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.consumerEmptyISRActivationCoverageLocked()
+}
+
+func (f *BrokerFSM) consumerEmptyISRActivationCoverageLocked() bool {
+	definition := f.topicState[config.ConsumerOffsetsTopicName]
+	if definition == nil || definition.Partitions == 0 {
+		return false
+	}
+	first := f.partitionMetadata[fmt.Sprintf("%s-0", definition.Name)]
+	if first == nil || !first.CommittedHWMKnown || first.LocalCommit || len(first.Replicas) == 0 {
+		return false
+	}
+	for partition := 1; partition < definition.Partitions; partition++ {
+		meta := f.partitionMetadata[fmt.Sprintf("%s-%d", definition.Name, partition)]
+		if meta == nil || !meta.CommittedHWMKnown || meta.LocalCommit || !sameStringSet(first.Replicas, meta.Replicas) {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *BrokerFSM) ConsumerEmptyISREnabled() bool {
@@ -114,6 +140,9 @@ func (f *BrokerFSM) applyConsumerEmptyISRActivation(data string) interface{} {
 	}
 	if !empty {
 		return fmt.Errorf("consumer empty ISR activation requires an empty offsets ISR with known HWM")
+	}
+	if !f.consumerEmptyISRActivationCoverageLocked() {
+		return fmt.Errorf("consumer empty ISR activation requires a shared offsets replica assignment")
 	}
 	if err := validateConsumerEmptyISRCapabilities(f.brokers); err != nil {
 		return err

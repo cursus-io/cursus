@@ -59,6 +59,21 @@ func TestConsumerEmptyISRAutomaticQuorumWithRealRaft(t *testing.T) {
 		leader    bool
 	}
 	members := make([]member, len(states))
+	t.Cleanup(func() {
+		cancel()
+		for i := range members {
+			m := &members[i]
+			if m.manager != nil {
+				m.manager.Stop()
+			}
+			if m.raft != nil {
+				_ = m.raft.Shutdown().Error()
+			}
+			if m.transport != nil {
+				_ = m.transport.Close()
+			}
+		}
+	})
 	for i := range members {
 		m := &members[i]
 		m.config = raft.DefaultConfig()
@@ -98,15 +113,6 @@ func TestConsumerEmptyISRAutomaticQuorumWithRealRaft(t *testing.T) {
 	for i := range members {
 		start(i)
 	}
-	t.Cleanup(func() {
-		cancel()
-		for i := range members {
-			m := &members[i]
-			m.manager.Stop()
-			_ = m.raft.Shutdown().Error()
-			_ = m.transport.Close()
-		}
-	})
 	var maxHeartbeat time.Duration
 	drive := func() int {
 		leader := -1

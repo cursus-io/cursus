@@ -32,17 +32,18 @@ func ActivateConsumerEmptyISRRecovery(rm RaftManager) error {
 			break
 		}
 	}
-	if !needed {
+	if !needed || !state.ConsumerEmptyISRActivationCoverage() {
 		return nil
 	}
 	brokers := state.GetBrokers()
 	capable := make(map[string]bool, len(brokers))
 	for _, broker := range brokers {
-		if broker.RecoveryProtocol < fsm.ConsumerEmptyISRRecoveryProtocolVersion ||
-			broker.IncarnationID == "" || broker.IncarnationEpoch == 0 {
+		if broker.RecoveryProtocol >= fsm.ConsumerEmptyISRRecoveryProtocolVersion &&
+			broker.IncarnationID != "" && broker.IncarnationEpoch != 0 {
+			capable[broker.ID] = true
+		} else if broker.Status != "inactive" {
 			return nil
 		}
-		capable[broker.ID] = true
 	}
 	configuration := rm.GetConfiguration()
 	if configuration == nil {

@@ -186,10 +186,8 @@ func TestVerifyConsumerEmptyISRProcessNetwork(t *testing.T) {
 						return false
 					}
 				}
-				for key, want := range expectedCut {
-					if observed[key] < want {
-						return false
-					}
+				if phase == "restart" && !maps.Equal(observed, expectedCut) {
+					return false
 				}
 				if i == 1 {
 					cut = observed

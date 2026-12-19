@@ -111,10 +111,10 @@ func (w *ConsumerEmptyISRRawWitness) Observe(m types.Message, visible bool) erro
 	// A malfunctioning or extraordinarily large producer/transaction inventory
 	// must not exhaust broker memory while it is trying to recover.
 	const maxWitnessEntries = 1 << 18
-	if len(w.records) >= maxWitnessEntries || len(w.producerLast) >= maxWitnessEntries {
-		return fmt.Errorf("consumer empty ISR raw witness exceeds bounded inventory")
-	}
 	if m.ProducerID != "" {
+		if _, exists := w.producerLast[m.ProducerID]; !exists && len(w.producerLast) >= maxWitnessEntries {
+			return fmt.Errorf("consumer empty ISR raw witness exceeds bounded inventory")
+		}
 		w.producerLast[m.ProducerID] = m.Offset
 		previous, exists := w.producers[m.ProducerID]
 		if m.SeqNum > 0 && (!exists || m.Epoch > previous.epoch || m.Epoch == previous.epoch &&
@@ -128,6 +128,9 @@ func (w *ConsumerEmptyISRRawWitness) Observe(m types.Message, visible bool) erro
 	}
 	if !protected || !indexTransaction(m) {
 		return nil
+	}
+	if _, exists := w.records[m.Offset]; !exists && len(w.records) >= maxWitnessEntries {
+		return fmt.Errorf("consumer empty ISR raw witness exceeds bounded inventory")
 	}
 	removal, err := types.NewConsumerHistoryRemoval(m)
 	if err != nil {

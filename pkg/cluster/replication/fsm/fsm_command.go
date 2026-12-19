@@ -615,6 +615,13 @@ func (f *BrokerFSM) applyPartitionCommand(jsonData string) interface{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if current := f.partitionMetadata[key]; current != nil {
+		if f.consumerEmptyISRActivated && strings.HasPrefix(key, config.ConsumerOffsetsTopicName+"-") {
+			if metadata.ISRRevision != current.ISRRevision || !sameStringSet(current.Replicas, metadata.Replicas) ||
+				!containsAllStrings(current.ISR, metadata.ISR) {
+				return fmt.Errorf("%w for %s: stale or expanding certified consumer ISR refresh", ErrPartitionCommitFenced, key)
+			}
+			metadata.RecoveryReplicas = append([]string(nil), current.RecoveryReplicas...)
+		}
 		if current.LocalCommit {
 			if !sameStringSet(current.Replicas, metadata.Replicas) || !containsAllStrings(current.ISR, metadata.ISR) ||
 				(metadata.Leader != current.Leader && !containsString(current.ISR, metadata.Leader)) {

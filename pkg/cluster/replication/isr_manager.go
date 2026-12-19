@@ -164,6 +164,7 @@ func (i *ISRManager) runProofWorker() {
 				delay = time.Second
 			}
 		}
+		// #nosec G404 -- Retry jitter is not security-sensitive randomness.
 		timer := time.NewTimer(delay + time.Duration(rand.Int64N(int64(delay/4))))
 		select {
 		case <-i.ctx.Done():
@@ -224,6 +225,20 @@ func (i *ISRManager) refreshAllISRs() {
 	}
 
 	partitionKeys := i.fsm.GetAllPartitionKeys()
+	i.proofMu.Lock()
+	for key := range i.emptyObserved {
+		if i.fsm.GetPartitionMetadata(key) == nil {
+			delete(i.emptyObserved, key)
+			if separator := strings.LastIndex(key, "-"); separator > 0 {
+				topic, partition := key[:separator], key[separator+1:]
+				metrics.EmptyISRAge.DeleteLabelValues(topic, partition)
+				metrics.EmptyISRRequired.DeleteLabelValues(topic, partition)
+				metrics.EmptyISRMatch.DeleteLabelValues(topic, partition)
+				metrics.EmptyISRLocalLag.DeleteLabelValues(topic, partition)
+			}
+		}
+	}
+	i.proofMu.Unlock()
 	for _, key := range partitionKeys {
 		idx := strings.LastIndex(key, "-")
 		if idx == -1 {
@@ -311,6 +326,7 @@ func (i *ISRManager) SubmitCatchupProofs(nodeID string, proofs []fsm.ISRCatchupP
 		i.clearCompletedEmptyISRRecoveries()
 		return nil
 	}
+	var firstErr error
 	requiredProofs := make([]fsm.ISRCatchupProof, 0, len(proofs))
 	emptyKeys := make(map[string]struct{})
 	for _, proof := range proofs {
@@ -330,6 +346,9 @@ func (i *ISRManager) SubmitCatchupProofs(nodeID string, proofs []fsm.ISRCatchupP
 					continue
 				}
 				recordISRProof(ISRProofOutcomeRejected, ISRProofReasonValidation)
+				if proof.ConsumerHistory == nil && firstErr == nil {
+					firstErr = err
+				}
 				continue
 			}
 			key := emptyISRPartitionKey(proof)
@@ -372,7 +391,7 @@ func (i *ISRManager) SubmitCatchupProofs(nodeID string, proofs []fsm.ISRCatchupP
 		}
 		recordISRProof(ISRProofOutcomeAccepted, ISRProofReasonApplied)
 	}
-	return nil
+	return firstErr
 }
 
 func (i *ISRManager) storeCertifiedProofLocked(inventory map[string]map[string]receivedEmptyISRProof, key string, proof fsm.ISRCatchupProof) {
@@ -407,9 +426,12 @@ func sameConsumerEmptyISRReceivedProof(a, b fsm.ISRCatchupProof) bool {
 func (i *ISRManager) clearCompletedEmptyISRRecoveries() {
 	i.proofMu.Lock()
 	defer i.proofMu.Unlock()
-	for key := range i.emptyPending {
+	for key, command := range i.emptyPending {
 		meta := i.fsm.GetPartitionMetadata(key)
 		if meta == nil || len(meta.ISR) != 0 {
+			if meta != nil {
+				metrics.EmptyISRProgress.WithLabelValues(command.Topic, strconv.Itoa(command.Partition)).SetToCurrentTime()
+			}
 			delete(i.emptyPending, key)
 			delete(i.emptyProofs, key)
 		}
@@ -431,17 +453,21 @@ func (i *ISRManager) retryPendingEmptyISRRecoveries() error {
 		keySet[key] = true
 	}
 	for key, received := range i.emptyProofs {
+		expired := false
 		for id, witness := range received {
 			if time.Since(witness.receivedAt) > i.heartbeatTimeout {
 				delete(received, id)
+				expired = true
 			} else if witness.proof.ConsumerHistory != nil {
 				keySet[key] = true
 			}
 		}
 		if len(received) == 0 {
 			delete(i.emptyProofs, key)
+		}
+		if expired {
 			if separator := strings.LastIndex(key, "-"); separator > 0 {
-				metrics.EmptyISRMatch.WithLabelValues(key[:separator], key[separator+1:]).Set(0)
+				metrics.EmptyISRMatch.DeleteLabelValues(key[:separator], key[separator+1:])
 			}
 		}
 	}
@@ -479,6 +505,17 @@ func (i *ISRManager) retryPendingEmptyISRRecoveries() error {
 	return firstErr
 }
 
+// Cancellation stops waiting on an admitted Raft command; the replicated
+// fences remain authoritative if it later commits.
+func (i *ISRManager) applyRecoveryCommand(prefix string, data []byte) error {
+	if applier, ok := i.applier.(interface {
+		ApplyCommandContext(context.Context, string, []byte) error
+	}); ok {
+		return applier.ApplyCommandContext(i.ctx, prefix, data)
+	}
+	return i.applier.ApplyCommand(prefix, data)
+}
+
 func (i *ISRManager) tryConsumerCertifiedReadmission(key string) error {
 	if i.applier == nil || !i.applier.IsLeader() {
 		return nil
@@ -505,7 +542,7 @@ func (i *ISRManager) tryConsumerCertifiedReadmission(key string) error {
 	if err != nil {
 		return err
 	}
-	if err := i.applier.ApplyCommand("ISR_CONSUMER_READMIT", data); err != nil {
+	if err := i.applyRecoveryCommand("ISR_CONSUMER_READMIT", data); err != nil {
 		return err
 	}
 	i.proofMu.Lock()
@@ -524,7 +561,7 @@ func (i *ISRManager) recordConsumerCertifiedConflict(key string, err error) erro
 	if marshalErr != nil {
 		return marshalErr
 	}
-	if applyErr := i.applier.ApplyCommand("CONSUMER_EMPTY_ISR_CONFLICT", data); applyErr != nil {
+	if applyErr := i.applyRecoveryCommand("CONSUMER_EMPTY_ISR_CONFLICT", data); applyErr != nil {
 		return applyErr
 	}
 	metrics.EmptyISRProofAttempts.WithLabelValues("conflict_quarantine").Inc()
@@ -544,26 +581,31 @@ func (i *ISRManager) tryEmptyISRRecovery(key string) error {
 	command, pending := i.emptyPending[key]
 	if pending {
 		meta := i.fsm.GetPartitionMetadata(key)
-		stale := meta == nil || len(meta.ISR) != 0
-		for _, proof := range command.Proofs {
-			received, exists := i.emptyProofs[key][proof.BrokerID]
-			if exists && proof.ConsumerHistory != nil && (received.contradiction != nil || !sameConsumerEmptyISRReceivedProof(proof, received.proof) ||
-				proof.ConsumerHistory.LocalWitnessID != received.proof.ConsumerHistory.LocalWitnessID) {
-				delete(i.emptyPending, key)
-				i.proofMu.Unlock()
-				return nil
+		if meta == nil || len(meta.ISR) != 0 {
+			if meta != nil {
+				metrics.EmptyISRProgress.WithLabelValues(command.Topic, strconv.Itoa(command.Partition)).SetToCurrentTime()
 			}
-			if !exists || time.Since(received.receivedAt) > i.heartbeatTimeout ||
-				i.fsm.ValidateEmptyISRRecoveryProof(proof) != nil {
-				stale = true
-				break
-			}
-		}
-		if stale {
 			delete(i.emptyPending, key)
 			delete(i.emptyProofs, key)
 			i.proofMu.Unlock()
 			return nil
+		}
+		if len(command.Proofs) > 0 && command.Proofs[0].ConsumerHistory != nil {
+			// Re-evaluate every current witness. An unselected member may
+			// have supplied contradictory evidence after the first attempt.
+			delete(i.emptyPending, key)
+			pending = false
+		} else {
+			for _, proof := range command.Proofs {
+				received, exists := i.emptyProofs[key][proof.BrokerID]
+				if !exists || time.Since(received.receivedAt) > i.heartbeatTimeout ||
+					i.fsm.ValidateEmptyISRRecoveryProof(proof) != nil {
+					delete(i.emptyPending, key)
+					delete(i.emptyProofs, key)
+					i.proofMu.Unlock()
+					return nil
+				}
+			}
 		}
 	}
 	var proofs []fsm.ISRCatchupProof
@@ -606,7 +648,7 @@ func (i *ISRManager) tryEmptyISRRecovery(key string) error {
 	}
 	data, err := json.Marshal(command)
 	if err == nil {
-		err = i.applier.ApplyCommand("ISR_EMPTY_RECOVER", data)
+		err = i.applyRecoveryCommand("ISR_EMPTY_RECOVER", data)
 	}
 	i.proofMu.Lock()
 	delete(i.emptyRecoveryActive, key)

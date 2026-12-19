@@ -31,14 +31,17 @@ def main():
         if log:
             with (artifacts / log).open("wb") as output:
                 return subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, check=check)
-        return subprocess.run(command, check=check, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
+        if check and result.returncode:
+            raise RuntimeError(f"{command[0]} failed ({result.returncode}): {result.stderr.strip()}")
+        return result
 
     environment = {**os.environ, "GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "0"}
     subprocess.run(["go", "build", "-o", str(artifacts / "broker"), "./cmd/broker"],
                    cwd=root, env=environment, check=True)
     subprocess.run(["go", "test", "-c", "./pkg/cluster/replication/fsm", "-o", str(artifacts / "process.test")],
                    cwd=root, env=environment, check=True)
-    run(*docker, "build", "--pull=false", "-f",
+    run(*docker, "build", "--platform=linux/amd64", "--pull=false", "-f",
         str(root / "test/e2e-cluster/Dockerfile.consumer-empty-isr-process"), "-t", image,
         str(root / "test/e2e-cluster"), log="image-build.log")
 

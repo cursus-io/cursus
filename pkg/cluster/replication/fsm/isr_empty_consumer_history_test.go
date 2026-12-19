@@ -837,6 +837,7 @@ func TestEmptyISRConsumerHistoryReincarnationRevokesRecoveredISR(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Nil(t, applyEmptyISRRecovery(t, f, command))
+	staleRefresh := f.GetPartitionMetadata(key)
 	registration := *f.brokers["node-1"]
 	registration.IncarnationID = "restarted-node-1"
 	registration.LifecycleProtocol = BrokerProtocolVersionCurrent
@@ -847,6 +848,11 @@ func TestEmptyISRConsumerHistoryReincarnationRevokesRecoveredISR(t *testing.T) {
 	require.Equal(t, []string{"node-2"}, meta.ISR)
 	require.Contains(t, meta.RecoveryReplicas, "node-1")
 	require.Equal(t, uint64(3), meta.CommittedHWM)
+	stalePayload, err := json.Marshal(staleRefresh)
+	require.NoError(t, err)
+	require.ErrorIs(t, f.Apply(&raft.Log{Data: append([]byte("PARTITION:"+key+":"), stalePayload...)}).(error), ErrPartitionCommitFenced)
+	require.Equal(t, meta.ISR, f.GetPartitionMetadata(key).ISR)
+	require.Equal(t, meta.RecoveryReplicas, f.GetPartitionMetadata(key).RecoveryReplicas)
 	require.Error(t, f.ValidateEmptyISRRecoveryProof(proofs[0]))
 }
 
@@ -894,6 +900,27 @@ func TestConsumerEmptyISRRevalidatesPinnedReplayAfterCoordinatorRecovery(t *test
 	require.Nil(t, previous.pin)
 	require.False(t, state.ConsumerEmptyISRProofStillLocal(old[0]))
 	require.Eventually(t, func() bool { return state.ConsumerEmptyISRProofStillLocal(renewed[0]) }, time.Second, time.Millisecond)
+}
+
+func TestConsumerEmptyISRProofDoesNotPinOtherReplicasSpeculativeTail(t *testing.T) {
+	ctx := t.Context()
+	state := consumerEmptyISRReplica(t, 0, []uint64{0, 0, 5, 155}, 0, consumerEmptyISRHealthy).state
+	proofs, err := state.BuildEmptyISRRecoveryProofsContext(ctx, "node-1")
+	require.NoError(t, err)
+	var other ISRCatchupProof
+	for _, proof := range proofs {
+		if proof.Partition == 3 {
+			other = proof
+		}
+	}
+	require.NotNil(t, other.ConsumerHistory)
+	p, err := state.tm.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(2)
+	require.NoError(t, err)
+	records, _ := consumerEmptyISRRecords(t, 2, 6, false)
+	require.NoError(t, p.ReplicaAppendWithMode(records[5:], true))
+	require.Equal(t, uint64(5), p.GetHWM())
+	require.False(t, state.ConsumerEmptyISRProofStillLocal(other))
+	require.Nil(t, state.consumerEmptyISRReplay.pin)
 }
 
 func TestConsumerEmptyISRRejectsChangedPinnedReplay(t *testing.T) {
@@ -977,6 +1004,50 @@ func TestConsumerEmptyISRReplayCacheRebindAndAppend(t *testing.T) {
 	require.Nil(t, state.consumerEmptyISRCache)
 }
 
+func TestConsumerEmptyISRReplayCacheReusesRejectedMovingCut(t *testing.T) {
+	ctx := t.Context()
+	fixture := consumerEmptyISRReplica(t, 0, []uint64{0, 0, 5, 155}, 0, consumerEmptyISRHealthy)
+	state := fixture.state
+	fixture.delay.nanos.Store(int64(50 * time.Millisecond))
+	records, _ := consumerEmptyISRRecords(t, 2, 6, false)
+	p, err := state.tm.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(2)
+	require.NoError(t, err)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := state.buildConsumerEmptyISRReplay(ctx)
+		failed <- err
+	}()
+	require.Eventually(t, func() bool { return fixture.delay.calls.Load() > 0 }, time.Second, time.Millisecond)
+	// Advance the cut while the initial raw scan is still in flight. The
+	// earlier transaction becomes visible only at the new committed boundary.
+	require.NoError(t, p.ReplicaAppendWithMode(records[5:], true))
+	require.NoError(t, p.ApplyReplicaHWM(6))
+	state.mu.Lock()
+	state.partitionMetadata[config.ConsumerOffsetsTopicName+"-2"].CommittedHWM = 6
+	state.mu.Unlock()
+	require.ErrorContains(t, <-failed, "authority changed")
+	require.Nil(t, state.consumerEmptyISRReplay)
+	require.NotNil(t, state.consumerEmptyISRCache)
+	require.Empty(t, state.consumerEmptyISRCache.proof)
+	require.Positive(t, state.consumerEmptyISRCache.reader.records)
+
+	fixture.delay.nanos.Store(0)
+	advanced, err := state.buildConsumerEmptyISRReplay(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), advanced.reader.records)
+	require.False(t, advanced.reader.replayReused)
+	visible, err := advanced.reader.ReadCommittedConsumerMetadata(config.ConsumerOffsetsTopicName, 2, 4, 2)
+	require.NoError(t, err)
+	require.Len(t, visible, 1)
+	require.Equal(t, uint64(4), visible[0].Offset)
+
+	state.consumerEmptyISRCache = nil
+	cold, err := state.buildConsumerEmptyISRReplay(ctx)
+	require.NoError(t, err)
+	require.Equal(t, cold.proof.HistoryVectorDigest, advanced.proof.HistoryVectorDigest)
+	require.Equal(t, cold.proof.ReplayDigest, advanced.proof.ReplayDigest)
+}
+
 func TestConsumerEmptyISRReplayCacheDoesNotSurviveDamagedRestart(t *testing.T) {
 	for _, remove := range []bool{true, false} {
 		t.Run(fmt.Sprintf("missing=%t", remove), func(t *testing.T) {
@@ -1045,6 +1116,27 @@ func TestConsumerEmptyISRReplayCacheBudgetFallsBackToStreaming(t *testing.T) {
 	require.Equal(t, before, after)
 }
 
+func TestConsumerEmptyISRReplayPacingLargeByteCount(t *testing.T) {
+	require.Equal(t, 19*time.Minute+12*time.Second, replayWorkDuration(9<<30, 8<<20))
+	require.Equal(t, 1500*time.Millisecond, replayWorkDuration(6000, 4000))
+}
+
+func TestConsumerEmptyISRActivationRequiresSharedAssignment(t *testing.T) {
+	f, _ := consumerEmptyISRQuorumFixture(t)
+	f.consumerEmptyISRActivated = false
+	f.consumerHistoryActivated = true
+	definition := f.topicState[config.ConsumerOffsetsTopicName]
+	definition.Partitions = 2
+	first := f.partitionMetadata[definition.Name+"-0"]
+	second := *first
+	second.Replicas = []string{"node-1", "node-2"}
+	f.partitionMetadata[definition.Name+"-1"] = &second
+	require.False(t, f.ConsumerEmptyISRActivationCoverage())
+	activation := []byte("CONSUMER_EMPTY_ISR_ACTIVATE:{\"voters\":[\"node-1\",\"node-2\",\"node-3\"]}")
+	require.ErrorContains(t, f.Apply(&raft.Log{Data: activation, Index: 1}).(error), "shared offsets replica assignment")
+	require.False(t, f.ConsumerEmptyISREnabled())
+}
+
 func TestConsumerEmptyISRActivationRejectsMixedAndSurvivesRestart(t *testing.T) {
 	f, _ := consumerEmptyISRQuorumFixture(t)
 	f.consumerEmptyISRActivated = false
@@ -1059,6 +1151,9 @@ func TestConsumerEmptyISRActivationRejectsMixedAndSurvivesRestart(t *testing.T) 
 	require.Error(t, f.Apply(&raft.Log{Data: activation, Index: 1}).(error))
 	require.False(t, f.ConsumerEmptyISREnabled())
 	f.brokers["node-3"].RecoveryProtocol = ConsumerEmptyISRRecoveryProtocolVersion
+	retired := *f.brokers["node-3"]
+	retired.ID, retired.Status, retired.RecoveryProtocol = "retired", "inactive", EmptyISRRecoveryProtocolVersion
+	f.brokers[retired.ID] = &retired
 	require.Nil(t, f.Apply(&raft.Log{Data: activation, Index: 2}))
 	require.True(t, f.ConsumerEmptyISREnabled())
 	snapshot, err := f.Snapshot()

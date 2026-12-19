@@ -221,6 +221,15 @@ func TestJoinCluster_FailsOverFromUnresponsiveSeed(t *testing.T) {
 }
 
 func TestStartHeartbeat(t *testing.T) {
+	testHeartbeatDelivery(t, false)
+}
+
+func TestStartHeartbeatToJoinedLeader(t *testing.T) {
+	testHeartbeatDelivery(t, true)
+}
+
+func testHeartbeatDelivery(t *testing.T, joinedLeader bool) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -264,9 +273,18 @@ func TestStartHeartbeat(t *testing.T) {
 	defer cancel()
 
 	proof := fsm.ISRCatchupProof{Topic: "orders", Partition: 0, BrokerID: "node-hb"}
-	client.StartHeartbeat(ctx, nil, "node-hb", "process-2", addr, port, func() []fsm.ISRCatchupProof {
+	localAddr := addr
+	var currentLeader func() string
+	if joinedLeader {
+		localAddr = "127.0.0.2:1"
+		proof.ConsumerReadmission = true
+		proof.ConsumerHistory = &fsm.ConsumerEmptyISRProof{AuthorityDigest: "current"}
+		currentLeader = func() string { return addr }
+	}
+	stop := client.StartHeartbeat(ctx, nil, "node-hb", "process-2", localAddr, port, func() []fsm.ISRCatchupProof {
 		return []fsm.ISRCatchupProof{proof}
-	})
+	}, currentLeader)
+	defer stop()
 
 	select {
 	case payload := <-received:

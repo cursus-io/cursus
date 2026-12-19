@@ -244,7 +244,7 @@ func (f *BrokerFSM) buildEmptyISRRecoveryProof(ctx context.Context, candidate em
 		if err == nil {
 			proof.RecoveryProtocol = IndexedRecoveryProtocolVersion
 			proof.LineagePrefix = &lineage
-			return proof, f.finishEmptyISRProof(ctx, candidate)
+			return proof, f.finishEmptyISRProof(ctx, candidate, "")
 		}
 		if !errors.Is(err, disk.ErrLineageUnsupported) {
 			return ISRCatchupProof{}, err
@@ -262,10 +262,10 @@ func (f *BrokerFSM) buildEmptyISRRecoveryProof(ctx context.Context, candidate em
 	}
 	proof.RecoveryProtocol = BootstrapRecoveryProtocolVersion
 	proof.RetainedPrefix = &retained.Proof
-	return proof, f.finishEmptyISRProof(ctx, candidate)
+	return proof, f.finishEmptyISRProof(ctx, candidate, "")
 }
 
-func (f *BrokerFSM) finishEmptyISRProof(ctx context.Context, candidate emptyISRProofCandidate) error {
+func (f *BrokerFSM) finishEmptyISRProof(ctx context.Context, candidate emptyISRProofCandidate, expectedAuthority string) error {
 	hwm := candidate.metadata.CommittedHWM
 	var prepared *topic.ReplicaRollbackPreparation
 	if candidate.leo > hwm {
@@ -289,6 +289,10 @@ func (f *BrokerFSM) finishEmptyISRProof(ctx context.Context, candidate emptyISRP
 	topicManager := f.tm
 	valid := metadata != nil && broker != nil && definition != nil && topicManager != nil &&
 		sameEmptyISRProofMetadata(*metadata, candidate.metadata) && sameEmptyISRBroker(*broker, candidate.broker) && reflect.DeepEqual(*definition, candidate.definition)
+	if valid && expectedAuthority != "" {
+		authority, _, err := f.consumerEmptyISRAuthorityLocked()
+		valid = err == nil && authority == expectedAuthority
+	}
 	f.mu.RUnlock()
 	if !valid {
 		return fmt.Errorf("empty ISR proof authority changed")
@@ -337,7 +341,7 @@ func (f *BrokerFSM) buildConsumerEmptyISRProof(ctx context.Context, candidate em
 	// Repair only the speculative tail under the existing checked fence.
 	// Its generation changes, so certify the resulting state on a fresh turn.
 	if candidate.leo > candidate.metadata.CommittedHWM {
-		if err := f.finishEmptyISRProof(ctx, candidate); err != nil {
+		if err := f.finishEmptyISRProof(ctx, candidate, ""); err != nil {
 			return ISRCatchupProof{}, err
 		}
 		return ISRCatchupProof{}, disk.ErrStaleContentGeneration
@@ -380,6 +384,7 @@ func (f *BrokerFSM) buildConsumerEmptyISRProof(ctx context.Context, candidate em
 		if err != nil {
 			failure.err = err
 			failure.delay = min(8*time.Second, max(time.Second, 2*failure.delay))
+			// #nosec G404 -- Retry jitter is not security-sensitive randomness.
 			failure.retryAt = time.Now().Add(failure.delay + time.Duration(rand.Int64N(int64(failure.delay/4))))
 			return ISRCatchupProof{}, err
 		}
@@ -410,7 +415,7 @@ func (f *BrokerFSM) buildConsumerEmptyISRProof(ctx context.Context, candidate em
 	if err := f.checkConsumerEmptyISRReplay(ctx, replay); err != nil {
 		return ISRCatchupProof{}, err
 	}
-	if err := f.finishEmptyISRProof(ctx, candidate); err != nil {
+	if err := f.finishEmptyISRProof(ctx, candidate, replay.proof.AuthorityDigest); err != nil {
 		return ISRCatchupProof{}, err
 	}
 	return proof, nil

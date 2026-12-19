@@ -436,6 +436,7 @@ func (ch *CommandHandler) startConsumerHistoryMonitor(ctx context.Context) error
 				if delay > interval {
 					spread := min(delay/4, 30*time.Second-delay)
 					if spread > 0 {
+						// #nosec G404 -- Retry jitter is not security-sensitive randomness.
 						wait += time.Duration(rand.Int64N(int64(spread)))
 					}
 				}

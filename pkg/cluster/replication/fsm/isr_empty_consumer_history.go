@@ -180,12 +180,17 @@ func (r *consumerEmptyISRReplayReader) ReadCommittedConsumerMetadata(_ string, p
 	return nil, r.ctx.Err()
 }
 
+// Split whole seconds from the remainder to avoid overflow for large scans.
+func replayWorkDuration(work, perSecond int64) time.Duration {
+	return time.Duration(work/perSecond)*time.Second + time.Duration(work%perSecond)*time.Second/time.Duration(perSecond)
+}
+
 // Cumulative pacing includes invisible records and never holds a read view
 // while waiting. Proof work cannot compete unboundedly with Raft.
 func (r *consumerEmptyISRReplayReader) pace(records, bytes int) error {
 	r.records += int64(records)
 	r.bytes += int64(bytes)
-	delay := max(time.Duration(r.records)*time.Second/4000, time.Duration(r.bytes)*time.Second/(8<<20)) - time.Since(r.started)
+	delay := max(replayWorkDuration(r.records, 4000), replayWorkDuration(r.bytes, 8<<20)) - time.Since(r.started)
 	if delay <= 0 {
 		return r.ctx.Err()
 	}
@@ -407,6 +412,7 @@ func (f *BrokerFSM) buildConsumerEmptyISRReplay(ctx context.Context) (*consumerE
 		}
 		raw[i] = reader.partitions[i].rawDigest
 	}
+	result := &consumerEmptyISRReplayResult{history: history, retained: retained, reader: reader, work: work}
 	vector, err := digestEmptyISRValue(history)
 	if err != nil {
 		return nil, err
@@ -418,6 +424,7 @@ func (f *BrokerFSM) buildConsumerEmptyISRReplay(ctx context.Context) (*consumerE
 	} else {
 		replay, err = work.EmptyISRReplayDigest(reader)
 		if err != nil {
+			f.retainUnpublishedConsumerReplay(ctx, result)
 			return nil, errConsumerEmptyISRStrictReplay
 		}
 		replay, err = digestEmptyISRValue(struct {
@@ -432,9 +439,9 @@ func (f *BrokerFSM) buildConsumerEmptyISRReplay(ctx context.Context) (*consumerE
 	if _, err := rand.Read(localID[:]); err != nil {
 		return nil, err
 	}
-	result := &consumerEmptyISRReplayResult{proof: ConsumerEmptyISRProof{authority, vector, replay, hex.EncodeToString(localID[:])}, history: history,
-		retained: retained, reader: reader, work: work}
+	result.proof = ConsumerEmptyISRProof{authority, vector, replay, hex.EncodeToString(localID[:])}
 	if err := f.checkConsumerEmptyISRReplay(ctx, result); err != nil {
+		f.retainUnpublishedConsumerReplay(ctx, result)
 		return nil, err
 	}
 	metrics.ConsumerEmptyISRReplayCache.WithLabelValues("partition_reused").Add(float64(reader.reused))
@@ -444,6 +451,24 @@ func (f *BrokerFSM) buildConsumerEmptyISRReplay(ctx context.Context) (*consumerE
 		metrics.ConsumerEmptyISRReplayCache.WithLabelValues("replay_reused").Inc()
 	}
 	return result, nil
+}
+
+// Retain completed raw scans across a moving authority without retaining a
+// publishable proof or visibility-dependent digests. Each next cut rechecks
+// durable history and generations and reevaluates transaction visibility.
+func (f *BrokerFSM) retainUnpublishedConsumerReplay(ctx context.Context, result *consumerEmptyISRReplayResult) {
+	for _, input := range result.reader.partitions {
+		if err := input.partition.CheckReplicaContentGeneration(ctx, input.generation); err != nil {
+			return
+		}
+	}
+	result.proof = ConsumerEmptyISRProof{}
+	result.work = nil
+	for i := range result.reader.partitions {
+		result.reader.partitions[i].rawDigest = ""
+	}
+	f.consumerEmptyISRCache = result
+	metrics.ConsumerEmptyISRReplayCache.WithLabelValues("unpublished_inputs").Inc()
 }
 
 func (f *BrokerFSM) checkConsumerEmptyISRReplay(ctx context.Context, result *consumerEmptyISRReplayResult) error {
@@ -502,7 +527,11 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 	}
 	tokens := make([]disk.ContentGeneration, len(result.reader.partitions))
 	for i, partition := range result.reader.partitions {
-		if !partition.partition.TryCheckConsumerHistoryVisibility(partition.visibility, partition.end, i == proof.Partition) {
+		metadata := f.partitionMetadata[proof.Topic+"-"+strconv.Itoa(i)]
+		// A non-ISR replica of another partition may still need destructive
+		// tail repair. Do not pin it while its speculative suffix remains.
+		if metadata == nil || !partition.partition.TryCheckConsumerHistoryVisibility(partition.visibility, partition.end,
+			i == proof.Partition || !containsString(metadata.ISR, proof.BrokerID)) {
 			return false
 		}
 		if i == proof.Partition && proof.ConsumerReadmission && f.partitionMetadata[proof.Topic+"-"+strconv.Itoa(proof.Partition)].Leader != proof.BrokerID &&
