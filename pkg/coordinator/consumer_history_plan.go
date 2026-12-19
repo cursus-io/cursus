@@ -338,47 +338,52 @@ func (c *Coordinator) prepareConsumerHistoryCompaction(source ConsumerMetadataIn
 	if orderedSweep && subsequence.valid {
 		plan.subsequenceSafe = len(plan.removed) != 0 || plan.subsequenceSafe && !preservedForSweep
 	}
-	remove := make(map[uint64]bool, len(plan.removed))
-	for _, m := range plan.removed {
-		remove[m.Offset] = true
-	}
-	filtered := &historyPlanReader{ConsumerMetadataCommittedReader: source}
-	// Strict replay resumes after the last RETURNED record, which can precede
-	// the consumed page's end after filtering. Keep a separate scan cursor so
-	// removed trailing records are decoded only once in this pass. This reader
-	// belongs to this one sequential replay, never another preparation/retry.
-	scanned := make(map[int]uint64, count)
-	filtered.read = func(topic string, p int, next uint64, max int) ([]types.Message, error) {
-		if next < scanned[p] {
-			next = scanned[p]
+	// Filtering an empty removal set is the identity operation. The full and
+	// raw replays above already established the unmodified state and visibility.
+	// Still sync and validate the certificate, including for empty segments.
+	if len(plan.removed) != 0 {
+		remove := make(map[uint64]bool, len(plan.removed))
+		for _, m := range plan.removed {
+			remove[m.Offset] = true
 		}
-		// Empty filtered pages must not prematurely end replay.
-		for next < bounded.bounds[p].end {
-			messages, err := bounded.ReadTopicPartition(topic, p, next, max)
-			plan.observeRead(messages)
-			if err != nil || len(messages) == 0 {
-				return messages, err
+		filtered := &historyPlanReader{ConsumerMetadataCommittedReader: source}
+		// Strict replay resumes after the last RETURNED record, which can precede
+		// the consumed page's end after filtering. Keep a separate scan cursor so
+		// removed trailing records are decoded only once in this pass. This reader
+		// belongs to this one sequential replay, never another preparation/retry.
+		scanned := make(map[int]uint64, count)
+		filtered.read = func(topic string, p int, next uint64, max int) ([]types.Message, error) {
+			if next < scanned[p] {
+				next = scanned[p]
 			}
-			next = messages[len(messages)-1].Offset + 1
-			scanned[p] = next
-			out := make([]types.Message, 0, len(messages))
-			for _, m := range messages {
-				if p != partition || !remove[m.Offset] {
-					out = append(out, m)
+			// Empty filtered pages must not prematurely end replay.
+			for next < bounded.bounds[p].end {
+				messages, err := bounded.ReadTopicPartition(topic, p, next, max)
+				plan.observeRead(messages)
+				if err != nil || len(messages) == 0 {
+					return messages, err
+				}
+				next = messages[len(messages)-1].Offset + 1
+				scanned[p] = next
+				out := make([]types.Message, 0, len(messages))
+				for _, m := range messages {
+					if p != partition || !remove[m.Offset] {
+						out = append(out, m)
+					}
+				}
+				if len(out) != 0 {
+					return out, nil
 				}
 			}
-			if len(out) != 0 {
-				return out, nil
-			}
+			return nil, nil
 		}
-		return nil, nil
-	}
-	candidate, err := c.PrepareFullConsumerMetadataReplay(filtered)
-	if err != nil {
-		return nil, fmt.Errorf("consumer history candidate replay: %w", err)
-	}
-	if !reflect.DeepEqual(full.scratch.ExportState(), candidate.scratch.ExportState()) || !reflect.DeepEqual(full.scratch.metadataSources, candidate.scratch.metadataSources) {
-		return nil, fmt.Errorf("consumer history candidate changes state or physical provenance")
+		candidate, err := c.PrepareFullConsumerMetadataReplay(filtered)
+		if err != nil {
+			return nil, fmt.Errorf("consumer history candidate replay: %w", err)
+		}
+		if !reflect.DeepEqual(full.scratch.ExportState(), candidate.scratch.ExportState()) || !reflect.DeepEqual(full.scratch.metadataSources, candidate.scratch.metadataSources) {
+			return nil, fmt.Errorf("consumer history candidate changes state or physical provenance")
+		}
 	}
 	if err := source.SyncConsumerMetadataIndex(); err != nil {
 		return nil, err

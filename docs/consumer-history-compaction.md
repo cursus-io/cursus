@@ -8,6 +8,67 @@ The completed [whole-broker scaling report](consumer-history-whole-broker-result
 contains the hosted Linux 100 / 1,000 / 10,000 baseline/fix matrix, physical
 retained-log bounds, cache-miss recovery and all measured costs.
 
+## Idle certification
+
+Apache Kafka 4.1.0's [LogCleanerManager](https://github.com/apache/kafka/blob/13f70256db3c994c590e5d262a7cc50b9e973204/storage/src/main/java/org/apache/kafka/storage/internals/log/LogCleanerManager.java)
+uses a cleaned-offset checkpoint to identify eligible dirty bytes and excludes
+the active or unstable tail. Its
+[LogCleaner](https://github.com/apache/kafka/blob/13f70256db3c994c590e5d262a7cc50b9e973204/storage/src/main/java/org/apache/kafka/storage/internals/log/LogCleaner.java)
+updates progress after cleaning. Cursus adopts progress reuse, but its
+certification also depends on the full consumer compatibility baseline,
+cross-partition physical provenance and transaction visibility. A partition
+offset alone cannot prove that an older range remains free of superseded
+records.
+
+The monitor remembers only successful no-removal ranges on a complete local
+source vector. It compares the topic and durable prefix identities, retained
+starts, committed ends, topology, authority/recovery generations, transaction
+activation, resolver bindings and decision/evidence generations. Before
+remembering a range it captures these inputs again after certification.
+Adjacent clean ranges coalesce. Remote or unavailable provenance, any input
+change or a process restart discards the optimization. An empty segment still
+uses the checked installation path. For a zero-removal certificate, the full
+and raw replay checks still run, while a filtered replay of identical input is
+unnecessary. Every physical rewrite retains the existing certificate,
+publication, storage-generation and recovery fences. The idle cache cannot
+authorize deletion or participate in recovery.
+
+Regression checks exercise unchanged input, decision changes without HWM
+movement, resolver rebinding, compatibility authority changes, a new monitor,
+cross-partition identity/bounds changes, a newly committed superseding record
+and cache-absent recovery of the new offset. Existing mixed-source, remote,
+transaction, bootstrap and crash-stage tests retain their deletion and replay
+contracts.
+
+### Local idle measurement (2026-12-19)
+
+`RUN_CONSUMER_HISTORY_IDLE_MEASURE=1 go test ./pkg/controller -run
+^TestConsumerHistoryIdleMeasurement$ -count=1 -v` uses the real disk controller,
+four local metadata partitions, 1,024 distinct groups in one partition, 64 offsets per group,
+64 KiB segments, and one warm-up certification followed by five maintenance
+checks without writes. The fixture raises the scan budget to isolate work from
+the production rate limiter. On Windows with Go 1.25.0, the baseline
+`63061f15f93431d14dff490e2ea0d45d5b77de4d` and this change produced:
+
+| Five unchanged checks | Baseline | Idle certification |
+| --- | ---: | ---: |
+| Decoded key/payload bytes | 35,604,480 | 0 |
+| Cumulative Go allocation bytes | 1,209,760,432 | 294,816 |
+| Starting heap bytes | 6,555,072 | 6,567,768 |
+| Sampled peak heap bytes | 53,577,864 | 6,862,584 |
+| Elapsed time | 10.869 s | 0.029 s |
+
+The final optimized rerun read zero source bytes, allocated 294,968 bytes,
+and sampled a 6,855,824-byte peak heap in 0.022 s. The mutation and recovery
+fixture independently restored the superseding offset (43) after removing
+the recovery index, reading 256 source records and 296,704 key/payload bytes.
+
+These single-run samples measure the controller maintenance path with warm
+local storage, rather than whole-cluster Linux memory or physical device I/O.
+The baseline and optimized starting live heaps were comparable. The result
+demonstrates eliminated repeat decoding and reduced transient heap pressure;
+it does not quantify production cgroup memory or page-cache reclamation.
+
 ## Remaining-work design and regression contract
 
 The follow-up compares against Apache Kafka release commit

@@ -20,6 +20,11 @@ type consumerHistoryCursor struct {
 	partition int
 	first     uint64
 	valid     bool
+	idle      consumerHistoryIdleCache
+}
+
+func (c *consumerHistoryCursor) advance(partition int, first uint64) {
+	c.partition, c.first, c.valid = partition, first, true
 }
 
 // compactConsumerHistory certifies one partition's closed prefix, then publishes
@@ -48,7 +53,6 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	if err = ch.consumerReadinessError(); err != nil {
 		return result, err
 	}
-	var work *coordinator.ConsumerHistoryWork
 	var plan *consumerRecoveryPlan
 	phaseStart := time.Now()
 	metadata, err := state.ConsumerMetadataRecoverySnapshot()
@@ -58,18 +62,19 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	if plan != nil {
 		defer plan.close()
 	}
-	if err == nil {
-		work, err = ch.Coordinator.TryCaptureConsumerHistoryWork()
-	}
-	metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("capture").Observe(time.Since(phaseStart).Seconds())
 	if err != nil {
+		metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("capture").Observe(time.Since(phaseStart).Seconds())
 		return result, err
 	}
+	snapshot := ch.captureConsumerHistoryIdle(ctx, plan)
+	cursor.idle.resetFor(snapshot)
+	captureElapsed := time.Since(phaseStart)
 	var certificate *coordinator.ConsumerHistoryCompactionPlan
 	var selected disk.ConsumerHistorySegment
 	var segments []disk.ConsumerHistorySegment
 	var sweep *coordinator.ConsumerHistorySweep
 	target := -1
+	unchanged := false
 	phaseStart = time.Now()
 	err = ch.withConsumerRecoveryPlan(ctx, plan, -1, nil, func(reader *consumerRecoveryReader) error {
 		type candidate struct {
@@ -95,15 +100,25 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		if len(candidates) == 0 {
 			return nil
 		}
-		chosen := candidates[0]
-		for _, candidate := range candidates {
-			first, _ := candidate.segment.Range()
+		chosen := -1
+		for i, candidate := range candidates {
+			first, end := candidate.segment.Range()
+			if !candidate.segment.Empty() && cursor.idle.contains(candidate.partition, first, end) {
+				continue
+			}
+			if chosen < 0 {
+				chosen = i
+			}
 			if !cursor.valid || candidate.partition > cursor.partition || candidate.partition == cursor.partition && first > cursor.first {
-				chosen = candidate
+				chosen = i
 				break
 			}
 		}
-		target, selected = chosen.partition, chosen.segment
+		if chosen < 0 {
+			unchanged = true
+			return nil
+		}
+		target, selected = candidates[chosen].partition, candidates[chosen].segment
 		first, _ := selected.Range()
 		for _, candidate := range candidates {
 			start, _ := candidate.segment.Range()
@@ -111,17 +126,30 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 				segments = append(segments, candidate.segment)
 			}
 		}
-		*cursor = consumerHistoryCursor{target, first, true}
 		return nil
 	})
 	if err != nil {
+		metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("capture").Observe(captureElapsed.Seconds())
 		return result, err
 	}
 	if target < 0 {
+		metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("capture").Observe(captureElapsed.Seconds())
 		result.SkippedReason = "no_eligible_segments"
+		if unchanged {
+			result.SkippedReason = "unchanged_history"
+		}
 		return result, nil
 	}
+	workStart := time.Now()
+	work, err := ch.Coordinator.TryCaptureConsumerHistoryWork()
+	workElapsed := time.Since(workStart)
+	metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("capture").Observe((captureElapsed + workElapsed).Seconds())
+	phaseStart = phaseStart.Add(workElapsed)
+	if err != nil {
+		return result, err
+	}
 	first, end := selected.Range()
+	cursor.advance(target, first)
 	prepare := work.Prepare
 	if len(segments) > 1 {
 		_, end = segments[len(segments)-1].Range()
@@ -142,7 +170,20 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	if err != nil {
 		return result, err
 	}
-	if sweep == nil && certificate.RemovalCount() == 0 && !selected.Empty() {
+	// A safe no-removal sweep has nothing to publish unless it contains an
+	// empty segment eligible for physical reclamation. Cache only a successful
+	// complete proof with identical inputs before and after all source reads.
+	noWork := certificate.RemovalCount() == 0
+	for _, segment := range segments {
+		noWork = noWork && !segment.Empty()
+	}
+	if noWork {
+		if snapshot != nil && snapshot.authority == work.Authority() &&
+			snapshot.matches(ch.captureConsumerHistoryIdle(ctx, plan)) {
+			cursor.idle.remember(target, first, end)
+		}
+		last, _ := segments[len(segments)-1].Range()
+		cursor.advance(target, last)
 		result.SkippedReason = "no_superseded_records"
 		return result, nil
 	}
@@ -182,7 +223,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		if err != nil {
 			break
 		}
-		*cursor = consumerHistoryCursor{target, first, true}
+		cursor.advance(target, first)
 	}
 	metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("publish").Observe(time.Since(phaseStart).Seconds())
 	return result, err

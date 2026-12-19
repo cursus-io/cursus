@@ -96,6 +96,17 @@ func TestConsumerHistoryPlanReadsEachRecordOncePerPass(t *testing.T) {
 	}
 }
 
+func TestConsumerHistoryPlanNoRemovalAvoidsIdenticalReplay(t *testing.T) {
+	c, r := newIndexFixture(t, 100)
+	plan, err := c.PrepareConsumerHistoryCompaction(r, 0, 100, 101)
+	require.NoError(t, err)
+	require.Zero(t, plan.RemovalCount())
+	records, _ := plan.ReadWork()
+	require.Equal(t, int64(202), records, "empty removal set needs only full and raw replay")
+	require.Equal(t, 101, r.reads)
+	require.Equal(t, 101, r.rawReads)
+}
+
 func TestConsumerHistoryFilteredPagesPreserveSparseWitnesses(t *testing.T) {
 	for _, pageSize := range []int{1, 3, 17, 1024} {
 		t.Run(fmt.Sprint(pageSize), func(t *testing.T) {
