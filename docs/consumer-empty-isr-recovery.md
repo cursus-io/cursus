@@ -382,3 +382,26 @@ Regression checks verify that a 10,000-entry predecessor is not repeatedly rewri
 The bounded publication trial used the same three exact-scale volume clones, configuration and 60-second preheat as the unbalanced publication trial. Block write bytes fell from 992,808,960 (trial failed at JOIN) to 44,220,416 (full workload completed). During the initial five-second sample, aggregate CPU seconds fell from 3.27 to 1.64 as certified removal count increased from 512 to 750. The bounded trial's measured workload acknowledged 50 publishes and 50 commits at 2.91 and 3.03 requests/s, with TCP heartbeat p95 5.54 ms and 2,736 removals during the workload. The previous head had no removals in its corresponding measurement window. The remaining foreground latency during real reclamation required further admission handling.
 
 Compaction publication now attempts the same exclusive coordinator lease only when no consumer operation is active. A retryable busy result leaves ordinary admission open. Once the lease is acquired, the existing epoch, storage identity, semantic and installation checks still apply. Actual recovery retains its draining acquisition path and priority over maintenance. Continuous foreground activity can defer maintenance and delay reclamation, but cannot permit an unchecked rewrite. The wire test client retries an explicit coordinator-loading response on its existing healthy connection and handles an actual coordinator redirect separately.
+
+#### Final exact-scale foreground comparison
+
+The final maintenance-admission executable passed the same 60-second-preheat, 50-publish/50-commit trial on cloned exact-scale volumes. It also performed 3,312 certified removals during the workload. The previous head was still scanning and removed zero records during its trial.
+
+| Metric | Previous head | Final maintenance-admission executable |
+| --- | ---: | ---: |
+| Certificate source records | 96,128 | 3,593 |
+| Certificate source payload bytes | 25,823,246 | 982,511 |
+| Peak aggregate RSS | 765.5 MB | 752.4 MB |
+| Peak aggregate Go live heap | 1,140.3 MB | 1,045.9 MB |
+| Workload CPU seconds | 6.75 | 17.01 |
+| Workload elapsed seconds | 16.59 | 26.13 |
+| Ordinary publishes/s | 6.56 | 4.68 |
+| Consumer commits/s | 14.12 | 6.25 |
+| TCP heartbeat p95 / max | 6.31 / 41.79 ms | 8.24 / 12.85 ms |
+| Records removed | 0 | 3,312 |
+| Kernel block write bytes | 11,993,088 | 41,132,032 |
+| Kernel block read bytes | 0 | 0 |
+
+The original unbalanced publication run wrote 992,808,960 bytes before its JOIN failure. The final executable reduced that observed write volume by 95.9% while completing the workload and reclamation. Compared with the bounded merger before the foreground-admission refinement, consumer commits/s increased from 3.03 to 6.25 and the workload elapsed time fell from 46.86 s to 26.13 s. The previous head's zero-removal run has a different amount of useful compaction work; sustained normal foreground throughput remains a release gate during a large backlog.
+
+The clean leader-handoff test passed with all 24 acknowledgements over three leader changes (10.50 s). An automatic-rebalancer trial subsequently timed out reading a response to an absolute offset commit. The client may safely retry the identical absolute commit after an ambiguous response only when topic, group, partition, offset, member and generation are complete; older offsets and stale membership are fenced, and equal committed offsets are no-ops. The new JOIN path retains its stricter pre-admission-only retry rule.

@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/cursus-io/cursus/pkg/wire"
@@ -94,8 +95,26 @@ func TestCoordinatorHandoffRetryPreservesConsumerIdentity(t *testing.T) {
 		if shouldRetryBrokerError(command, &wire.BrokerError{Code: "GEN_MISMATCH", Retryable: false}) {
 			t.Fatalf("stale membership must remain fenced: %s", command)
 		}
+		if strings.HasPrefix(command, "COMMIT_OFFSET") {
+			if !isIdempotent(command) {
+				t.Fatalf("the identical membership-fenced offset commit must survive an ambiguous response: %s", command)
+			}
+		} else if isIdempotent(command) {
+			t.Fatalf("ambiguous sync failures remain distinct: %s", command)
+		}
+	}
+}
+
+func TestOffsetRetryRequiresCompleteMembershipFence(t *testing.T) {
+	for _, command := range []string{
+		"COMMIT_OFFSET topic=orders group=workers partition=0 offset=7 member=m",
+		"COMMIT_OFFSET topic=orders group=workers partition=0 offset=7 generation=1",
+		"COMMIT_OFFSET topic=orders group=workers partition=0 generation=1 member=m",
+		"COMMIT_OFFSET topic=orders group=workers partition=0 offset=7 generation=0 member=m",
+		"JOIN_GROUP topic=orders group=workers member=m",
+	} {
 		if isIdempotent(command) {
-			t.Fatalf("ambiguous transport failures remain distinct: %s", command)
+			t.Fatalf("incomplete or non-idempotent consumer identity must not be replayed: %s", command)
 		}
 	}
 }

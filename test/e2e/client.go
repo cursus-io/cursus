@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -409,6 +410,15 @@ func isIdempotent(payload string) bool {
 		// not an idempotency key for CREATE. Replaying the same definition patch is
 		// a no-op (or a deterministic conflict), so every CREATE payload is safe.
 		return true
+	case wire.CommandCommitOffset:
+		// The identical absolute offset is a no-op under the same member
+		// and generation. Ownership changes or a newer committed offset
+		// are fenced by the server, including after an ambiguous timeout.
+		generation, generationErr := strconv.ParseUint(request.Fields["generation"], 10, 64)
+		_, offsetErr := strconv.ParseUint(request.Fields["offset"], 10, 64)
+		_, partitionErr := strconv.ParseUint(request.Fields["partition"], 10, 64)
+		return generationErr == nil && generation > 0 && offsetErr == nil && partitionErr == nil &&
+			request.Fields["member"] != "" && request.Fields["group"] != "" && request.Fields["topic"] != "" && request.Fields["ownership"] == ""
 	case wire.CommandPublish:
 		return strings.EqualFold(request.Fields["isIdempotent"], "true")
 	default:
