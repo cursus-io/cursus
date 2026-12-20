@@ -1,12 +1,17 @@
 package controller
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/cursus-io/cursus/pkg/wire"
+)
 
 type commandInput struct {
 	Raw   string
 	Upper string
 	Name  string
 	Args  map[string]string
+	Err   error
 }
 
 func decodeCommandInput(raw string) commandInput {
@@ -22,6 +27,17 @@ func decodeCommandInput(raw string) commandInput {
 		return input
 	}
 	input.Name = strings.ToUpper(cmd[:separator])
-	input.Args = parseKeyValueArgs(strings.TrimSpace(cmd[separator+1:]))
+	args := strings.TrimSpace(cmd[separator+1:])
+	publish := input.Name == "PUBLISH" || input.Name == "TXN_PUBLISH"
+	if publish && wire.HasPublishEventID(args) {
+		_, payload, err := wire.ParseCommandText(input.Name + " " + args)
+		input.Args, input.Err = payload.Fields, err
+		return input
+	}
+	input.Args = parseKeyValueArgs(args)
+	if publish {
+		// Legacy parsing may read words in metadata as separate options.
+		delete(input.Args, "event_id")
+	}
 	return input
 }

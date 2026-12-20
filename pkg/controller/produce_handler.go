@@ -19,6 +19,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/protocol"
 	"github.com/cursus-io/cursus/pkg/topic"
 	"github.com/cursus-io/cursus/pkg/types"
+	"github.com/cursus-io/cursus/pkg/wire"
 	"github.com/cursus-io/cursus/util"
 )
 
@@ -94,7 +95,18 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		clientCtx = ctx[0]
 	}
 	requestCtx := clientCtx.RequestContext()
-	args := parseKeyValueArgs(cmd[8:])
+	input := decodeCommandInput(cmd)
+	if input.Err != nil {
+		return "ERROR: malformed_input"
+	}
+	args := input.Args
+	_, tagged := args["event_id"]
+	if tagged {
+		if response := decodePublishEventMetadata(args); response != "" {
+			return response
+		}
+	}
+	eventCheck := tagged && args["event_check"] == "true"
 	if authResp := ch.authenticateInline(args, clientCtx); authResp != "" {
 		return authResp
 	}
@@ -211,6 +223,23 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		util.Warn("ch publish: topic '%s' does not exist after retries", topicName)
 		return fmt.Sprintf("ERROR: topic_not_found topic=%s", topicName)
 	}
+	if tagged {
+		if !wire.ValidPublishEventID(args["event_id"]) {
+			return "ERROR: invalid_event_id"
+		}
+		if partition < 0 {
+			return "ERROR: invalid_partition reason=event_id_requires_explicit_partition"
+		}
+		if ackSelection.Mode != ackpolicy.All {
+			return "ERROR: invalid_acks reason=event_id_requires_acks_all"
+		}
+		if eventCheck && (clientCtx == nil || !clientCtx.Internal) {
+			return "ERROR: internal_command_unauthorized"
+		}
+		if t.IsEventSourcing || topicName == config.ConsumerOffsetsTopicName {
+			return "ERROR: event_id_requires_ordinary_topic"
+		}
+	}
 	if t.Policy.AggregateReplay && !strings.EqualFold(args["internal_txn_publish"], "true") {
 		return fmt.Sprintf("ERROR: aggregate_publish_requires_append_stream topic=%s", topicName)
 	}
@@ -225,6 +254,14 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		return fmt.Sprintf("%s topic=%s", authResp, topicName)
 	}
 	effectiveIdempotent := isIdempotent || ch.Config.EnableIdempotence || t.IsIdempotent
+	if tagged && args["transactional_id"] == "" {
+		// Standalone event identities have their own retry scope. A replayed
+		// event must not consume a position in a producer sequence.
+		if seqNum != 0 {
+			return "ERROR: invalid_seq_num reason=event_id_publish_does_not_use_producer_sequences"
+		}
+		effectiveIdempotent = false
+	}
 	if topicName == config.ConsumerOffsetsTopicName && clientCtx != nil && clientCtx.Internal {
 		// Broker-owned metadata uses committed record revisions for replay.
 		// Its writer has no producer sequence, even when global idempotence is on.
@@ -269,6 +306,7 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		EventType:                    args["event_type"],
 		SchemaVersion:                schemaVersion,
 		Metadata:                     args["metadata"],
+		EventID:                      args["event_id"],
 	}
 
 	if partition < 0 {
@@ -348,6 +386,18 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		if clientCtx != nil && clientCtx.consumerMetadataFence != nil {
 			if err := clientCtx.consumerMetadataFence(); err != nil {
 				return fmt.Sprintf("ERROR: coordinator_not_available reason=%q", err)
+			}
+		}
+		if tagged {
+			existing, response := resolvePublishEvent(requestCtx, p, msg, eventCheck)
+			if response != "" {
+				return response
+			}
+			if existing != nil {
+				ackResp.LastOffset = existing.Offset
+				ackResp.Status = "OK"
+				ackResp.ProducerID = producerID
+				goto Respond
 			}
 		}
 		if ch.replication == nil {
@@ -490,6 +540,24 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 		}
 		if ackSelection.Mode == ackpolicy.All && t.PolicySnapshot().EffectiveMinInSyncReplicas(ch.Config.MinInSyncReplicas) > 1 {
 			return "ERROR: insufficient_in_sync_replicas current=1"
+		}
+		if tagged {
+			writeLock := ch.partitionWriteLock(topicName, partition)
+			if err := writeLock.LockContext(requestCtx); err != nil {
+				return requestTimeoutOutcome(requestCtx, "not_accepted")
+			}
+			defer writeLock.Unlock()
+			p.FlushOnAck()
+			existing, response := resolvePublishEvent(requestCtx, p, msg, eventCheck)
+			if response != "" {
+				return response
+			}
+			if existing != nil {
+				ackResp.LastOffset = existing.Offset
+				ackResp.Status = "OK"
+				ackResp.ProducerID = producerID
+				goto Respond
+			}
 		}
 		standaloneMessages := []types.Message{*msg}
 		markLeaderOffsetsUnassigned(standaloneMessages)
@@ -739,6 +807,12 @@ func (ch *CommandHandler) HandleBatchMessage(data []byte, conn net.Conn, ctx ...
 		}
 		metrics.PublishAcknowledgements.WithLabelValues(string(ackSelection.Mode), result).Inc()
 	}()
+
+	for _, msg := range batch.Messages {
+		if msg.EventID != "" {
+			return "ERROR: event_id_requires_single_publish", nil
+		}
+	}
 
 	var respAck types.AckResponse
 	var lastMsg *types.Message

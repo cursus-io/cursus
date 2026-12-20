@@ -505,18 +505,16 @@ func (p *Partition) updateProducerState(msg *types.Message, offset uint64) {
 }
 
 func (p *Partition) updateProducerStateWithMode(msg *types.Message, force bool, offset uint64) {
-	if (!p.isIdempotent && !force) || msg.ProducerID == "" {
+	if (!p.isIdempotent && !force) || msg.ProducerID == "" || msg.SeqNum == 0 {
 		return
 	}
-	if msg.SeqNum > 0 {
-		if val, ok := p.producerState.Load(msg.ProducerID); ok {
-			entry := val.(*producerEntry)
-			if msg.Epoch == entry.lastEpoch && msg.SeqNum > entry.lastSeq+1 {
-				gap := msg.SeqNum - entry.lastSeq - 1
-				metrics.SeqNumGapTotal.WithLabelValues(p.topic, fmt.Sprintf("%d", p.id), msg.ProducerID).Add(float64(gap))
-				util.Warn("Partition %d: seqNum gap detected for producer %s: expected %d, got %d (gap=%d)",
-					p.id, msg.ProducerID, entry.lastSeq+1, msg.SeqNum, gap)
-			}
+	if val, ok := p.producerState.Load(msg.ProducerID); ok {
+		entry := val.(*producerEntry)
+		if msg.Epoch == entry.lastEpoch && msg.SeqNum > entry.lastSeq+1 {
+			gap := msg.SeqNum - entry.lastSeq - 1
+			metrics.SeqNumGapTotal.WithLabelValues(p.topic, fmt.Sprintf("%d", p.id), msg.ProducerID).Add(float64(gap))
+			util.Warn("Partition %d: seqNum gap detected for producer %s: expected %d, got %d (gap=%d)",
+				p.id, msg.ProducerID, entry.lastSeq+1, msg.SeqNum, gap)
 		}
 	}
 	p.producerState.Store(msg.ProducerID, &producerEntry{
@@ -524,11 +522,9 @@ func (p *Partition) updateProducerStateWithMode(msg *types.Message, force bool, 
 		lastSeq:   msg.SeqNum,
 		lastSeen:  time.Now(),
 	})
-	if msg.SeqNum > 0 {
-		p.producerStateMu.Lock()
-		p.producerStateIndex[msg.ProducerID] = producerStateCheckpointEntry{Epoch: msg.Epoch, Seq: msg.SeqNum, Offset: offset}
-		p.producerStateMu.Unlock()
-	}
+	p.producerStateMu.Lock()
+	p.producerStateIndex[msg.ProducerID] = producerStateCheckpointEntry{Epoch: msg.Epoch, Seq: msg.SeqNum, Offset: offset}
+	p.producerStateMu.Unlock()
 	p.signalProducerStateCheckpoint()
 }
 

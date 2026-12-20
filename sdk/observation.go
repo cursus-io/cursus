@@ -73,6 +73,7 @@ type GroupOffset struct {
 // observation APIs.
 type AdminMessage struct {
 	Offset           uint64
+	EventID          string
 	Key              string
 	Payload          string
 	Metadata         string
@@ -532,7 +533,7 @@ func withObservationConnection[T any](ctx context.Context, client *AdminClient, 
 func adminMessages(messages []Message) []AdminMessage {
 	result := make([]AdminMessage, 0, len(messages))
 	for _, message := range messages {
-		result = append(result, AdminMessage{Offset: message.Offset, Key: message.Key, Payload: message.Payload, Metadata: message.Metadata, EventType: message.EventType, SchemaVersion: message.SchemaVersion, AggregateVersion: message.AggregateVersion})
+		result = append(result, AdminMessage{Offset: message.Offset, EventID: message.EventID, Key: message.Key, Payload: message.Payload, Metadata: message.Metadata, EventType: message.EventType, SchemaVersion: message.SchemaVersion, AggregateVersion: message.AggregateVersion})
 	}
 	return result
 }
