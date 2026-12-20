@@ -170,6 +170,11 @@ func (t *MetadataBootstrapSourceTicket) ExportContext(ctx context.Context) (*dis
 	if t == nil || t.owner == nil || ctx == nil {
 		return nil, fmt.Errorf("invalid metadata bootstrap ticket or context")
 	}
+	if t.request.RecoveryAuthority != "" {
+		if err := disk.ValidateConsumerHistoryEvidence(ctx, t.generation); err != nil {
+			return nil, metadataBootstrapStorageError(err)
+		}
+	}
 	export, err := t.partition.ExportMetadataBootstrapContext(ctx, t.generation, t.anchor, t.start, t.request.FixedEnd, t.request.diskFence())
 	return export, metadataBootstrapStorageError(err)
 }

@@ -3,7 +3,9 @@ package fsm
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/metrics"
@@ -115,14 +117,66 @@ func (f *BrokerFSM) consumerEmptyISRActivationCoverageLocked() bool {
 	return true
 }
 
+func (f *BrokerFSM) ConsumerEmptyISRActivationNeeded() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.consumerEmptyISRActivated || !f.consumerHistoryActivated || !f.consumerEmptyISRActivationCoverageLocked() {
+		return false
+	}
+	for p := 0; p < f.topicState[consumerOffsets].Partitions; p++ {
+		if meta := f.partitionMetadata[fmt.Sprintf("%s-%d", consumerOffsets, p)]; meta != nil && len(meta.ISR) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *BrokerFSM) ConsumerEmptyISREnabled() bool {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	return f.consumerEmptyISRActivated
 }
 
+// ConsumerEmptyISRActivation carries the process attestations needed to
+// determine one recovery minimum on every voter, including voters restored
+// from a pre-activation snapshot which omitted the new registration field.
+type ConsumerEmptyISRActivation struct {
+	Voters        []string                                `json:"voters"`
+	Registrations map[string]ConsumerRecoveryRegistration `json:"registrations"`
+}
+
+type ConsumerRecoveryRegistration struct {
+	IncarnationID    string    `json:"incarnation_id"`
+	IncarnationEpoch uint64    `json:"incarnation_epoch"`
+	DefaultMinISR    int       `json:"default_min_isr"`
+	RegistrationTime time.Time `json:"registration_time"`
+}
+
+// BuildConsumerEmptyISRActivation is called by the Raft leader under its
+// membership gate, after reading the current voter configuration.
+func (f *BrokerFSM) BuildConsumerEmptyISRActivation(voters []string) (ConsumerEmptyISRActivation, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	command := ConsumerEmptyISRActivation{Voters: slices.Clone(voters), Registrations: make(map[string]ConsumerRecoveryRegistration)}
+	for id, broker := range f.brokers {
+		if broker != nil && broker.Status == "inactive" && !slices.Contains(voters, id) {
+			continue
+		}
+		if !consumerEmptyISRCapable(broker) || broker.ConsumerRecoveryDefaultMinISR < 1 {
+			return ConsumerEmptyISRActivation{}, fmt.Errorf("consumer empty ISR recovery minimum unavailable on broker %s", id)
+		}
+		command.Registrations[id] = ConsumerRecoveryRegistration{IncarnationID: broker.IncarnationID, IncarnationEpoch: broker.IncarnationEpoch, DefaultMinISR: broker.ConsumerRecoveryDefaultMinISR, RegistrationTime: broker.LastSeen}
+	}
+	for _, id := range voters {
+		if _, ok := command.Registrations[id]; !ok {
+			return ConsumerEmptyISRActivation{}, fmt.Errorf("consumer empty ISR recovery registration unavailable on voter %s", id)
+		}
+	}
+	return command, nil
+}
+
 func (f *BrokerFSM) applyConsumerEmptyISRActivation(data string) interface{} {
-	var command ConsumerHistoryActivation
+	var command ConsumerEmptyISRActivation
 	if err := decodeStrictJSON([]byte(data), &command); err != nil {
 		return err
 	}
@@ -162,6 +216,27 @@ func (f *BrokerFSM) applyConsumerEmptyISRActivation(data string) interface{} {
 		}
 		seen[id] = true
 	}
+	minimum := 0
+	for id, broker := range f.brokers {
+		if broker != nil && broker.Status == "inactive" && !seen[id] {
+			continue
+		}
+		report, ok := command.Registrations[id]
+		if !ok || broker == nil || report.IncarnationID != broker.IncarnationID ||
+			report.IncarnationEpoch != broker.IncarnationEpoch || !report.RegistrationTime.Equal(broker.LastSeen) || report.DefaultMinISR < 1 {
+			return fmt.Errorf("stale or missing consumer recovery minimum for broker %s", id)
+		}
+		minimum = max(minimum, report.DefaultMinISR)
+	}
+	if minimum < 1 {
+		return fmt.Errorf("consumer recovery minimum unavailable")
+	}
+	for id, report := range command.Registrations {
+		if broker := f.brokers[id]; broker != nil && report.IncarnationID == broker.IncarnationID && report.IncarnationEpoch == broker.IncarnationEpoch && report.RegistrationTime.Equal(broker.LastSeen) {
+			broker.ConsumerRecoveryDefaultMinISR = report.DefaultMinISR
+		}
+	}
+	f.consumerEmptyISRMinISR = minimum
 	f.consumerEmptyISRActivated = true
 	metrics.ConsumerEmptyISRActivated.Set(1)
 	return nil

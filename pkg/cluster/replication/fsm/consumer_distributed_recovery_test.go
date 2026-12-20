@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,7 +32,7 @@ func distributedConsumerFixture(t *testing.T) (*BrokerFSM, []ISRCatchupProof) {
 	second.CommittedHWM = 7
 	f.partitionMetadata[consumerOffsets+"-1"] = &second
 	for _, id := range second.Replicas {
-		f.brokers[id] = &BrokerInfo{ID: id, Status: "active", RecoveryProtocol: RecoveryProtocolVersionCurrent, IncarnationID: id + "-process", IncarnationEpoch: 1}
+		f.brokers[id] = &BrokerInfo{ID: id, Status: "active", RecoveryProtocol: RecoveryProtocolVersionCurrent, ConsumerRecoveryDefaultMinISR: 2, IncarnationID: id + "-process", IncarnationEpoch: 1}
 	}
 	for _, broker := range f.brokers {
 		broker.Addr, broker.LifecycleProtocol = broker.ID+":9001", BrokerProtocolVersionCurrent
@@ -277,7 +279,7 @@ func TestConsumerDistributedLocalWitnessDoesNotNeedNonReplicaHistory(t *testing.
 	fixture := consumerEmptyISRReplicaAt(t, t.TempDir(), 0, []uint64{0, 0, 45, 155}, 0, consumerEmptyISRHealthy, []bool{true, false, true, false})
 	f := fixture.state
 	for _, id := range []string{"node-4", "node-5", "node-6"} {
-		f.brokers[id] = &BrokerInfo{ID: id, Status: "active", RecoveryProtocol: RecoveryProtocolVersionCurrent, IncarnationID: id + "-process", IncarnationEpoch: 1}
+		f.brokers[id] = &BrokerInfo{ID: id, Status: "active", RecoveryProtocol: RecoveryProtocolVersionCurrent, ConsumerRecoveryDefaultMinISR: 2, IncarnationID: id + "-process", IncarnationEpoch: 1}
 	}
 	for _, partition := range []int{1, 3} {
 		meta := f.partitionMetadata[consumerOffsets+"-"+strconv.Itoa(partition)]
@@ -296,4 +298,148 @@ func TestConsumerDistributedLocalWitnessDoesNotNeedNonReplicaHistory(t *testing.
 	f.brokers["node-1"].IncarnationEpoch++
 	require.False(t, f.ConsumerEmptyISRProofStillLocal(proofs[0]))
 	f.consumerPartitionWitnesses[2].pin.Release()
+}
+
+func TestConsumerRecoveryMinimumIsReplicatedAndRestorable(t *testing.T) {
+	leader, local := distributedConsumerFixture(t)
+	follower, _ := distributedConsumerFixture(t)
+	for _, state := range []*BrokerFSM{leader, follower} {
+		state.consumerEmptyISRActivated = false
+		state.consumerEmptyISRMinISR = 0
+		state.topicState[consumerOffsets].Policy.MinInSyncReplicas = nil
+	}
+	leader.SetDefaultMinISR(2)
+	follower.SetDefaultMinISR(1)
+	leader.brokers["node-6"].ConsumerRecoveryDefaultMinISR = 3
+	// A prior-format snapshot deliberately omits future capability reports.
+	preActivation, err := leader.Snapshot()
+	require.NoError(t, err)
+	defer preActivation.Release()
+	var legacy bytes.Buffer
+	require.NoError(t, preActivation.Persist(&MockSnapshotSink{Writer: &legacy}))
+	require.NotContains(t, legacy.String(), "consumer_recovery_default_min_isr")
+	require.NotContains(t, legacy.String(), "consumerEmptyISRMinISR")
+	require.NoError(t, follower.Restore(io.NopCloser(bytes.NewReader(legacy.Bytes()))))
+	for _, broker := range follower.brokers {
+		require.Zero(t, broker.ConsumerRecoveryDefaultMinISR)
+	}
+	voters := []string{"node-1", "node-2", "node-3", "node-4", "node-5", "node-6"}
+	activation, err := leader.BuildConsumerEmptyISRActivation(voters)
+	require.NoError(t, err)
+	data, err := json.Marshal(activation)
+	require.NoError(t, err)
+	log := &raft.Log{Index: 2, Data: append([]byte("CONSUMER_EMPTY_ISR_ACTIVATE:"), data...)}
+	require.Nil(t, leader.Apply(log))
+	require.Nil(t, follower.Apply(log))
+	require.Equal(t, 3, leader.consumerEmptyISRMinISR)
+	require.Equal(t, 3, follower.consumerEmptyISRMinISR)
+	authority, _, err := leader.consumerEmptyISRAuthorityLocked()
+	require.NoError(t, err)
+	for i := range local {
+		local[i].ConsumerHistory.AuthorityDigest = authority
+	}
+	_, ready, err := leader.BuildConsumerPartitionCertificate([]ISRCatchupProof{local[0], local[1], local[3], local[4]})
+	require.NoError(t, err)
+	require.False(t, ready)
+	certificate, ready, err := leader.BuildConsumerPartitionCertificate(local)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Nil(t, applyDistributedCertificate(t, leader, certificate))
+	require.Nil(t, applyDistributedCertificate(t, follower, certificate))
+	snapshot, err := leader.Snapshot()
+	require.NoError(t, err)
+	defer snapshot.Release()
+	var encoded bytes.Buffer
+	require.NoError(t, snapshot.Persist(&MockSnapshotSink{Writer: &encoded}))
+	restored := NewBrokerFSM(nil, nil)
+	restored.SetDefaultMinISR(4)
+	require.NoError(t, restored.Restore(io.NopCloser(bytes.NewReader(encoded.Bytes()))))
+	require.Equal(t, 3, restored.consumerEmptyISRMinISR)
+	require.True(t, restored.ConsumerPartitionCertificateCurrent())
+	proofs := distributedReplayProofs(t, certificate, local)
+	batch, ready, err := leader.BuildConsumerDistributedRecovery(proofs)
+	require.NoError(t, err)
+	require.True(t, ready)
+	for _, state := range []*BrokerFSM{leader, follower, restored} {
+		require.Nil(t, applyDistributedBatch(t, state, batch))
+		require.Len(t, state.GetPartitionMetadata(consumerOffsets+"-0").ISR, 3)
+		require.Len(t, state.GetPartitionMetadata(consumerOffsets+"-1").ISR, 3)
+	}
+}
+
+func TestConsumerRecoveryMinimumIncreaseInvalidatesCertificate(t *testing.T) {
+	state, local := distributedConsumerFixture(t)
+	certificate, ready, err := state.BuildConsumerPartitionCertificate(local)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Nil(t, applyDistributedCertificate(t, state, certificate))
+	broker := *state.brokers["node-1"]
+	broker.IncarnationID = "new-process"
+	broker.ConsumerRecoveryDefaultMinISR = 3
+	data, err := json.Marshal(broker)
+	require.NoError(t, err)
+	require.Nil(t, state.Apply(&raft.Log{Index: 3, Data: append([]byte("REGISTER:"), data...)}))
+	require.Equal(t, 3, state.consumerEmptyISRMinISR)
+	require.False(t, state.ConsumerPartitionCertificateCurrent())
+	broker.IncarnationID = "another-process"
+	broker.ConsumerRecoveryDefaultMinISR = 1
+	data, err = json.Marshal(broker)
+	require.NoError(t, err)
+	require.Nil(t, state.Apply(&raft.Log{Index: 4, Data: append([]byte("REGISTER:"), data...)}))
+	require.Equal(t, 3, state.consumerEmptyISRMinISR)
+}
+
+func TestConsumerDistributedWarmWitnessRejectsMissingEvidence(t *testing.T) {
+	directory := t.TempDir()
+	fixture := consumerEmptyISRReplicaAt(t, directory, 0, []uint64{0, 0, 45, 155}, 0, consumerEmptyISRHealthy, []bool{true, false, true, false})
+	state := fixture.state
+	for _, id := range []string{"node-4", "node-5", "node-6"} {
+		state.brokers[id] = &BrokerInfo{ID: id, Status: "active", RecoveryProtocol: RecoveryProtocolVersionCurrent, ConsumerRecoveryDefaultMinISR: 2, IncarnationID: id + "-process", IncarnationEpoch: 1}
+	}
+	for _, partition := range []int{1, 3} {
+		meta := state.partitionMetadata[consumerOffsets+"-"+strconv.Itoa(partition)]
+		meta.Replicas, meta.Leader = []string{"node-4", "node-5", "node-6"}, "node-6"
+		if len(meta.ISR) != 0 {
+			meta.ISR = meta.Replicas
+		}
+	}
+	proofs, err := state.BuildConsumerPartitionWitnesses(t.Context(), "node-1")
+	require.NoError(t, err)
+	require.Len(t, proofs, 1)
+	require.True(t, state.ConsumerEmptyISRProofStillLocal(proofs[0]))
+	defer state.consumerPartitionWitnesses[2].pin.Release()
+	var files []string
+	require.NoError(t, filepath.WalkDir(directory, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && strings.HasSuffix(path, ".history") {
+			files = append(files, path)
+		}
+		return nil
+	}))
+	require.NotEmpty(t, files)
+	require.NoError(t, os.Remove(files[0]))
+	next, err := state.BuildConsumerPartitionWitnesses(t.Context(), "node-1")
+	require.ErrorIs(t, err, disk.ErrConsumerHistoryProofUnavailable)
+	require.Empty(t, next)
+	require.False(t, state.ConsumerEmptyISRProofStillLocalFast(proofs[0]))
+}
+
+func TestConsumerRecoveryActivationRejectsChangedRegistration(t *testing.T) {
+	state, _ := distributedConsumerFixture(t)
+	state.consumerEmptyISRActivated = false
+	state.consumerEmptyISRMinISR = 0
+	activation, err := state.BuildConsumerEmptyISRActivation([]string{"node-1", "node-2", "node-3", "node-4", "node-5", "node-6"})
+	require.NoError(t, err)
+	broker := *state.brokers["node-1"]
+	broker.LastSeen = time.Now()
+	broker.ConsumerRecoveryDefaultMinISR = 3
+	data, err := json.Marshal(broker)
+	require.NoError(t, err)
+	require.Nil(t, state.Apply(&raft.Log{Index: 2, Data: append([]byte("REGISTER:"), data...)}))
+	data, err = json.Marshal(activation)
+	require.NoError(t, err)
+	require.ErrorContains(t, state.Apply(&raft.Log{Index: 3, Data: append([]byte("CONSUMER_EMPTY_ISR_ACTIVATE:"), data...)}).(error), "stale or missing")
+	require.False(t, state.ConsumerEmptyISREnabled())
 }

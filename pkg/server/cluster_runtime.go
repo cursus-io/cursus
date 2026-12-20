@@ -57,6 +57,7 @@ func localRegistrationCurrent(sd clusterController.ServiceDiscovery, state *fsm.
 		actual.Addr == wanted.Addr && actual.ClientAddr == wanted.ClientAddr &&
 		actual.FailureDomain == wanted.FailureDomain &&
 		actual.RecoveryProtocol == wanted.RecoveryProtocol && actual.LifecycleProtocol == wanted.LifecycleProtocol &&
+		actual.ConsumerRecoveryDefaultMinISR == wanted.ConsumerRecoveryDefaultMinISR &&
 		actual.ConsumerRoutingReady == wanted.ConsumerRoutingReady &&
 		actual.PartitionCommitEvidence == wanted.PartitionCommitEvidence &&
 		actual.PartitionLocalCommit == wanted.PartitionLocalCommit &&
@@ -70,6 +71,7 @@ func runLocalRegistration(ctx context.Context, sd clusterController.ServiceDisco
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	nextDomainRefresh := time.Now().Add(legacyFailureDomainRefreshInterval)
+	nextConsumerRecoveryRefresh := time.Now().Add(5 * time.Second)
 	var failures registrationFailureLog
 	for {
 		if ctx.Err() != nil {
@@ -79,6 +81,12 @@ func runLocalRegistration(ctx context.Context, sd clusterController.ServiceDisco
 		state := cc.RaftManager.GetFSM()
 		if localRegistrationCurrent(sd, state) {
 			failures.recovered(now)
+			if cfg.ConsumerEmptyISRRecoveryEnabled && state.ConsumerEmptyISRActivationNeeded() && !now.Before(nextConsumerRecoveryRefresh) {
+				nextConsumerRecoveryRefresh = now.Add(5 * time.Second)
+				if err := registerLocalProcess(ctx, sd, cc, cfg); err != nil && ctx.Err() == nil {
+					failures.failed(time.Now(), err)
+				}
+			}
 			if cfg.BrokerFailureDomain != "" && !state.FailureDomainPlacementEnabled() && !now.Before(nextDomainRefresh) {
 				nextDomainRefresh = now.Add(legacyFailureDomainRefreshInterval)
 				if err := refreshLocalFailureDomain(ctx, sd, cc, cfg); err != nil && ctx.Err() == nil {

@@ -145,6 +145,11 @@ func (i *ISRManager) runProofWorker() {
 	delay := time.Second
 	for i.ctx.Err() == nil {
 		if i.fsm != nil {
+			// Never retransmit a proof while its next potentially slow
+			// evidence validation is in progress.
+			i.proofMu.Lock()
+			i.localProofs = nil
+			i.proofMu.Unlock()
 			empty, err := i.fsm.BuildEmptyISRRecoveryProofsContext(i.ctx, i.brokerID)
 			readmission, readmissionErr := i.fsm.BuildConsumerCertifiedReadmissionProofsContext(i.ctx, i.brokerID)
 			empty = append(empty, readmission...)
@@ -319,7 +324,7 @@ func (i *ISRManager) BuildCatchupProofs() []fsm.ISRCatchupProof {
 	i.proofMu.Unlock()
 	valid := proofs[:0]
 	for _, proof := range proofs {
-		if proof.ConsumerHistory == nil || i.fsm != nil && i.fsm.ConsumerEmptyISRProofStillLocal(proof) {
+		if proof.ConsumerHistory == nil || i.fsm != nil && i.fsm.ConsumerEmptyISRProofStillLocalFast(proof) {
 			valid = append(valid, proof)
 		}
 	}

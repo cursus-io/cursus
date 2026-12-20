@@ -724,15 +724,19 @@ func (rm *RaftReplicationManager) applyConsumerEmptyISRActivation(ctx context.Co
 	if err := configuration.Error(); err != nil {
 		return err
 	}
-	command := fsm.ConsumerHistoryActivation{}
+	var voters []string
 	for _, server := range configuration.Configuration().Servers {
 		broker := rm.fsm.GetBroker(string(server.ID))
 		if broker == nil || broker.RecoveryProtocol < fsm.ConsumerEmptyISRRecoveryProtocolVersion || broker.IncarnationID == "" || broker.IncarnationEpoch == 0 {
 			return fmt.Errorf("consumer empty ISR activation requires current capability for Raft member %s", server.ID)
 		}
-		command.Voters = append(command.Voters, string(server.ID))
+		voters = append(voters, string(server.ID))
 	}
-	sort.Strings(command.Voters)
+	sort.Strings(voters)
+	command, err := rm.fsm.BuildConsumerEmptyISRActivation(voters)
+	if err != nil {
+		return err
+	}
 	payload, err := json.Marshal(command)
 	if err != nil {
 		return err

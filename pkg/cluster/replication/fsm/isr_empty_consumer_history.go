@@ -61,7 +61,8 @@ func (f *BrokerFSM) consumerEmptyISRAuthorityLocked() (string, []PartitionMetada
 			Definition *topic.Definition
 			Metadata   []PartitionMetadata
 			Revision   uint64
-		}{def, metadata, f.consumerEmptyISRRevision})
+			MinISR     int
+		}{def, metadata, f.consumerEmptyISRRevision, f.consumerEmptyISRMinISR})
 		return digest, metadata, err
 	}
 	type process struct {
@@ -82,7 +83,8 @@ func (f *BrokerFSM) consumerEmptyISRAuthorityLocked() (string, []PartitionMetada
 		Metadata   []PartitionMetadata
 		Revision   uint64
 		Processes  map[string]process
-	}{def, metadata, f.consumerEmptyISRRevision, processes})
+		MinISR     int
+	}{def, metadata, f.consumerEmptyISRRevision, processes, f.consumerEmptyISRMinISR})
 	return digest, metadata, err
 }
 
@@ -338,15 +340,16 @@ func (r *consumerEmptyISRReplayReader) validatePartition(p int, old consumerEmpt
 }
 
 type consumerEmptyISRReplayResult struct {
-	proof       ConsumerEmptyISRProof
-	history     []string
-	retained    map[int]disk.RetainedPrefix
-	reader      *consumerEmptyISRReplayReader
-	work        *coordinator.ConsumerHistoryWork
-	pin         *disk.ContentGenerationPin
-	distributed bool
-	txn         *transaction.Manager
-	decision    uint64
+	proof           ConsumerEmptyISRProof
+	history         []string
+	retained        map[int]disk.RetainedPrefix
+	reader          *consumerEmptyISRReplayReader
+	work            *coordinator.ConsumerHistoryWork
+	pin             *disk.ContentGenerationPin
+	distributed     bool
+	evidenceInvalid bool
+	txn             *transaction.Manager
+	decision        uint64
 }
 
 // A published proof may have reached the Raft leader. Revalidation can renew
@@ -577,10 +580,74 @@ func (f *BrokerFSM) checkConsumerEmptyISRReplay(ctx context.Context, result *con
 	return ctx.Err()
 }
 
-// ConsumerEmptyISRProofStillLocal checks the cached prefix generation again
+// validateConsumerReplayEvidence runs outside the FSM transition and heartbeat
+// gates. The proof scan lock protects the immutable replay inputs and any
+// failed evidence check remains visible to the publication fence.
+func (f *BrokerFSM) validateConsumerReplayEvidence(ctx context.Context, result *consumerEmptyISRReplayResult) error {
+	for _, input := range result.reader.partitions {
+		if input.partition == nil {
+			continue
+		}
+		if err := disk.ValidateConsumerHistoryEvidence(ctx, input.generation); err != nil {
+			result.evidenceInvalid = true
+			return err
+		}
+	}
+	result.evidenceInvalid = false
+	return nil
+}
+
+// revalidateCachedConsumerReplay refreshes the complete evidence vector once
+// per proof-building turn, even when the strict replay itself is reusable.
+func (f *BrokerFSM) revalidateCachedConsumerReplay(ctx context.Context) error {
+	if !f.consumerEmptyISRScanMu.TryLock() {
+		return disk.ErrContentPublicationBusy
+	}
+	defer f.consumerEmptyISRScanMu.Unlock()
+	if result := f.consumerEmptyISRReplay; result != nil {
+		err := f.validateConsumerReplayEvidence(ctx, result)
+		if errors.Is(err, disk.ErrStaleContentGeneration) && result.pin == nil {
+			// A managed mutation before publication may legitimately replace
+			// the local prefix. Its old witness may no longer be reused.
+			f.consumerEmptyISRReplay = nil
+			f.consumerEmptyISRCache = nil
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// ConsumerEmptyISRProofStillLocal is the synchronous checked publication
+// entry point for callers outside the heartbeat. The heartbeat uses the
+// fast fence on a proof freshly checked by its dedicated worker.
+func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool {
+	if proof.ConsumerHistory == nil {
+		return true
+	}
+	if proof.ConsumerHistory.PartitionOnly {
+		if !f.consumerPartitionWitnessMu.TryLock() {
+			return false
+		}
+		local := f.consumerPartitionWitnesses[proof.Partition]
+		if local == nil || disk.ValidateConsumerHistoryEvidence(context.Background(), local.input.generation) != nil {
+			if local != nil {
+				local.revoked = true
+			}
+			f.consumerPartitionWitnessMu.Unlock()
+			return false
+		}
+		f.consumerPartitionWitnessMu.Unlock()
+	} else if err := f.revalidateCachedConsumerReplay(context.Background()); err != nil {
+		return false
+	}
+	return f.ConsumerEmptyISRProofStillLocalFast(proof)
+}
+
+// ConsumerEmptyISRProofStillLocalFast checks the cached prefix generation again
 // immediately before queuing the heartbeat. Lock contention drops the proof;
 // the heartbeat must never wait for recovery I/O.
-func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool {
+func (f *BrokerFSM) ConsumerEmptyISRProofStillLocalFast(proof ISRCatchupProof) bool {
 	if proof.ConsumerHistory == nil {
 		return true
 	}
@@ -594,7 +661,7 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 	}
 	defer f.consumerEmptyISRScanMu.Unlock()
 	result := f.consumerEmptyISRReplay
-	if result == nil || result.proof != *proof.ConsumerHistory || !f.mu.TryRLock() {
+	if result == nil || result.evidenceInvalid || result.proof != *proof.ConsumerHistory || !f.mu.TryRLock() {
 		return false
 	}
 	defer f.mu.RUnlock()

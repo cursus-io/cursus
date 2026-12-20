@@ -46,6 +46,8 @@ func TestConsumerHistoryContinuityAcrossReopen(t *testing.T) {
 	require.Len(t, data, len(historyDigestMagic)+removed*historyDigestEntrySize+32)
 	data[len(historyDigestMagic)+8] ^= 1
 	require.NoError(t, os.WriteFile(path, data, 0o600))
+	_, _, err = handler.ConsumerHistoryPrefixDigest(ctx, 0, replay.end)
+	require.ErrorIs(t, err, ErrConsumerHistoryProofUnavailable, "a warm prefix must recheck omission evidence")
 	closeConsumerHistoryDisks(t, replay)
 	replay = openConsumerHistoryDisks(t, cfg, 100, false)
 	handler = replay.handlers[0]

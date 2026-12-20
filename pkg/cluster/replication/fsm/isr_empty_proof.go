@@ -95,7 +95,21 @@ func (f *BrokerFSM) buildCertifiedISRProofs(ctx context.Context, brokerID string
 		firstErr = partitionErr
 	}
 	proofs = append(proofs, partitionProofs...)
+	var evidenceErr error
 	for _, candidate := range candidates {
+		if candidate.consumerHistory {
+			evidenceErr = f.revalidateCachedConsumerReplay(ctx)
+			break
+		}
+	}
+	for _, candidate := range candidates {
+		if candidate.consumerHistory && evidenceErr != nil {
+			if firstErr == nil {
+				firstErr = evidenceErr
+			}
+			metrics.EmptyISRProofAttempts.WithLabelValues(EmptyISRProofErrorReason(evidenceErr)).Inc()
+			continue
+		}
 		started := time.Now()
 		proof, err := f.buildEmptyISRRecoveryProof(ctx, candidate)
 		metrics.EmptyISRProofDuration.Observe(time.Since(started).Seconds())

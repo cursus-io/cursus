@@ -39,7 +39,7 @@ func ActivateConsumerEmptyISRRecovery(rm RaftManager) error {
 	capable := make(map[string]bool, len(brokers))
 	for _, broker := range brokers {
 		if broker.RecoveryProtocol >= fsm.ConsumerEmptyISRRecoveryProtocolVersion &&
-			broker.IncarnationID != "" && broker.IncarnationEpoch != 0 {
+			broker.IncarnationID != "" && broker.IncarnationEpoch != 0 && broker.ConsumerRecoveryDefaultMinISR > 0 {
 			capable[broker.ID] = true
 		} else if broker.Status != "inactive" {
 			return nil
@@ -52,17 +52,21 @@ func ActivateConsumerEmptyISRRecovery(rm RaftManager) error {
 	if err := configuration.Error(); err != nil {
 		return err
 	}
-	command := fsm.ConsumerHistoryActivation{}
+	var voters []string
 	for _, server := range configuration.Configuration().Servers {
 		if !capable[string(server.ID)] {
 			return nil
 		}
-		command.Voters = append(command.Voters, string(server.ID))
+		voters = append(voters, string(server.ID))
 	}
-	if len(command.Voters) == 0 {
+	if len(voters) == 0 {
 		return nil
 	}
-	sort.Strings(command.Voters)
+	sort.Strings(voters)
+	command, err := state.BuildConsumerEmptyISRActivation(voters)
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(command)
 	if err != nil {
 		return err

@@ -280,7 +280,7 @@ func TestISRManagerCertifiedRetryChecksNonselectedConflict(t *testing.T) {
 	ids := []string{"node1", "node2", "node3"}
 	for _, id := range ids {
 		apply("REGISTER", fsm.BrokerInfo{ID: id, Status: "active", IncarnationID: id + "-process",
-			RecoveryProtocol: fsm.RecoveryProtocolVersionCurrent, LifecycleProtocol: fsm.BrokerProtocolVersionCurrent}, 1)
+			RecoveryProtocol: fsm.RecoveryProtocolVersionCurrent, LifecycleProtocol: fsm.BrokerProtocolVersionCurrent, ConsumerRecoveryDefaultMinISR: 2}, 1)
 	}
 	definition := topic.DefaultDefinition(config.ConsumerOffsetsTopicName, nil)
 	definition.Partitions, definition.ReplicationFactor = 1, 3
@@ -293,14 +293,17 @@ func TestISRManagerCertifiedRetryChecksNonselectedConflict(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, state.Apply(&raft.Log{Data: append([]byte("PARTITION:"+key+":"), payload...), Index: 3}))
 	apply("CONSUMER_HISTORY_ACTIVATE", fsm.ConsumerHistoryActivation{Voters: ids}, 4)
-	apply("CONSUMER_EMPTY_ISR_ACTIVATE", fsm.ConsumerHistoryActivation{Voters: ids}, 5)
+	activation, err := state.BuildConsumerEmptyISRActivation(ids)
+	require.NoError(t, err)
+	apply("CONSUMER_EMPTY_ISR_ACTIVATE", activation, 5)
 	definition, _ = state.GetTopicDefinition(config.ConsumerOffsetsTopicName)
 	meta = state.GetPartitionMetadata(key)
 	authorityBytes, err := json.Marshal(struct {
 		Definition *topic.Definition
 		Metadata   []fsm.PartitionMetadata
 		Revision   uint64
-	}{&definition, []fsm.PartitionMetadata{*meta}, 5})
+		MinISR     int
+	}{&definition, []fsm.PartitionMetadata{*meta}, 5, 2})
 	require.NoError(t, err)
 	checksum := sha256.Sum256(authorityBytes)
 	authority := hex.EncodeToString(checksum[:])

@@ -49,6 +49,10 @@ func consumerEmptyISRQuorumFixture(t *testing.T) (*BrokerFSM, []ISRCatchupProof)
 	f.partitionMetadata[definition.Name+"-0"] = f.partitionMetadata["orders-0"]
 	delete(f.partitionMetadata, "orders-0")
 	f.consumerEmptyISRActivated = true
+	f.consumerEmptyISRMinISR = 2
+	for _, broker := range f.brokers {
+		broker.ConsumerRecoveryDefaultMinISR = 2
+	}
 	authority, _, err := f.consumerEmptyISRAuthorityLocked()
 	require.NoError(t, err)
 	var proofs []ISRCatchupProof
@@ -361,6 +365,10 @@ func consumerEmptyISRReplicaAt(t *testing.T, directory string, index int, ends [
 	state := newEmptyISRRecoveryFSM(t, 0)
 	state.tm, state.cd = tm, cd
 	state.consumerHistoryActivated, state.consumerEmptyISRActivated = true, true
+	state.consumerEmptyISRMinISR = 2
+	for _, broker := range state.brokers {
+		broker.ConsumerRecoveryDefaultMinISR = 2
+	}
 	for id, broker := range state.brokers {
 		broker.Addr = id + ":9001"
 		broker.LifecycleProtocol = BrokerProtocolVersionCurrent
@@ -1127,6 +1135,15 @@ func TestConsumerEmptyISRReplayPacingLargeByteCount(t *testing.T) {
 	require.Equal(t, 1500*time.Millisecond, replayWorkDuration(6000, 4000))
 }
 
+func consumerRecoveryActivationLog(t *testing.T, state *BrokerFSM) []byte {
+	t.Helper()
+	command, err := state.BuildConsumerEmptyISRActivation([]string{"node-1", "node-2", "node-3"})
+	require.NoError(t, err)
+	data, err := json.Marshal(command)
+	require.NoError(t, err)
+	return append([]byte("CONSUMER_EMPTY_ISR_ACTIVATE:"), data...)
+}
+
 func TestConsumerEmptyISRActivationAllowsDistinctAssignments(t *testing.T) {
 	f, _ := consumerEmptyISRQuorumFixture(t)
 	f.consumerEmptyISRActivated = false
@@ -1138,7 +1155,7 @@ func TestConsumerEmptyISRActivationAllowsDistinctAssignments(t *testing.T) {
 	second.Replicas = []string{"node-1", "node-2"}
 	f.partitionMetadata[definition.Name+"-1"] = &second
 	require.True(t, f.ConsumerEmptyISRActivationCoverage())
-	activation := []byte("CONSUMER_EMPTY_ISR_ACTIVATE:{\"voters\":[\"node-1\",\"node-2\",\"node-3\"]}")
+	activation := consumerRecoveryActivationLog(t, f)
 	require.Nil(t, f.Apply(&raft.Log{Data: activation, Index: 1}))
 	require.True(t, f.ConsumerEmptyISREnabled())
 }
@@ -1152,8 +1169,8 @@ func TestConsumerEmptyISRActivationRejectsMixedAndSurvivesRestart(t *testing.T) 
 		broker.LifecycleProtocol = BrokerProtocolVersionCurrent
 		broker.Addr = broker.ID + ":9001"
 	}
+	activation := consumerRecoveryActivationLog(t, f)
 	f.brokers["node-3"].RecoveryProtocol = EmptyISRRecoveryProtocolVersion
-	activation := []byte(`CONSUMER_EMPTY_ISR_ACTIVATE:{"voters":["node-1","node-2","node-3"]}`)
 	require.Error(t, f.Apply(&raft.Log{Data: activation, Index: 1}).(error))
 	require.False(t, f.ConsumerEmptyISREnabled())
 	f.brokers["node-3"].RecoveryProtocol = ConsumerEmptyISRRecoveryProtocolVersion
@@ -1361,5 +1378,54 @@ func consumerEmptyISRReplicaReadmission(t *testing.T, states []*BrokerFSM, parti
 		require.True(t, ok)
 		t.Logf("partition=%d verified catch-up attempts=%d logical_transfer_bytes=%d", partition, attempts+1, transferredBytes)
 		return proof
+	}
+}
+
+func TestConsumerEmptyISRRejectsDamagedWarmEvidence(t *testing.T) {
+	for _, fault := range []string{"missing", "corrupt", "rehashed"} {
+		t.Run(fault, func(t *testing.T) {
+			directory := t.TempDir()
+			fixture := consumerEmptyISRReplicaAt(t, directory, 0, []uint64{0, 0, 45, 155}, 0, consumerEmptyISRHealthy, nil)
+			state := fixture.state
+			first, err := state.BuildEmptyISRRecoveryProofsContext(t.Context(), "node-1")
+			require.NoError(t, err)
+			require.NotEmpty(t, first)
+			require.True(t, state.ConsumerEmptyISRProofStillLocal(first[0]))
+			var files []string
+			require.NoError(t, filepath.WalkDir(directory, func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if !entry.IsDir() && strings.HasSuffix(path, ".history") {
+					files = append(files, path)
+				}
+				return nil
+			}))
+			require.NotEmpty(t, files)
+			if fault == "missing" {
+				require.NoError(t, os.Remove(files[0]))
+			} else {
+				data, err := os.ReadFile(files[0])
+				require.NoError(t, err)
+				if fault == "rehashed" {
+					body := data[:len(data)-sha256.Size]
+					body[len(body)-1] ^= 1
+					sum := sha256.Sum256(body)
+					copy(data[len(body):], sum[:])
+				} else {
+					data[len(data)-1] ^= 1
+				}
+				require.NoError(t, os.WriteFile(files[0], data, 0o600))
+			}
+			if fault == "corrupt" {
+				require.False(t, state.ConsumerEmptyISRProofStillLocal(first[0]))
+			}
+			next, err := state.BuildEmptyISRRecoveryProofsContext(t.Context(), "node-1")
+			require.ErrorIs(t, err, disk.ErrConsumerHistoryProofUnavailable)
+			require.Empty(t, next)
+			require.False(t, state.ConsumerEmptyISRProofStillLocal(first[0]))
+			require.False(t, state.ConsumerEmptyISRProofStillLocalFast(first[0]))
+			require.Empty(t, state.GetPartitionMetadata(consumerOffsets+"-2").ISR)
+		})
 	}
 }

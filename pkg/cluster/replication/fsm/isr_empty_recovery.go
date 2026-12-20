@@ -32,10 +32,22 @@ func (f *BrokerFSM) SetDefaultMinISR(value int) {
 	f.mu.Unlock()
 }
 
+func (f *BrokerFSM) ConfiguredMinISR() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return max(1, f.defaultMinISR)
+}
+
 func (f *BrokerFSM) effectiveMinISRLocked(topicName string) (int, error) {
 	definition := f.topicState[topicName]
 	if definition == nil {
 		return 0, fmt.Errorf("topic definition %s not found", topicName)
+	}
+	if topicName == consumerOffsets && f.consumerEmptyISRActivated {
+		if f.consumerEmptyISRMinISR < 1 {
+			return 0, fmt.Errorf("certified consumer recovery minimum is unavailable")
+		}
+		return definition.Policy.EffectiveMinInSyncReplicas(f.consumerEmptyISRMinISR), nil
 	}
 	return definition.Policy.EffectiveMinInSyncReplicas(f.defaultMinISR), nil
 }

@@ -863,7 +863,7 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
-	if f.consumerEmptyISRActivated && (info.RecoveryProtocol < ConsumerEmptyISRRecoveryProtocolVersion || info.IncarnationID == "") {
+	if f.consumerEmptyISRActivated && (info.RecoveryProtocol < ConsumerEmptyISRRecoveryProtocolVersion || info.IncarnationID == "" || info.ConsumerRecoveryDefaultMinISR < 1) {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced reason=consumer_empty_isr_recovery_protocol")
 	}
@@ -998,6 +998,11 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 		}
 	}
 	f.brokers[info.ID] = &info
+	if f.consumerEmptyISRActivated {
+		// A higher broker default can strengthen recovery authority. A local
+		// configuration change must never lower the replicated minimum.
+		f.consumerEmptyISRMinISR = max(f.consumerEmptyISRMinISR, info.ConsumerRecoveryDefaultMinISR)
+	}
 	changed := f.reconcileTransactionCoordinatorShardsLocked()
 	f.mu.Unlock()
 	if len(changed) > 0 {

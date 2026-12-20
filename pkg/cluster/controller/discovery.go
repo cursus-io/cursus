@@ -113,6 +113,9 @@ func (sd *serviceDiscovery) LocalRegistrationPayload() ([]byte, error) {
 		PartitionLocalCommit:         sd.fsm != nil && sd.fsm.PartitionLocalCommitReady(),
 		PartitionLocalReadmission:    sd.fsm != nil && sd.fsm.PartitionLocalCommitReady(),
 	}
+	if version >= fsm.ConsumerEmptyISRRecoveryProtocolVersion && sd.fsm != nil {
+		broker.ConsumerRecoveryDefaultMinISR = sd.fsm.ConfiguredMinISR()
+	}
 	return json.Marshal(broker)
 }
 

@@ -114,6 +114,10 @@ type DiskHandler struct {
 	retainedPrefixWork      RetainedPrefixWork
 	retainedPrefixes        []retainedPrefixCheckpoint
 	consumerHistoryPrefixes []retainedPrefixCheckpoint // same builder gate, separate digest domain
+
+	historyEvidenceGeneration ContentGeneration   // guarded by retainedPrefixMu
+	historyEvidenceFiles      map[string][32]byte // authenticated companion checksums
+
 	retainedBootstrapWorkMu sync.Mutex
 	retainedBootstrapWork   RetainedBootstrapWork
 	retainedCursors         []rawFrameCursor

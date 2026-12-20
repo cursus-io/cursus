@@ -81,42 +81,49 @@ func writeHistoryDigestFile(path string, data []byte) error {
 }
 
 func readHistoryDigests(path string) ([]historyDigest, error) {
+	entries, _, err := readHistoryDigestsWithChecksum(path)
+	return entries, err
+}
+
+func readHistoryDigestsWithChecksum(path string) ([]historyDigest, [sha256.Size]byte, error) {
+	var digest [sha256.Size]byte
 	// #nosec G304 -- the companion evidence path is derived from a local log.
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, ErrConsumerHistoryProofUnavailable
+			return nil, digest, ErrConsumerHistoryProofUnavailable
 		}
-		return nil, err
+		return nil, digest, err
 	}
 	defer func() { _ = file.Close() }()
 	const max = len(historyDigestMagic) + maxHistoryDigestEntries*historyDigestEntrySize + sha256.Size
 	data, err := io.ReadAll(io.LimitReader(file, int64(max)+1))
 	if err != nil {
-		return nil, err
+		return nil, digest, err
 	}
 	if len(data) < len(historyDigestMagic)+sha256.Size || len(data) > max ||
 		string(data[:len(historyDigestMagic)]) != historyDigestMagic {
-		return nil, ErrConsumerHistoryProofUnavailable
+		return nil, digest, ErrConsumerHistoryProofUnavailable
 	}
 	body, checksum := data[:len(data)-sha256.Size], data[len(data)-sha256.Size:]
-	if sha256.Sum256(body) != [sha256.Size]byte(checksum) {
-		return nil, ErrConsumerHistoryProofUnavailable
+	digest = sha256.Sum256(body)
+	if digest != [sha256.Size]byte(checksum) {
+		return nil, digest, ErrConsumerHistoryProofUnavailable
 	}
 	body = body[len(historyDigestMagic):]
 	if len(body) == 0 || len(body)%historyDigestEntrySize != 0 {
-		return nil, ErrConsumerHistoryProofUnavailable
+		return nil, digest, ErrConsumerHistoryProofUnavailable
 	}
 	entries := make([]historyDigest, 0, len(body)/historyDigestEntrySize)
 	for len(body) != 0 {
 		offset := binary.BigEndian.Uint64(body)
 		if len(entries) != 0 && offset <= entries[len(entries)-1].offset {
-			return nil, ErrConsumerHistoryProofUnavailable
+			return nil, digest, ErrConsumerHistoryProofUnavailable
 		}
 		entries = append(entries, historyDigest{offset: offset, digest: [sha256.Size]byte(body[8:historyDigestEntrySize])})
 		body = body[historyDigestEntrySize:]
 	}
-	return entries, nil
+	return entries, digest, nil
 }
 
 // Missing legacy evidence has a distinct maintenance path. A present but
@@ -215,9 +222,10 @@ func mergePrunedHistoryDigests(previous string, previousSize int64, empty string
 }
 
 type historyGapReader struct {
-	base    uint64
-	entries []historyDigest
-	loaded  bool
+	base     uint64
+	entries  []historyDigest
+	loaded   bool
+	checksum [sha256.Size]byte
 }
 
 func (r *historyGapReader) read(logPath string, frame rawFrame, start, end uint64) ([]historyDigest, error) {
@@ -225,11 +233,11 @@ func (r *historyGapReader) read(logPath string, frame rawFrame, start, end uint6
 		return nil, ErrConsumerHistoryProofUnavailable
 	}
 	if !r.loaded || r.base != frame.Base {
-		entries, err := readHistoryDigests(historyDigestPath(logPath, frame.Size))
+		entries, checksum, err := readHistoryDigestsWithChecksum(historyDigestPath(logPath, frame.Size))
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrConsumerHistoryProofUnavailable, err)
 		}
-		r.entries, r.base, r.loaded = entries, frame.Base, true
+		r.entries, r.base, r.loaded, r.checksum = entries, frame.Base, true, checksum
 	}
 	first := sort.Search(len(r.entries), func(i int) bool { return r.entries[i].offset >= start })
 	count := end - start
@@ -299,9 +307,16 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigestPaced(ctx context.Context, star
 	if err != nil {
 		return "", ContentGeneration{}, err
 	}
+	if d.historyEvidenceGeneration != generation {
+		d.historyEvidenceGeneration = generation
+		d.historyEvidenceFiles = nil
+	}
 	seed := sha256.Sum256(binary.BigEndian.AppendUint64([]byte("cursus-consumer-history-prefix-v1\x00"), start))
 	checkpoint, tail, err := d.retainedPrefixSnapshot(ctx, generation, start, end, true, false, &d.consumerHistoryPrefixes, seed)
 	if err != nil {
+		return "", ContentGeneration{}, err
+	}
+	if err := d.validateHistoryEvidenceLocked(ctx, pace); err != nil {
 		return "", ContentGeneration{}, err
 	}
 	cursor, chain := checkpoint.cursor, checkpoint.chain
@@ -354,6 +369,14 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigestPaced(ctx context.Context, star
 				}
 				if !loaded {
 					d.retainedPrefixWork.HistoryEvidenceBytes += uint64(historyDigestFileOverhead + len(evidence.entries)*historyDigestEntrySize)
+					if d.historyEvidenceFiles == nil {
+						d.historyEvidenceFiles = make(map[string][sha256.Size]byte)
+					}
+					path := historyDigestPath(d.GetSegmentPath(frame.Base), frame.Size)
+					if previous, ok := d.historyEvidenceFiles[path]; ok && previous != evidence.checksum {
+						return "", ContentGeneration{}, ErrConsumerHistoryProofUnavailable
+					}
+					d.historyEvidenceFiles[path] = evidence.checksum
 				}
 				for i, entry := range entries {
 					if i%1024 == 0 {
@@ -392,4 +415,109 @@ func (d *DiskHandler) ConsumerHistoryPrefixDigestPaced(ctx context.Context, star
 			return "", ContentGeneration{}, err
 		}
 	}
+}
+
+// ValidateConsumerHistoryEvidence rechecks the authenticated companions of a
+// previously observed original-history prefix. A cached hash chain alone
+// cannot prove that its deletion evidence remains available. Callers use the
+// recovery worker, never the liveness heartbeat, for this disk work.
+func ValidateConsumerHistoryEvidence(ctx context.Context, token ContentGeneration) error {
+	if token.owner == nil {
+		return ErrStaleContentGeneration
+	}
+	d := token.owner
+	unlock, err := lockProofContext(ctx, &d.retainedPrefixMu)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if d.historyEvidenceGeneration != token {
+		return ErrStaleContentGeneration
+	}
+	if err := d.CheckContentGenerationContext(ctx, token); err != nil {
+		return err
+	}
+	started := time.Now()
+	before := d.retainedPrefixWork.HistoryEvidenceBytes
+	pace := func() error {
+		const bytesPerSecond = 8 << 20
+		bytes := d.retainedPrefixWork.HistoryEvidenceBytes - before
+		delay := time.Duration(float64(bytes)/bytesPerSecond*float64(time.Second)) - time.Since(started)
+		if delay <= 0 {
+			return ctx.Err()
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	if err := d.validateHistoryEvidenceLocked(ctx, pace); err != nil {
+		return err
+	}
+	return d.CheckContentGenerationContext(ctx, token)
+}
+
+func (d *DiskHandler) validateHistoryEvidenceLocked(ctx context.Context, pace func() error) error {
+	if len(d.historyEvidenceFiles) == 0 {
+		return ctx.Err()
+	}
+	buffer := make([]byte, 64<<10)
+	for path, expected := range d.historyEvidenceFiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		bytes, err := verifyHistoryEvidenceFile(ctx, path, expected, buffer)
+		d.retainedPrefixWork.HistoryEvidenceBytes += bytes
+		if err != nil {
+			return err
+		}
+		if err := pace(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyHistoryEvidenceFile(ctx context.Context, path string, expected [sha256.Size]byte, buffer []byte) (uint64, error) {
+	// #nosec G304 -- the companion path was captured by a verified local scan.
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrConsumerHistoryProofUnavailable, err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || info.Size() < int64(historyDigestFileOverhead+historyDigestEntrySize) ||
+		info.Size() > int64(historyDigestFileOverhead+maxHistoryDigestEntries*historyDigestEntrySize) {
+		return 0, ErrConsumerHistoryProofUnavailable
+	}
+	remaining := info.Size() - sha256.Size
+	hash := sha256.New()
+	var read uint64
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return read, err
+		}
+		count, err := io.ReadFull(file, buffer[:min(int64(len(buffer)), remaining)])
+		// #nosec G115 -- io.ReadFull returns a nonnegative byte count.
+		read += uint64(count)
+		if err != nil {
+			return read, fmt.Errorf("%w: %v", ErrConsumerHistoryProofUnavailable, err)
+		}
+		_, _ = hash.Write(buffer[:count])
+		remaining -= int64(count)
+	}
+	var checksum [sha256.Size]byte
+	count, err := io.ReadFull(file, checksum[:])
+	// #nosec G115 -- io.ReadFull returns a nonnegative byte count.
+	read += uint64(count)
+	var trailing [1]byte
+	n, trailingErr := file.Read(trailing[:])
+	if err != nil || n != 0 || trailingErr != io.EOF || checksum != expected || [sha256.Size]byte(hash.Sum(nil)) != expected {
+		return read, ErrConsumerHistoryProofUnavailable
+	}
+	return read, nil
 }
