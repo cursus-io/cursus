@@ -544,8 +544,13 @@ leader epoch in the same topic instance, lifecycle and partition count can
 receive a retryable unknown-outcome response. Producer and transaction fencing,
 unverified lifecycle changes and non-idempotent requests retain their
 existing protection. The new leader must verify the same producer sequence and
-commit boundary. Consumer group heartbeats can retry explicit coordinator
-loading under the original membership fence.
+commit boundary. A remote commit rejection can arrive before the local Raft
+FSM applies the new leader epoch. The request observes that transition with
+bounded, backed-off metadata reads under the existing request deadline. It
+only returns a retryable unknown outcome after observing the newer epoch and
+the original topic instance and lifecycle. A conflicting epoch or lifecycle
+change remains terminal. Consumer group heartbeats can retry explicit
+coordinator loading under the original membership fence.
 
 ### Reproduction
 

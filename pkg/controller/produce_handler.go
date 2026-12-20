@@ -46,29 +46,61 @@ func appendedLeaderMessages(messages []types.Message) []types.Message {
 // idempotent ordinary publish may retry it, and only when a newer leader term
 // is visible for the same topic instance and lifecycle. The new leader still
 // verifies the producer epoch, sequence and committed boundary.
-func retryablePublishHandoff(command types.MessageCommand, before clusterController.PartitionReplicationSnapshot, instance string, current *fsm.PartitionMetadata, definition *topic.Definition) bool {
+func publishHandoffDecision(command types.MessageCommand, before clusterController.PartitionReplicationSnapshot, instance string, current *fsm.PartitionMetadata, definition *topic.Definition) (retry, waiting bool) {
 	if !command.IsIdempotent || command.ConsumerRoute != nil || command.Topic == config.ConsumerOffsetsTopicName ||
 		instance == "" || current == nil || definition == nil || definition.InstanceID != instance ||
 		current.LifecycleEpoch != before.LifecycleEpoch || definition.LifecycleEpoch != before.LifecycleEpoch ||
-		current.PartitionCount != before.PartitionCount || current.LeaderEpoch <= before.LeaderEpoch {
-		return false
+		current.PartitionCount != before.PartitionCount || current.LeaderEpoch < before.LeaderEpoch {
+		return false, false
 	}
 	selection, err := ackpolicy.Parse(command.Acks)
 	if err != nil || !selection.SupportsIdempotence() || len(command.Messages) == 0 {
-		return false
+		return false, false
 	}
 	for _, message := range command.Messages {
 		if message.ProducerID == "" || message.SeqNum == 0 || message.TransactionalID != "" || message.TransactionMarker != "" {
-			return false
+			return false, false
 		}
 	}
-	return true
+	if current.LeaderEpoch > before.LeaderEpoch && current.Leader != "" {
+		return true, false
+	}
+	// A remote commit rejection may precede application of the new Raft
+	// epoch on this broker. An unchanged, matching fence can be observed
+	// briefly; inconsistent same-epoch leaders and changed lifecycles cannot.
+	return false, current.LeaderEpoch > before.LeaderEpoch || current.Leader == before.Leader
 }
 
-func (ch *CommandHandler) publishReplicationErrorResponse(offset uint64, err error, command types.MessageCommand, before clusterController.PartitionReplicationSnapshot, source *topic.Topic) string {
-	if errors.Is(err, clusterController.ErrPartitionLeaderFenced) && source != nil && ch.TopicManager.GetTopic(command.Topic) == source {
-		current, definition := ch.Cluster.RaftManager.GetFSM().GetLeaderElectionState(command.Topic, command.Partition)
-		if retryablePublishHandoff(command, before, source.Definition().InstanceID, current, definition) {
+func awaitPublishHandoff(ctx context.Context, command types.MessageCommand, before clusterController.PartitionReplicationSnapshot, instance string, state func() (*fsm.PartitionMetadata, *topic.Definition)) bool {
+	ctx, cancel := context.WithTimeout(ctx, DefaultFSMApplyTimeout)
+	defer cancel()
+	delay := 25 * time.Millisecond
+	for {
+		if err := ctx.Err(); err != nil {
+			return false
+		}
+		current, definition := state()
+		retry, waiting := publishHandoffDecision(command, before, instance, current, definition)
+		if retry || !waiting {
+			return retry
+		}
+		if err := waitForContext(ctx, delay); err != nil {
+			return false
+		}
+		delay = min(2*delay, 250*time.Millisecond)
+	}
+}
+
+func (ch *CommandHandler) publishReplicationErrorResponse(ctx context.Context, offset uint64, err error, command types.MessageCommand, before clusterController.PartitionReplicationSnapshot, source *topic.Topic) string {
+	if errors.Is(err, clusterController.ErrPartitionLeaderFenced) && source != nil {
+		instance := source.Definition().InstanceID
+		state := ch.Cluster.RaftManager.GetFSM()
+		if awaitPublishHandoff(ctx, command, before, instance, func() (*fsm.PartitionMetadata, *topic.Definition) {
+			if ch.TopicManager.GetTopic(command.Topic) != source {
+				return nil, nil
+			}
+			return state.GetLeaderElectionState(command.Topic, command.Partition)
+		}) {
 			// The old attempt may have committed. Do not claim nonacceptance or
 			// change the wire classification of fencing for other operations.
 			return fmt.Sprintf("ERROR: replication_unavailable outcome=unknown offset=%d reason=%q", offset, err)
@@ -454,7 +486,7 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 				select {
 				case replicationErr := <-result:
 					if replicationErr != nil {
-						return ch.publishReplicationErrorResponse(lastOffset, replicationErr, messageData, replicationSnapshot, t)
+						return ch.publishReplicationErrorResponse(requestCtx, lastOffset, replicationErr, messageData, replicationSnapshot, t)
 					}
 				case <-requestCtx.Done():
 					return requestTimeoutOutcome(requestCtx, "unknown")
@@ -501,7 +533,7 @@ func (ch *CommandHandler) handlePublish(cmd string, ctx ...*ClientContext) (resp
 			select {
 			case replicationErr := <-replicationResult:
 				if replicationErr != nil {
-					return ch.publishReplicationErrorResponse(assignedOffset, replicationErr, messageData, replicationSnapshot, t)
+					return ch.publishReplicationErrorResponse(requestCtx, assignedOffset, replicationErr, messageData, replicationSnapshot, t)
 				}
 			case <-requestCtx.Done():
 				return requestTimeoutOutcome(requestCtx, "unknown")
@@ -916,7 +948,7 @@ func (ch *CommandHandler) HandleBatchMessage(data []byte, conn net.Conn, ctx ...
 				select {
 				case replicationErr := <-result:
 					if replicationErr != nil {
-						return ch.publishReplicationErrorResponse(lastOffset, replicationErr, msgCmd, replicationSnapshot, t), nil
+						return ch.publishReplicationErrorResponse(requestCtx, lastOffset, replicationErr, msgCmd, replicationSnapshot, t), nil
 					}
 				case <-requestCtx.Done():
 					return requestTimeoutOutcome(requestCtx, "unknown"), nil
@@ -972,7 +1004,7 @@ func (ch *CommandHandler) HandleBatchMessage(data []byte, conn net.Conn, ctx ...
 			select {
 			case replicationErr := <-replicationResult:
 				if replicationErr != nil {
-					return ch.publishReplicationErrorResponse(lastOffset, replicationErr, msgCmd, replicationSnapshot, t), nil
+					return ch.publishReplicationErrorResponse(requestCtx, lastOffset, replicationErr, msgCmd, replicationSnapshot, t), nil
 				}
 			case <-requestCtx.Done():
 				return requestTimeoutOutcome(requestCtx, "unknown"), nil
