@@ -15,6 +15,7 @@ const retainedPrefixCheckpointLimit = 128
 type RetainedPrefixWork struct {
 	BytesRead, DecodedFrames, CanonicalBytes, SegmentTransitions uint64
 	CacheHits, CacheMisses, PeakCheckpoints, SyncCalls           uint64
+	HistoryEvidenceBytes, HistoryHashBytes                       uint64
 }
 
 func (d *DiskHandler) RetainedPrefixWorkSnapshot() RetainedPrefixWork {

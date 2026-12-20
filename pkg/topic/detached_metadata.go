@@ -388,6 +388,18 @@ func (l *DetachedMetadataLease) ReadCommittedMetadata(ctx context.Context, offse
 	return l.readMetadata(ctx, offset, maxRecords, resolver, false)
 }
 
+// ConsumerRawVisible resolves a record using the detached committed marker
+// history and the receiver's transaction decision view.
+func (l *DetachedMetadataLease) ConsumerRawVisible(m types.Message, resolver TransactionDecisionResolver) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	bounds := l.Bounds()
+	if l.closed || m.Offset < bounds.StartOffset || m.Offset >= bounds.EndOffset {
+		return false, fmt.Errorf("detached consumer witness outside committed cut")
+	}
+	return l.visible(m, resolver), nil
+}
+
 // ReadRawMetadata exposes the immutable, already-synced adopted prefix for
 // history certification. Invisible intents and controls must not be omitted.
 // It shares the same scratch budget and actual-work accounting as replay.

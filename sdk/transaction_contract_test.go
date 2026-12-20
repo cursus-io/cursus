@@ -184,3 +184,27 @@ func TestTransactionValidationStopsBeforeDial(t *testing.T) {
 		t.Fatal("zero sequence was accepted")
 	}
 }
+
+func TestTransactionalOffsetStagingRetriesSameIdentityDuringRecovery(t *testing.T) {
+	addr, commands := startSDKCommandServer(t, "ERROR: consumer_metadata_recovering", "OK transactional_id=tx staged_offsets=1")
+	consumer := newGroupContractConsumer(t, addr)
+	if err := consumer.client.SendOffsetsToTransaction("tx", "p", "events", "workers", "worker", 1, 2, map[int]uint64{0: 7}); err != nil {
+		t.Fatal(err)
+	}
+	first, second := requireSDKCommand(t, commands), requireSDKCommand(t, commands)
+	if first != second {
+		t.Fatalf("offset staging identity changed: %q then %q", first, second)
+	}
+}
+
+func TestTransactionalOffsetStagingDoesNotRetryAmbiguousMutation(t *testing.T) {
+	command := "SEND_OFFSETS_TO_TXN transactional_id=tx producerId=p epoch=2 group=workers member=worker generation=1 offsets=P0:7"
+	for _, code := range []string{"consumer_metadata_recovering", "coordinator_not_available"} {
+		if retryTxnOffsetAdmission(command, &BrokerError{Code: code, Retryable: true, Fields: map[string]string{"reason": "ambiguous append"}}) {
+			t.Fatalf("ambiguous offset staging must not retry: %s", code)
+		}
+	}
+	if retryTxnOffsetAdmission("END_TXN transactional_id=tx", &BrokerError{Code: "consumer_metadata_recovering", Retryable: true}) {
+		t.Fatal("a transaction decision must not use the staging retry")
+	}
+}

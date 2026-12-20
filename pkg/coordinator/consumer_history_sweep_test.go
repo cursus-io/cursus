@@ -49,7 +49,7 @@ func TestConsumerHistorySweepEveryIntermediateReplay(t *testing.T) {
 			source = reader
 			full, err := c.PrepareFullConsumerMetadataReplay(source)
 			require.NoError(t, err)
-			whole, err := c.prepareConsumerHistoryCompaction(source, 0, 0, end, mixed)
+			whole, err := c.prepareConsumerHistoryCompaction(source, 0, 0, end, mixed, nil)
 			require.NoError(t, err)
 			sweep, safe := whole.Sweep()
 			require.True(t, safe)
@@ -136,13 +136,22 @@ func TestConsumerHistorySweepMixedSourcesEveryIntermediateReplay(t *testing.T) {
 
 			full, err := c.PrepareFullConsumerMetadataReplay(reader)
 			require.NoError(t, err)
-			whole, err := c.prepareConsumerHistoryCompaction(reader, 0, 0, end, true)
+			whole, err := c.prepareConsumerHistoryCompaction(reader, 0, 0, end, true, nil)
 			require.NoError(t, err)
 			sweep, ok := whole.Sweep()
 			require.True(t, ok)
 			require.Len(t, whole.Removals(), 39)
 			work, _ := whole.ReadWork()
-			require.EqualValues(t, 3*(end+2)-prefix, work)
+			normalWork := int64(3*(end+2) - prefix)
+			if test.legacy {
+				require.Equal(t, normalWork, work)
+			} else {
+				// The cross-partition revision order requires strict sorted
+				// replay. Account for the discarded fast attempt, at most one
+				// additional committed pass through this fixture.
+				require.Greater(t, work, normalWork)
+				require.LessOrEqual(t, work, normalWork+int64(end+2))
+			}
 			for first := uint64(0); first < end; {
 				stop := min(first+5, end)
 				proof, err := sweep.Segment(first, stop)
@@ -179,7 +188,7 @@ func TestConsumerHistorySweepFallsBackWhenOnlyMixedRegistrationsCanBeRemoved(t *
 	r.messages[1] = []types.Message{r.messages[0][0]}
 	r.end = map[int]uint64{0: 2, 1: 1}
 
-	sweepPlan, err := c.prepareConsumerHistoryCompaction(r, 0, 0, 2, true)
+	sweepPlan, err := c.prepareConsumerHistoryCompaction(r, 0, 0, 2, true, nil)
 	require.NoError(t, err)
 	_, ok := sweepPlan.Sweep()
 	require.False(t, ok)
@@ -225,4 +234,22 @@ func TestConsumerHistorySweepDeclinesNonCompositionalHistory(t *testing.T) {
 			require.False(t, safe)
 		})
 	}
+}
+
+func TestConsumerHistorySweepSkipsUnchangedRangeWithoutRebasing(t *testing.T) {
+	c, r := newIndexFixture(t, 10)
+	plan, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, 11)
+	require.NoError(t, err)
+	sweep, safe := plan.Sweep()
+	require.True(t, safe)
+	unchanged, err := sweep.Segment(0, 1)
+	require.NoError(t, err)
+	require.Zero(t, unchanged.RemovalCount())
+	require.NoError(t, sweep.SkipUnchanged(unchanged))
+	next, err := sweep.Segment(1, 2)
+	require.NoError(t, err)
+	require.Positive(t, next.RemovalCount())
+	require.Error(t, sweep.SkipUnchanged(next))
+	r.identity = "external-change"
+	require.ErrorContains(t, c.ValidateConsumerHistoryCompaction(r, next), "source changed")
 }

@@ -162,20 +162,24 @@ func replicaCatchupBatchDigest(batch ReplicaCatchupBatch) (string, error) {
 // ISRCatchupProof fences ISR re-admission with the authoritative partition
 // boundary and the current leader and topic lifecycle generations.
 type ISRCatchupProof struct {
-	Topic            string               `json:"topic"`
-	Partition        int                  `json:"partition"`
-	BrokerID         string               `json:"broker_id"`
-	CommittedHWM     uint64               `json:"committed_hwm"`
-	LocalLEO         uint64               `json:"local_leo"`
-	LocalHWM         uint64               `json:"local_hwm"`
-	LeaderEpoch      int                  `json:"leader_epoch"`
-	LifecycleEpoch   uint64               `json:"lifecycle_epoch"`
-	IncarnationID    string               `json:"incarnation_id,omitempty"`
-	IncarnationEpoch uint64               `json:"incarnation_epoch,omitempty"`
-	RecoveryProtocol int                  `json:"recovery_protocol,omitempty"`
-	LineagePrefix    *disk.LineagePrefix  `json:"lineage_prefix,omitempty"`
-	RetainedPrefix   *disk.RetainedPrefix `json:"retained_prefix,omitempty"`
+	Topic               string                 `json:"topic"`
+	Partition           int                    `json:"partition"`
+	BrokerID            string                 `json:"broker_id"`
+	CommittedHWM        uint64                 `json:"committed_hwm"`
+	LocalLEO            uint64                 `json:"local_leo"`
+	LocalHWM            uint64                 `json:"local_hwm"`
+	LeaderEpoch         int                    `json:"leader_epoch"`
+	LifecycleEpoch      uint64                 `json:"lifecycle_epoch"`
+	IncarnationID       string                 `json:"incarnation_id,omitempty"`
+	IncarnationEpoch    uint64                 `json:"incarnation_epoch,omitempty"`
+	RecoveryProtocol    int                    `json:"recovery_protocol,omitempty"`
+	LineagePrefix       *disk.LineagePrefix    `json:"lineage_prefix,omitempty"`
+	RetainedPrefix      *disk.RetainedPrefix   `json:"retained_prefix,omitempty"`
+	ConsumerHistory     *ConsumerEmptyISRProof `json:"consumer_history,omitempty"`
+	ConsumerReadmission bool                   `json:"consumer_readmission,omitempty"`
 }
+
+var ErrConsumerCertifiedReadmissionRequired = errors.New("certified consumer ISR readmission required")
 
 // ValidateISRCatchupProof validates a proof against the current FSM view. The
 // boolean result reports whether a Raft transition is still required.
@@ -237,6 +241,10 @@ func (f *BrokerFSM) validateISRCatchupProofLocked(proof ISRCatchupProof) (bool, 
 	if len(metadata.ISR) == 0 {
 		return false, fmt.Errorf("partition %s has empty ISR; quorum proof recovery is required", key)
 	}
+	if proof.Topic == config.ConsumerOffsetsTopicName && f.consumerEmptyISRActivated &&
+		config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
+		return false, ErrConsumerCertifiedReadmissionRequired
+	}
 	return true, nil
 }
 
@@ -255,14 +263,18 @@ func (f *BrokerFSM) applyISRCatchupCommand(jsonData string) interface{} {
 
 	key := proof.Topic + "-" + strconv.Itoa(proof.Partition)
 	metadata := f.partitionMetadata[key]
+	return addISRCatchupMemberLocked(metadata, proof.BrokerID, key)
+}
+
+func addISRCatchupMemberLocked(metadata *PartitionMetadata, brokerID, key string) error {
 	members := make(map[string]struct{}, len(metadata.ISR)+1)
-	for _, brokerID := range metadata.ISR {
-		if !containsString(metadata.Replicas, brokerID) {
-			return fmt.Errorf("ISR broker %s is not a configured replica for %s", brokerID, key)
+	for _, member := range metadata.ISR {
+		if !containsString(metadata.Replicas, member) {
+			return fmt.Errorf("ISR broker %s is not a configured replica for %s", member, key)
 		}
-		members[brokerID] = struct{}{}
+		members[member] = struct{}{}
 	}
-	members[proof.BrokerID] = struct{}{}
+	members[brokerID] = struct{}{}
 
 	ordered := make([]string, 0, len(members))
 	for _, brokerID := range metadata.Replicas {
@@ -271,20 +283,14 @@ func (f *BrokerFSM) applyISRCatchupCommand(jsonData string) interface{} {
 		}
 	}
 	metadata.setISR(ordered)
-	metadata.RecoveryReplicas = removeString(metadata.RecoveryReplicas, proof.BrokerID)
+	metadata.RecoveryReplicas = removeString(metadata.RecoveryReplicas, brokerID)
 	return nil
 }
 
 // BuildISRCatchupProofs returns proofs only for local, synchronized replicas
 // that are currently outside ISR under the same topic lifecycle generation.
 func (f *BrokerFSM) BuildISRCatchupProofs(brokerID string) []ISRCatchupProof {
-	proofs := func() []ISRCatchupProof {
-		f.transitionMu.Lock()
-		defer f.transitionMu.Unlock()
-		f.materializationMu.Lock()
-		defer f.materializationMu.Unlock()
-		return f.buildISRCatchupProofsPrelocked(brokerID, "")
-	}()
+	proofs := f.BuildOrdinaryISRCatchupProofsContext(context.Background(), brokerID)
 	emptyProofs, err := f.BuildEmptyISRRecoveryProofsContext(context.Background(), brokerID)
 	proofs = append(proofs, emptyProofs...)
 	if err != nil {
@@ -297,6 +303,17 @@ func (f *BrokerFSM) BuildISRCatchupProofs(brokerID string) []ISRCatchupProof {
 		return proofs[i].Partition < proofs[j].Partition
 	})
 	return proofs
+}
+
+// BuildOrdinaryISRCatchupProofsContext does not scan disk for empty ISR
+// recovery. Scheduled catch-up and heartbeats can use it independently.
+func (f *BrokerFSM) BuildOrdinaryISRCatchupProofsContext(ctx context.Context, brokerID string) []ISRCatchupProof {
+	unlock, err := lockSourceContext(ctx, &f.transitionMu, &f.materializationMu)
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	return f.buildISRCatchupProofsPrelocked(brokerID, "")
 }
 
 // BuildISRCatchupProofContext examines only the scheduled partition, avoiding an
@@ -379,11 +396,11 @@ func (f *BrokerFSM) buildISRCatchupProofsPrelocked(brokerID, onlyKey string) []I
 		if err != nil {
 			continue
 		}
-		leo, hwm := partition.NextOffset(), partition.GetHWM()
-		if leo != partitionMetadata.CommittedHWM || hwm != partitionMetadata.CommittedHWM {
+		leo, hwm := partition.NextOffset(), partitionMetadata.CommittedHWM
+		if leo != hwm {
 			continue
 		}
-		if !partition.ReplicaCatchupVerified(partitionMetadata.LeaderEpoch, partitionMetadata.LifecycleEpoch, partitionMetadata.CommittedHWM) {
+		if !partition.TryReplicaCatchupVerified(partitionMetadata.LeaderEpoch, partitionMetadata.LifecycleEpoch, hwm) {
 			continue
 		}
 		proofs = append(proofs, ISRCatchupProof{

@@ -141,6 +141,18 @@ func (f *BrokerFSM) BuildReplicaCatchupRequestContext(ctx context.Context, broke
 	p := state.partition
 	leo := p.NextOffset()
 	inISR := containsString(state.meta.ISR, brokerID)
+	f.mu.RLock()
+	consumerCoordinator := f.cd
+	f.mu.RUnlock()
+	if !inISR && name == config.ConsumerOffsetsTopicName && f.ConsumerEmptyISREnabled() &&
+		config.HasCleanupPolicy(state.definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) &&
+		consumerCoordinator.PendingConsumerLogRepair(id) == 0 &&
+		leo == state.meta.CommittedHWM && p.GetHWM() == state.meta.CommittedHWM &&
+		p.ReplicaCatchupVerified(state.meta.LeaderEpoch, state.meta.LifecycleEpoch, state.meta.CommittedHWM) {
+		// The certified readmission worker now owns the replay proof. Do not
+		// restart a verified transfer on every scheduler tick while it scans.
+		return empty, false, nil
+	}
 	r := ReplicaCatchupRequest{localAuthority: &state, LocalCommit: state.meta.LocalCommit, Topic: name, Partition: id, BrokerID: brokerID, NextOffset: leo, CommittedHWM: state.meta.CommittedHWM,
 		Leader: state.meta.Leader, SourceBroker: state.source.ID, LeaderEpoch: state.meta.LeaderEpoch, LifecycleEpoch: state.meta.LifecycleEpoch,
 		MaxRecords: MaxReplicaCatchupRecords, SourceAddress: state.source.Addr, SnapshotCatchup: state.snapshot}
@@ -167,7 +179,9 @@ func (f *BrokerFSM) BuildReplicaCatchupRequestContext(ctx context.Context, broke
 			err = p.ApplyReplicaHWM(r.CommittedHWM)
 		}
 		if err == nil {
-			p.FlushDisk()
+			// Keep the data barrier and checkpoint publication, while allowing
+			// storage to reuse a synchronous append covering the committed cut.
+			p.FlushCommittedData(r.CommittedHWM)
 		}
 		return empty, false, err
 	}

@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -49,9 +50,34 @@ func TestConsumerHistoryWorkRejectsChangedCompatibility(t *testing.T) {
 	work, err := c.CaptureConsumerHistoryWork()
 	require.NoError(t, err)
 	release()
-	plan, err := work.Prepare(reader, 0, 0, 11)
+	plan, err := work.PrepareSweep(reader, 0, 0, 11)
 	require.NoError(t, err)
+	_, safe := plan.Sweep()
+	require.True(t, safe)
 	require.NoError(t, c.RegisterGroupFromFSM("events", "unrelated", 1))
 	acquireReplay(t, c)
 	require.ErrorContains(t, c.ValidateConsumerHistoryCompaction(reader, plan), "authority changed")
+}
+
+func TestConsumerHistoryPublicationDefersWithoutClosingAdmission(t *testing.T) {
+	c := newAuthorityTestCoordinator(t)
+	foreground, err := c.admitConsumerOperation()
+	require.NoError(t, err)
+	defer foreground()
+
+	release, err := c.TryBeginConsumerHistoryPublication(context.Background())
+	require.ErrorIs(t, err, ErrConsumerSnapshotBusy)
+	require.Nil(t, release)
+	require.NoError(t, c.ConsumerOperationsReadinessError())
+	another, err := c.admitConsumerOperation()
+	require.NoError(t, err, "maintenance must not block a new consumer")
+	another()
+	foreground()
+
+	release, err = c.TryBeginConsumerHistoryPublication(context.Background())
+	require.NoError(t, err)
+	require.ErrorIs(t, c.ConsumerOperationsReadinessError(), ErrConsumerMetadataRecovering)
+	release()
+	release()
+	require.NoError(t, c.ConsumerOperationsReadinessError())
 }

@@ -11,6 +11,11 @@ import (
 )
 
 type BrokerFSMSnapshot struct {
+	consumerEmptyISRActivated           bool
+	consumerEmptyISRMinISR              int
+	consumerEmptyISRRevision            uint64
+	consumerEmptyISRConflictAuthority   string
+	consumerDistributedCertificate      *ConsumerPartitionCertificate
 	partitionLocalCommits               bool
 	failureDomainPlacementActivated     bool
 	consumerTransactionHistoryActivated bool
@@ -38,6 +43,11 @@ type BrokerFSMSnapshot struct {
 
 func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 	state := BrokerFSMState{
+		ConsumerEmptyISRActivated:           s.consumerEmptyISRActivated,
+		ConsumerEmptyISRMinISR:              s.consumerEmptyISRMinISR,
+		ConsumerEmptyISRRevision:            s.consumerEmptyISRRevision,
+		ConsumerEmptyISRConflictAuthority:   s.consumerEmptyISRConflictAuthority,
+		ConsumerDistributedCertificate:      s.consumerDistributedCertificate,
 		FailureDomainPlacementActivated:     s.failureDomainPlacementActivated,
 		ConsumerTransactionHistoryActivated: s.consumerTransactionHistoryActivated,
 		CooperativePartitionGrowthActivated: s.cooperativePartitionGrowthActivated,
@@ -64,6 +74,9 @@ func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 	}
 
 	util.Debug("Persisting snapshot data")
+	if !state.ConsumerEmptyISRActivated {
+		state.ConsumerEmptyISRMinISR = 0
+	}
 	err := json.NewEncoder(sink).Encode(state)
 	if err != nil {
 		cancelErr := sink.Cancel()
@@ -76,6 +89,9 @@ func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 }
 
 func (s *BrokerFSMSnapshot) writeVersion() int {
+	if s.consumerEmptyISRActivated {
+		return SnapshotVersionConsumerEmptyISR
+	}
 	if s.partitionLocalCommits {
 		return SnapshotVersionPartitionLocalCommits
 	}

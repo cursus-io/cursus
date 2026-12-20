@@ -1306,11 +1306,11 @@ func (p *Partition) readVisibleCommittedBounded(offset uint64, max, maxBytes int
 	if lso < scanLimit {
 		scanLimit = lso
 	}
-	messages, decodedBytes, _, _, next, err := p.readCommittedScanRangeBounded(offset, scanLimit, hwm, max, maxBytes, allowOversizedFirst, p.txnMarkers, resolver)
+	messages, decodedBytes, _, _, next, err := p.readCommittedScanRangeBounded(offset, scanLimit, hwm, max, maxBytes, 0, allowOversizedFirst, p.txnMarkers, resolver)
 	return messages, decodedBytes, next, err
 }
 
-func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHWM uint64, maxVisible, maxBytes int, allowOversizedFirst bool, markers map[transactionMarkerKey]transactionMarkerInfo, resolver TransactionDecisionResolver) ([]types.Message, int, int, int, uint64, error) {
+func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHWM uint64, maxVisible, maxBytes, maxScanned int, allowOversizedFirst bool, markers map[transactionMarkerKey]transactionMarkerInfo, resolver TransactionDecisionResolver) ([]types.Message, int, int, int, uint64, error) {
 	if offset >= scanLimit {
 		return nil, 0, 0, 0, offset, nil
 	}
@@ -1331,6 +1331,9 @@ func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHW
 	for current < scanLimit && len(visible) < maxVisible {
 		remaining := scanLimit - current
 		readMax := scanBatchSize
+		if maxScanned > 0 {
+			readMax = min(readMax, maxScanned-scannedRecords)
+		}
 		if remaining <= math.MaxInt && readMax > int(remaining) { // #nosec G115 -- remaining is bounded by math.MaxInt before narrowing.
 			readMax = int(remaining) // #nosec G115 -- remaining is bounded by math.MaxInt before narrowing.
 		}
@@ -1695,7 +1698,9 @@ func (p *Partition) FlushOnAck() {
 	if !p.flushSyncOnAck {
 		return
 	}
-	p.FlushDisk()
+	// The data barrier still drains queued writes. Storage can reuse a
+	// successful sync only if it covers the complete current file and cut.
+	p.FlushCommittedData(p.GetHWM())
 }
 
 func (p *Partition) GetFirstOffset() uint64 {

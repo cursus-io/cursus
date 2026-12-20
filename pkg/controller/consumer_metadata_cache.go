@@ -116,6 +116,13 @@ func (ch *CommandHandler) ConfigureConsumerMetadataRecovery(ctx context.Context,
 	c.constructStore = topic.NewDetachedMetadataStore
 	ch.consumerRecoveryCache = c
 	ch.SetConsumerMetadataRecoveryProvider(c.stage)
+	state.SetConsumerCertifiedReplayProvider(func(ctx context.Context, metadata []fsm.PartitionMetadata, certificate *fsm.ConsumerPartitionCertificate, partitions []int) (fsm.ConsumerCertifiedReplaySource, error) {
+		staged, err := c.stage(ctx, ConsumerMetadataRecoveryStageRequest{Metadata: metadata, Partitions: partitions, Certificate: certificate})
+		if err != nil {
+			return nil, err
+		}
+		return staged.(*stagedConsumerMetadata), nil
+	})
 	if ch.Coordinator != nil {
 		ch.Coordinator.SetConsumerCleanupProvider(ch.prepareConsumerCleanup)
 	}
@@ -208,7 +215,7 @@ func (c *consumerMetadataRecoveryCache) stage(ctx context.Context, request Consu
 		}
 	}
 	for _, p := range request.Partitions {
-		if err := c.stagePartition(ctx, requester, p, request.Metadata[p]); err != nil {
+		if err := c.stageCertifiedPartition(ctx, requester, p, request.Metadata[p], request.Certificate); err != nil {
 			return nil, err
 		}
 	}
@@ -251,12 +258,15 @@ func (c *consumerMetadataRecoveryCache) validateVector(r ConsumerMetadataRecover
 			return ErrConsumerRecoveryPending
 		}
 	}
+	if r.Certificate != nil && (len(r.Certificate.Partitions) != len(r.Metadata) || r.Certificate.Authority == "") {
+		return ErrConsumerRecoveryPending
+	}
 	seen := make(map[int]bool, len(r.Partitions))
 	for _, p := range r.Partitions {
 		if p < 0 || p >= len(r.Metadata) || seen[p] {
 			return ErrConsumerRecoveryPending
 		}
-		if containsReplica(r.Metadata[p].Replicas, c.brokerID) {
+		if r.Certificate == nil && containsReplica(r.Metadata[p].Replicas, c.brokerID) {
 			return ErrConsumerRecoveryPending
 		}
 		seen[p] = true

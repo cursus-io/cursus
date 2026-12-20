@@ -49,7 +49,11 @@ func compatibleConsumerMetadata(entry *consumerMetadataCacheEntry, r fsm.Bootstr
 		return false
 	}
 	old := entry.request
-	return old.Requester == r.Requester && old.Source == r.Source && old.Topic == r.Topic && old.Partition == r.Partition && old.Leader == r.Leader && old.LeaderEpoch == r.LeaderEpoch && old.LifecycleEpoch == r.LifecycleEpoch
+	// The source will check the current request authority and its original
+	// local generation before granting a suffix. This also lets a certified
+	// detached prefix become ordinary metadata input after ISR recovery.
+	forwardLeader := old.LeaderEpoch < r.LeaderEpoch || old.LeaderEpoch == r.LeaderEpoch && old.Leader == r.Leader
+	return old.Requester == r.Requester && old.Source == r.Source && old.Topic == r.Topic && old.Partition == r.Partition && forwardLeader && old.LifecycleEpoch == r.LifecycleEpoch
 }
 
 // Retry only delivery failures, preserving the exact attempt fingerprint.
@@ -69,7 +73,40 @@ func retryConsumerMetadataRPC(ctx context.Context, call func() error) error {
 	}
 }
 
-func (c *consumerMetadataRecoveryCache) stagePartition(ctx context.Context, requester fsm.BootstrapProcessIdentity, p int, m fsm.PartitionMetadata) (resultErr error) {
+func (c *consumerMetadataRecoveryCache) stageCertifiedPartition(ctx context.Context, requester fsm.BootstrapProcessIdentity, p int, m fsm.PartitionMetadata, certificate *fsm.ConsumerPartitionCertificate) error {
+	if certificate == nil {
+		b, err := c.source(m, c.entries[p])
+		if err != nil {
+			return err
+		}
+		return c.stagePartitionFrom(ctx, requester, p, m, b, "")
+	}
+	last := ErrConsumerRecoveryPending
+	for _, proof := range certificate.Partitions[p] {
+		if proof.BrokerID == requester.BrokerID {
+			continue
+		}
+		b := c.state.GetBroker(proof.BrokerID)
+		if !consumerRecoveryProcess(b) || b.IncarnationID != proof.IncarnationID || b.IncarnationEpoch != proof.IncarnationEpoch {
+			continue
+		}
+		if old := c.entries[p]; old != nil && old.request.RecoveryAuthority == certificate.Authority &&
+			old.request.Source.BrokerID == b.ID && old.request.Source.IncarnationID == b.IncarnationID &&
+			old.bounds.StartOffset == 0 && old.bounds.EndOffset == m.CommittedHWM {
+			return nil
+		}
+		last = c.stagePartitionFrom(ctx, requester, p, m, b, certificate.Authority)
+		if last == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return last
+}
+
+func (c *consumerMetadataRecoveryCache) stagePartitionFrom(ctx context.Context, requester fsm.BootstrapProcessIdentity, p int, m fsm.PartitionMetadata, b *fsm.BrokerInfo, authority string) (resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -77,15 +114,11 @@ func (c *consumerMetadataRecoveryCache) stagePartition(ctx context.Context, requ
 	if old != nil && m.CommittedHWM < old.bounds.EndOffset {
 		return ErrConsumerRecoveryPending
 	}
-	b, err := c.source(m, old)
-	if err != nil {
-		return err
-	}
 	attempt, err := fsm.NewBootstrapAttemptID()
 	if err != nil {
 		return err
 	}
-	r := fsm.BootstrapBeginRequest{Version: fsm.BootstrapTransferVersion, Purpose: fsm.BootstrapPurposeMetadata, Requester: requester, Source: fsm.BootstrapProcessIdentity{BrokerID: b.ID, IncarnationID: b.IncarnationID, IncarnationEpoch: b.IncarnationEpoch}, Topic: config.ConsumerOffsetsTopicName, Partition: p, Leader: m.Leader, LeaderEpoch: m.LeaderEpoch, LifecycleEpoch: m.LifecycleEpoch, AttemptID: attempt, FixedEnd: m.CommittedHWM}
+	r := fsm.BootstrapBeginRequest{Version: fsm.BootstrapTransferVersion, Purpose: fsm.BootstrapPurposeMetadata, Requester: requester, Source: fsm.BootstrapProcessIdentity{BrokerID: b.ID, IncarnationID: b.IncarnationID, IncarnationEpoch: b.IncarnationEpoch}, Topic: config.ConsumerOffsetsTopicName, Partition: p, Leader: m.Leader, LeaderEpoch: m.LeaderEpoch, LifecycleEpoch: m.LifecycleEpoch, AttemptID: attempt, FixedEnd: m.CommittedHWM, RecoveryAuthority: authority}
 	if compatibleConsumerMetadata(old, r) {
 		r.PriorCertificateID, r.SuffixStart = old.certificate, old.bounds.EndOffset
 	}
@@ -121,6 +154,9 @@ func (c *consumerMetadataRecoveryCache) stagePartition(ctx context.Context, requ
 	}
 	if err = response.ValidateFor(r); err != nil {
 		return err
+	}
+	if authority != "" && response.CaptureMode == fsm.BootstrapCaptureFull && response.StartOffset != 0 {
+		return ErrConsumerRecoveryPending
 	}
 	transferID = response.Manifest.TransferID
 	if response.CaptureMode == fsm.BootstrapCaptureSuffix {

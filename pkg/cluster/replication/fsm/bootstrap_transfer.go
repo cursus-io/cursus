@@ -68,6 +68,7 @@ type BootstrapBeginRequest struct {
 	MinimumEnd         uint64                   `json:"minimum_end,omitempty"`
 	PriorCertificateID string                   `json:"prior_certificate_id,omitempty"`
 	SuffixStart        uint64                   `json:"suffix_start,omitempty"`
+	RecoveryAuthority  string                   `json:"recovery_authority,omitempty"`
 }
 
 func (r BootstrapBeginRequest) Validate() error {
@@ -79,6 +80,9 @@ func (r BootstrapBeginRequest) Validate() error {
 	}
 	if !r.Requester.valid() || !r.Source.valid() || topic.ValidateName(r.Topic) != nil || r.Partition < 0 || r.Leader == "" || r.LeaderEpoch < 0 || r.LifecycleEpoch == 0 || !validTransferID(r.AttemptID) {
 		return fmt.Errorf("invalid bootstrap begin identity or fence")
+	}
+	if r.RecoveryAuthority != "" && (r.Purpose != BootstrapPurposeMetadata || validateRecoveryDigest(r.RecoveryAuthority) != nil) {
+		return fmt.Errorf("invalid certified metadata recovery authority")
 	}
 	if r.Purpose == BootstrapPurposeReplica {
 		if r.FixedEnd != 0 || r.PriorCertificateID != "" || r.SuffixStart != 0 {

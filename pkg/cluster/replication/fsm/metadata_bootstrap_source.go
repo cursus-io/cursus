@@ -69,6 +69,11 @@ func (f *BrokerFSM) PrepareMetadataBootstrapSource(ctx context.Context, local Bo
 	if err != nil {
 		return nil, metadataBootstrapStorageError(err)
 	}
+	if request.RecoveryAuthority != "" {
+		if sealed, ok := f.consumerPartitionSourceGeneration(request); !ok || sealed != generation {
+			return nil, ErrBootstrapTransferStaleFence
+		}
+	}
 	anchor, err := p.ReplicaFirstOffsetContext(ctx)
 	if err != nil {
 		return nil, metadataBootstrapStorageError(err)
@@ -78,7 +83,11 @@ func (f *BrokerFSM) PrepareMetadataBootstrapSource(ctx context.Context, local Bo
 	}
 	start := anchor
 	if prior != nil {
-		if request.PriorCertificateID == "" || prior.owner != f || prior.partition != p || prior.generation != generation || prior.source != local || prior.topic != request.Topic || prior.partitionID != request.Partition || prior.leader != request.Leader || prior.leaderEpoch != request.LeaderEpoch || prior.lifecycle != request.LifecycleEpoch || prior.anchor != anchor || prior.end != request.SuffixStart || prior.partitionCount != count || request.SuffixStart < anchor {
+		// A clean leader handoff may retain exactly the same source bytes.
+		// The current request passed the new metadata fence above; the old
+		// certificate supplies content continuity only, never authority for
+		// the new epoch or for a source that left ISR.
+		if request.PriorCertificateID == "" || prior.owner != f || prior.partition != p || prior.generation != generation || prior.source != local || prior.topic != request.Topic || prior.partitionID != request.Partition || prior.leaderEpoch > request.LeaderEpoch || (prior.leaderEpoch == request.LeaderEpoch && prior.leader != request.Leader) || prior.lifecycle != request.LifecycleEpoch || prior.anchor != anchor || prior.end != request.SuffixStart || prior.partitionCount != count || request.SuffixStart < anchor {
 			return nil, ErrBootstrapContinuityMiss
 		}
 		start = request.SuffixStart
@@ -108,8 +117,13 @@ func (f *BrokerFSM) metadataBootstrapPartition(ctx context.Context, local Bootst
 	meta := f.partitionMetadata[fmt.Sprintf("%s-%d", r.Topic, r.Partition)]
 	source, requester := f.brokers[r.Source.BrokerID], f.brokers[r.Requester.BrokerID]
 	count := 0
-	valid := definition != nil && meta != nil && definition.Name == r.Topic && definition.Partitions > 0 && r.Partition < definition.Partitions && definition.LifecycleEpoch == r.LifecycleEpoch && meta.PartitionCount == definition.Partitions && meta.LifecycleEpoch == r.LifecycleEpoch && meta.Leader == r.Leader && meta.LeaderEpoch == r.LeaderEpoch && meta.CommittedHWMKnown && meta.CommittedHWM >= r.FixedEnd && containsString(meta.Replicas, r.Source.BrokerID) && containsString(meta.ISR, r.Source.BrokerID) && containsString(meta.Replicas, r.Leader) && currentBootstrapProcess(source, r.Source) && currentBootstrapProcess(requester, r.Requester)
+	valid := definition != nil && meta != nil && definition.Name == r.Topic && definition.Partitions > 0 && r.Partition < definition.Partitions && definition.LifecycleEpoch == r.LifecycleEpoch && meta.PartitionCount == definition.Partitions && meta.LifecycleEpoch == r.LifecycleEpoch && meta.Leader == r.Leader && meta.LeaderEpoch == r.LeaderEpoch && meta.CommittedHWMKnown && meta.CommittedHWM >= r.FixedEnd && containsString(meta.Replicas, r.Source.BrokerID) && containsString(meta.Replicas, r.Leader) && currentBootstrapProcess(source, r.Source) && currentBootstrapProcess(requester, r.Requester)
 	if valid {
+		if r.RecoveryAuthority == "" {
+			valid = containsString(meta.ISR, r.Source.BrokerID)
+		} else {
+			_, valid = f.consumerPartitionSourceWitnessLocked(r)
+		}
 		count = definition.Partitions
 	}
 	f.mu.RUnlock()
@@ -156,6 +170,11 @@ func (t *MetadataBootstrapSourceTicket) ExportContext(ctx context.Context) (*dis
 	if t == nil || t.owner == nil || ctx == nil {
 		return nil, fmt.Errorf("invalid metadata bootstrap ticket or context")
 	}
+	if t.request.RecoveryAuthority != "" {
+		if err := disk.ValidateConsumerHistoryEvidence(ctx, t.generation); err != nil {
+			return nil, metadataBootstrapStorageError(err)
+		}
+	}
 	export, err := t.partition.ExportMetadataBootstrapContext(ctx, t.generation, t.anchor, t.start, t.request.FixedEnd, t.request.diskFence())
 	return export, metadataBootstrapStorageError(err)
 }
@@ -190,6 +209,11 @@ func (f *BrokerFSM) WithMetadataBootstrapSourceFence(ctx context.Context, t *Met
 	p, count, err := f.metadataBootstrapPartition(ctx, t.local, t.request)
 	if err != nil {
 		return err
+	}
+	if t.request.RecoveryAuthority != "" {
+		if sealed, ok := f.consumerPartitionSourceGeneration(t.request); !ok || sealed != t.generation {
+			return ErrBootstrapTransferStaleFence
+		}
 	}
 	if p != t.partition || count != t.partitionCount {
 		return ErrBootstrapTransferStaleFence

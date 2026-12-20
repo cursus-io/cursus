@@ -185,7 +185,7 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 			return clusterClient.SubmitCatchupProof(ctx, rm.GetLeaderAddress(), brokerID, incarnationID, cfg.DiscoveryPort, proof)
 		})
 		runtimeStops = append(runtimeStops, clusterClient.StartLeaderHeartbeat(ctx, rm.GetLeaderAddress, brokerID, incarnationID, cfg.DiscoveryPort))
-		// ISR proof propagation remains peer based; coordinator membership does not.
+		// Include the elected Raft leader in proof delivery, including dynamic JOIN voters.
 		runtimeStops = append(runtimeStops, clusterClient.StartHeartbeat(
 			ctx,
 			cfg.StaticClusterMembers,
@@ -199,6 +199,7 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 				}
 				return nil
 			},
+			rm.GetLeaderAddress,
 		))
 
 		// Every node should attempt to join the cluster via seeds
@@ -287,6 +288,11 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 						}
 						if err := clusterController.ActivateConsumerTransactionHistory(rm); err != nil {
 							util.Debug("consumer transaction history activation pending: %v", err)
+						}
+					}
+					if cfg.ConsumerEmptyISRRecoveryEnabled {
+						if err := clusterController.ActivateConsumerEmptyISRRecovery(rm); err != nil {
+							util.Debug("consumer empty ISR recovery activation pending: %v", err)
 						}
 					}
 					if cfg.ConsumerCooperativeEnabled {
@@ -394,59 +400,8 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 			return fmt.Errorf("activate installed recovery runtime: %w", err)
 		}
 	}
-	close(recoveryRuntimeReady)
-	if cfg.EnabledDistribution {
-		if cd == nil {
-			return fmt.Errorf("%w: coordinator unavailable", ErrConsumerMetadataRecovery)
-		}
-		if err := globalCH.CaptureGroupRecoveryOwnership(); err != nil {
-			return fmt.Errorf("%w: capture ownership baseline: %w", ErrConsumerMetadataRecovery, err)
-		}
-		if err := awaitDistributedConsumerMetadataRecovery(ctx, globalCH); err != nil {
-			return err
-		}
-		if err := globalCH.StartGroupRecoveryMonitor(ctx); err != nil {
-			return fmt.Errorf("%w: reconcile ownership after startup replay: %w", ErrConsumerMetadataRecovery, err)
-		}
-		cd.Start()
-	}
-	if err := registerStaticConsumerGroups(cfg, tm, globalCH); err != nil {
-		return fmt.Errorf("register static consumer groups: %w", err)
-	}
-	if cfg.ObservationGRPCPort > 0 {
-		shutdownObservation, err := startObservationGRPC(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		defer shutdownObservation()
-		util.Info("Read-only observation gRPC listener started on 127.0.0.1:%d", cfg.ObservationGRPCPort)
-	}
-	if err := awaitPreparedTransactionRecovery(ctx, cfg.EnabledDistribution, globalCH.RecoverPreparedTransactions); err != nil {
-		return fmt.Errorf("failed to recover prepared transactions: %w", err)
-	}
-	globalCH.StartTransactionTimeoutMonitor(ctx)
-
-	addr := net.JoinHostPort(cfg.BrokerBindAddress, strconv.Itoa(cfg.BrokerPort))
-	var ln net.Listener
-	if cfg.UseTLS {
-		tlsConfig := &tls.Config{
-			Certificates: []tls.Certificate{cfg.TLSCert},
-			MinVersion:   tls.VersionTLS12,
-		}
-		ln, err = tls.Listen("tcp", addr, tlsConfig)
-	} else {
-		ln, err = net.Listen("tcp", addr)
-	}
-	if err != nil {
-		return err
-	}
-	defer func() { _ = ln.Close() }()
-	runtimeStops = append(runtimeStops, startServerWorker(ctx, func(ctx context.Context) {
-		<-ctx.Done()
-		healthState.SetReady(false)
-		_ = ln.Close()
-	}))
-	util.Info("🧩 Broker listening on %s (TLS=%v, Compression=%v)", addr, cfg.UseTLS, cfg.CompressionType)
+	// Expose recovery observations before the startup replay can block on an
+	// empty ISR. The startup readiness check remains false until client admission.
 
 	if cfg.EnabledDistribution {
 		healthState.AddCheck("cluster_leader", func(context.Context) error {
@@ -501,6 +456,60 @@ func RunServerContext(ctx context.Context, cfg *config.Config, tm *topic.TopicMa
 	} else {
 		util.Info("📉 Exporter disabled")
 	}
+
+	close(recoveryRuntimeReady)
+	if cfg.EnabledDistribution {
+		if cd == nil {
+			return fmt.Errorf("%w: coordinator unavailable", ErrConsumerMetadataRecovery)
+		}
+		if err := globalCH.CaptureGroupRecoveryOwnership(); err != nil {
+			return fmt.Errorf("%w: capture ownership baseline: %w", ErrConsumerMetadataRecovery, err)
+		}
+		if err := awaitDistributedConsumerMetadataRecovery(ctx, globalCH); err != nil {
+			return err
+		}
+		if err := globalCH.StartGroupRecoveryMonitor(ctx); err != nil {
+			return fmt.Errorf("%w: reconcile ownership after startup replay: %w", ErrConsumerMetadataRecovery, err)
+		}
+		cd.Start()
+	}
+	if err := registerStaticConsumerGroups(cfg, tm, globalCH); err != nil {
+		return fmt.Errorf("register static consumer groups: %w", err)
+	}
+	if cfg.ObservationGRPCPort > 0 {
+		shutdownObservation, err := startObservationGRPC(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer shutdownObservation()
+		util.Info("Read-only observation gRPC listener started on 127.0.0.1:%d", cfg.ObservationGRPCPort)
+	}
+	if err := awaitPreparedTransactionRecovery(ctx, cfg.EnabledDistribution, globalCH.RecoverPreparedTransactions); err != nil {
+		return fmt.Errorf("failed to recover prepared transactions: %w", err)
+	}
+	globalCH.StartTransactionTimeoutMonitor(ctx)
+
+	addr := net.JoinHostPort(cfg.BrokerBindAddress, strconv.Itoa(cfg.BrokerPort))
+	var ln net.Listener
+	if cfg.UseTLS {
+		tlsConfig := &tls.Config{
+			Certificates: []tls.Certificate{cfg.TLSCert},
+			MinVersion:   tls.VersionTLS12,
+		}
+		ln, err = tls.Listen("tcp", addr, tlsConfig)
+	} else {
+		ln, err = net.Listen("tcp", addr)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ln.Close() }()
+	runtimeStops = append(runtimeStops, startServerWorker(ctx, func(ctx context.Context) {
+		<-ctx.Done()
+		healthState.SetReady(false)
+		_ = ln.Close()
+	}))
+	util.Info("🧩 Broker listening on %s (TLS=%v, Compression=%v)", addr, cfg.UseTLS, cfg.CompressionType)
 
 	workerCount := maxClientConnections(cfg)
 	workerCh := make(chan net.Conn, workerCount)

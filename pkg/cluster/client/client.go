@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -52,6 +53,7 @@ func (c *TCPClusterClient) StartHeartbeat(
 	nodeID, incarnationID, localAddr string,
 	discoveryPort int,
 	proofProvider func() []fsm.ISRCatchupProof,
+	currentLeader ...func() string,
 ) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -67,12 +69,21 @@ func (c *TCPClusterClient) StartHeartbeat(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// Desynchronize proof publication from periodic replica flushes.
+				// The independent leader-liveness heartbeat keeps its cadence.
+				// #nosec G404 -- Heartbeat scheduling jitter is not security-sensitive randomness.
+				ticker.Reset(900*time.Millisecond + time.Duration(rand.Int64N(int64(200*time.Millisecond))))
 				var proofs []fsm.ISRCatchupProof
 				if proofProvider != nil {
 					proofs = proofProvider()
 				}
-				// sendHeartbeat internal loop uses goroutines now
-				_ = c.sendHeartbeat(ctx, peers, nodeID, incarnationID, localAddr, discoveryPort, proofs)
+				// Send the same validated proof batch to the elected leader even
+				// when it joined after the static peer list was configured.
+				var leaderAddr string
+				if len(proofs) > 0 && len(currentLeader) > 0 && currentLeader[0] != nil {
+					leaderAddr = currentLeader[0]()
+				}
+				_ = c.sendHeartbeat(ctx, peers, nodeID, incarnationID, localAddr, discoveryPort, proofs, leaderAddr)
 			}
 		}
 	}()
@@ -135,6 +146,7 @@ func (c *TCPClusterClient) sendHeartbeat(
 	nodeID, incarnationID, localAddr string,
 	discoveryPort int,
 	proofs []fsm.ISRCatchupProof,
+	leaderAddr string,
 ) error {
 	apiPort := discoveryPort
 	if apiPort == 0 {
@@ -150,9 +162,12 @@ func (c *TCPClusterClient) sendHeartbeat(
 		fields["catchup_proofs"] = string(body)
 	}
 
-	targets := make([]string, 0, len(peers)+1)
+	targets := make([]string, 0, len(peers)+2)
 	targets = append(targets, peers...)
 	targets = append(targets, localAddr)
+	if leaderAddr != "" {
+		targets = append(targets, leaderAddr)
+	}
 	seen := make(map[string]struct{}, len(targets))
 	var workers sync.WaitGroup
 	for _, peer := range targets {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,6 +139,7 @@ type RaftReplicationManager struct {
 
 func NewRaftReplicationManager(ctx context.Context, cfg *config.Config, brokerID string, topicManager *topic.TopicManager, coordinator *coordinator.Coordinator, client client.TCPClusterClient) (*RaftReplicationManager, error) {
 	brokerFSM := fsm.NewBrokerFSMWithTransactionCoordinatorShards(topicManager, coordinator, cfg.TransactionCoordinatorShards)
+	brokerFSM.SetConsumerEmptyISRProofEnabled(cfg.ConsumerEmptyISRRecoveryEnabled)
 	// Raft may restore snapshots and replay empty-ISR recovery entries during
 	// NewRaft, so Apply must see the configured cluster default immediately.
 	brokerFSM.SetDefaultMinISR(cfg.MinInSyncReplicas)
@@ -656,6 +658,9 @@ func (rm *RaftReplicationManager) ApplyCommand(prefix string, data []byte) error
 	if prefix == "PARTITION_LOCAL_COMMIT_ACTIVATE" {
 		return rm.applyPartitionCommitActivation(context.Background(), data)
 	}
+	if prefix == "CONSUMER_EMPTY_ISR_ACTIVATE" {
+		return rm.applyConsumerEmptyISRActivation(context.Background())
+	}
 	fullCmd := []byte(fmt.Sprintf("%s:%s", prefix, string(data)))
 	timeout := raftApplyTimeoutForCommand(prefix)
 	future := rm.raft.Apply(fullCmd, timeout)
@@ -677,6 +682,9 @@ func (rm *RaftReplicationManager) ApplyCommandContext(ctx context.Context, prefi
 	if prefix == "PARTITION_LOCAL_COMMIT_ACTIVATE" {
 		return rm.applyPartitionCommitActivation(ctx, data)
 	}
+	if prefix == "CONSUMER_EMPTY_ISR_ACTIVATE" {
+		return rm.applyConsumerEmptyISRActivation(ctx)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -689,6 +697,55 @@ func (rm *RaftReplicationManager) ApplyCommandContext(ctx context.Context, prefi
 	}
 	future := rm.raft.Apply([]byte(prefix+":"+string(data)), timeout)
 	return applyCommandResult(future, waitForApplyFutureContext(ctx, future))
+}
+
+// Re-read Raft membership under the same lock used for voter admission. The
+// controller's capability check is only an optimization; an admitted member
+// must not race an irreversible protocol activation.
+func (rm *RaftReplicationManager) applyConsumerEmptyISRActivation(ctx context.Context) error {
+	rm.membership.Lock()
+	defer rm.membership.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !rm.IsLeader() {
+		return raft.ErrNotLeader
+	}
+	barrier, ok := rm.raft.(interface {
+		Barrier(time.Duration) raft.Future
+	})
+	if !ok {
+		return errors.New("consumer empty ISR activation barrier unavailable")
+	}
+	if err := barrier.Barrier(defaultRaftApplyTimeout).Error(); err != nil {
+		return err
+	}
+	configuration := rm.raft.GetConfiguration()
+	if err := configuration.Error(); err != nil {
+		return err
+	}
+	var voters []string
+	for _, server := range configuration.Configuration().Servers {
+		broker := rm.fsm.GetBroker(string(server.ID))
+		if broker == nil || broker.RecoveryProtocol < fsm.ConsumerEmptyISRRecoveryProtocolVersion || broker.IncarnationID == "" || broker.IncarnationEpoch == 0 {
+			return fmt.Errorf("consumer empty ISR activation requires current capability for Raft member %s", server.ID)
+		}
+		voters = append(voters, string(server.ID))
+	}
+	sort.Strings(voters)
+	command, err := rm.fsm.BuildConsumerEmptyISRActivation(voters)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(command)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	future := rm.raft.Apply(append([]byte("CONSUMER_EMPTY_ISR_ACTIVATE:"), payload...), defaultRaftApplyTimeout)
+	return applyCommandResult(future, future.Error())
 }
 
 func (rm *RaftReplicationManager) applyPartitionCommitActivation(ctx context.Context, data []byte) error {
@@ -789,6 +846,12 @@ func (rm *RaftReplicationManager) AddVoter(id string, addr string) error {
 func (rm *RaftReplicationManager) AddVoterAtIndex(id string, addr string, configurationIndex uint64) error {
 	rm.membership.Lock()
 	defer rm.membership.Unlock()
+	if rm.fsm != nil && rm.fsm.ConsumerEmptyISREnabled() {
+		broker := rm.fsm.GetBroker(id)
+		if broker == nil || broker.Addr != addr || broker.Status != "active" || broker.RecoveryProtocol < fsm.ConsumerEmptyISRRecoveryProtocolVersion || broker.IncarnationID == "" || broker.IncarnationEpoch == 0 {
+			return fmt.Errorf("voter %s requires current consumer empty ISR recovery capability", id)
+		}
+	}
 	if rm.fsm != nil && rm.fsm.HasPartitionLocalCommitAuthority() {
 		broker := rm.fsm.GetBroker(id)
 		if broker == nil || broker.Addr != addr || broker.Status != "active" ||

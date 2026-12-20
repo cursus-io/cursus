@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
@@ -21,6 +22,7 @@ type consumerHistoryCursor struct {
 	first     uint64
 	valid     bool
 	idle      consumerHistoryIdleCache
+	raw       coordinator.ConsumerHistoryRawCache
 }
 
 func (c *consumerHistoryCursor) advance(partition int, first uint64) {
@@ -52,6 +54,12 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	}
 	if err = ch.consumerReadinessError(); err != nil {
 		return result, err
+	}
+	// A newly owned partition needs the recovery lease promptly. Avoid
+	// repeatedly scanning or claiming maintenance admission while it loads.
+	if !ch.localConsumerOwnershipRecovered() {
+		result.SkippedReason = "ownership_recovery_pending"
+		return result, nil
 	}
 	var plan *consumerRecoveryPlan
 	phaseStart := time.Now()
@@ -103,7 +111,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		chosen := -1
 		for i, candidate := range candidates {
 			first, end := candidate.segment.Range()
-			if !candidate.segment.Empty() && cursor.idle.contains(candidate.partition, first, end) {
+			if candidate.segment.Empty() && !candidate.segment.Prunable() || !candidate.segment.Empty() && cursor.idle.contains(candidate.partition, first, end) {
 				continue
 			}
 			if chosen < 0 {
@@ -150,20 +158,24 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	}
 	first, end := selected.Range()
 	cursor.advance(target, first)
-	prepare := work.Prepare
+	var raw *coordinator.ConsumerHistoryRawCache
+	if len(plan.missing) == 0 {
+		raw = &cursor.raw
+	} else {
+		cursor.raw = coordinator.ConsumerHistoryRawCache{}
+	}
 	if len(segments) > 1 {
 		_, end = segments[len(segments)-1].Range()
-		prepare = work.PrepareSweep
 	}
 	counted := &consumerHistoryCountingReader{ConsumerMetadataIndexReader: newConsumerHistoryPagedSource(ctx, ch, plan)}
-	certificate, err = prepare(counted, target, first, end)
+	certificate, err = work.PrepareCached(counted, target, first, end, len(segments) > 1, raw)
 	if err == nil && len(segments) > 1 {
 		var safe bool
 		sweep, safe = certificate.Sweep()
 		if !safe {
 			segments = segments[:1]
 			_, end = selected.Range()
-			certificate, err = work.Prepare(counted, target, first, end)
+			certificate, err = work.PrepareCached(counted, target, first, end, false, raw)
 		}
 	}
 	metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("certify").Observe(time.Since(phaseStart).Seconds())
@@ -175,7 +187,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	// complete proof with identical inputs before and after all source reads.
 	noWork := certificate.RemovalCount() == 0
 	for _, segment := range segments {
-		noWork = noWork && !segment.Empty()
+		noWork = noWork && !segment.Prunable()
 	}
 	if noWork {
 		if snapshot != nil && snapshot.authority == work.Authority() &&
@@ -193,15 +205,22 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	phaseStart = time.Now()
 	var previousPublication time.Duration
 	for _, segment := range segments {
-		if err = waitConsumerHistoryPublication(ctx, previousPublication); err != nil {
-			break
-		}
 		first, end := segment.Range()
 		if sweep != nil {
 			certificate, err = sweep.Segment(first, end)
 			if err != nil {
 				break
 			}
+			if certificate.RemovalCount() == 0 && !segment.Prunable() {
+				if err = sweep.SkipUnchanged(certificate); err != nil {
+					break
+				}
+				cursor.advance(target, first)
+				continue
+			}
+		}
+		if err = waitConsumerHistoryPublication(ctx, previousPublication); err != nil {
+			break
 		}
 		var part disk.CompactionResult
 		publicationStart := time.Now()
@@ -230,8 +249,8 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 }
 
 // An ordered sweep must not immediately reacquire exclusive admission for each
-// segment. Give requests and ownership recovery at least as much time as the
-// preceding publication used, with a floor above the ordinary retry interval.
+// segment. Give foreground requests and ownership recovery at least twice
+// the preceding publication time, with a floor that also covers short writes.
 // The certificate is still validated after the pause; no lock or lease is held.
 func (ch *CommandHandler) consumerHistoryActivationBlock(state *fsm.BrokerFSM) string {
 	if state == nil {
@@ -250,10 +269,8 @@ func waitConsumerHistoryPublication(ctx context.Context, previous time.Duration)
 	if previous == 0 {
 		return ctx.Err()
 	}
-	if previous < 25*time.Millisecond {
-		previous = 25 * time.Millisecond
-	}
-	timer := time.NewTimer(previous)
+	wait := max(100*time.Millisecond, 2*previous)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -288,7 +305,7 @@ func (ch *CommandHandler) publishConsumerHistorySegment(ctx context.Context, pla
 						return e
 					}
 					var e error
-					if certificate.RemovalCount() != 0 || selected.Empty() {
+					if certificate.RemovalCount() != 0 || selected.Prunable() {
 						selected, e = view.RefreshConsumerHistorySegment(ctx, selected)
 						if e != nil {
 							return e
@@ -372,9 +389,13 @@ func (r *consumerHistoryCountingReader) ReadRawConsumerMetadataIndex(p int, offs
 }
 
 func (ch *CommandHandler) withConsumerHistoryFence(ctx context.Context, fn func([]fsm.PartitionMetadata) error) error {
-	attempt, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	defer cancel()
-	release, err := ch.Coordinator.BeginConsumerMetadataRecovery(attempt)
+	if !ch.localConsumerOwnershipRecovered() {
+		return ErrConsumerRecoveryPending
+	}
+	release, err := ch.Coordinator.TryBeginConsumerHistoryPublication(ctx)
+	if errors.Is(err, coordinator.ErrConsumerSnapshotBusy) {
+		return fsm.ErrConsumerMetadataFencePending
+	}
 	if err != nil {
 		return err
 	}
@@ -414,6 +435,7 @@ func (ch *CommandHandler) startConsumerHistoryMonitor(ctx context.Context) error
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 		cursor := consumerHistoryCursor{}
+		delay := interval
 		for {
 			select {
 			case <-ctx.Done():
@@ -426,11 +448,34 @@ func (ch *CommandHandler) startConsumerHistoryMonitor(ctx context.Context) error
 				} else if result.RecordsRemoved > 0 {
 					util.Info("Consumer history compaction removed=%d bytes_before=%d bytes_after=%d elapsed=%s", result.RecordsRemoved, result.BytesBefore, result.BytesAfter, time.Since(start))
 				}
-				// A long pass must not consume an already queued ticker event and
-				// immediately start another exclusive publication pass.
-				timer.Reset(interval)
+				// A long pass must not consume an already queued ticker event.
+				// Back off expensive unsuccessful certifications so continuing
+				// writes cannot immediately trigger another complete replay.
+				delay = nextConsumerHistoryDelay(interval, delay, result, err)
+				wait := delay
+				if delay > interval {
+					spread := min(delay/4, 30*time.Second-delay)
+					if spread > 0 {
+						// #nosec G404 -- Retry jitter is not security-sensitive randomness.
+						wait += time.Duration(rand.Int64N(int64(spread)))
+					}
+				}
+				timer.Reset(wait)
 			}
 		}
 	}()
 	return nil
+}
+
+func nextConsumerHistoryDelay(interval, previous time.Duration, result disk.CompactionResult, err error) time.Duration {
+	// Successful reclamation and cheap idle checks keep the configured cadence.
+	if result.SegmentsRewritten > 0 || result.RecordsRemoved > 0 ||
+		(err == nil && result.SkippedReason != "no_superseded_records") {
+		return interval
+	}
+	const maximum = 30 * time.Second
+	if interval >= maximum {
+		return interval
+	}
+	return min(maximum, 2*max(interval, previous))
 }

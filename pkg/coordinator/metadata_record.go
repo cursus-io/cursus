@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -569,25 +570,33 @@ func encodeConsumerMetadataRecord(record ConsumerMetadataRecord) ([]byte, string
 }
 
 func decodeConsumerMetadataRecord(payload string) (ConsumerMetadataRecord, bool, error) {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(payload), &object); err != nil {
-		return ConsumerMetadataRecord{}, false, err
+	version, canonical := canonicalConsumerMetadataVersion(payload)
+	if !canonical {
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(payload), &object); err != nil {
+			return ConsumerMetadataRecord{}, false, err
+		}
+		versionRaw, versioned := object["version"]
+		if !versioned {
+			return ConsumerMetadataRecord{}, false, nil
+		}
+		if err := json.Unmarshal(versionRaw, &version); err != nil {
+			return ConsumerMetadataRecord{}, true, fmt.Errorf("decode consumer metadata version: %w", err)
+		}
 	}
-	versionRaw, versioned := object["version"]
-	if !versioned {
-		return ConsumerMetadataRecord{}, false, nil
-	}
-	var version int
-	if err := json.Unmarshal(versionRaw, &version); err != nil {
-		return ConsumerMetadataRecord{}, true, fmt.Errorf("decode consumer metadata version: %w", err)
-	}
-	decoder := json.NewDecoder(bytes.NewBufferString(payload))
+	decoder := json.NewDecoder(strings.NewReader(payload))
 	decoder.DisallowUnknownFields()
 	var record ConsumerMetadataRecord
 	if err := decoder.Decode(&record); err != nil {
+		if canonical && !json.Valid([]byte(payload)) {
+			return ConsumerMetadataRecord{}, false, err
+		}
 		return ConsumerMetadataRecord{}, true, err
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if canonical && !json.Valid([]byte(payload)) {
+			return ConsumerMetadataRecord{}, false, fmt.Errorf("consumer metadata record has trailing content")
+		}
 		return ConsumerMetadataRecord{}, true, fmt.Errorf("consumer metadata record has trailing content")
 	}
 	record = canonicalConsumerMetadataRecord(record)
@@ -598,6 +607,29 @@ func decodeConsumerMetadataRecord(payload string) (ConsumerMetadataRecord, bool,
 		return ConsumerMetadataRecord{}, true, err
 	}
 	return record, true, nil
+}
+
+// The broker's encoder emits version first as a decimal integer. Avoid the
+// allocation-heavy preliminary object decode for this common representation.
+// Escaped or repeated keys, legacy payloads and noncanonical version fields
+// retain the original exact-key JSON object validation.
+func canonicalConsumerMetadataVersion(payload string) (int, bool) {
+	const prefix = `{"version":`
+	if !strings.HasPrefix(payload, prefix) {
+		return 0, false
+	}
+	rest := payload[len(prefix):]
+	end := strings.IndexAny(rest, ",}")
+	if end <= 0 || strings.ContainsRune(rest[end:], '\\') || strings.Contains(rest[end:], `"version"`) {
+		return 0, false
+	}
+	version, err := strconv.Atoi(rest[:end])
+	if err != nil || version < 1 || strconv.Itoa(version) != rest[:end] {
+		return 0, false
+	}
+	// A malformed canonical-looking object must still be rejected by the
+	// same strict decoder below (including unknown fields and trailing input).
+	return version, true
 }
 
 // DecodeConsumerMetadataRecord is a read-only decoder used by the storage
@@ -799,18 +831,22 @@ func (c *Coordinator) recoverConsumerMetadataWithOptions(reader OffsetLogReader,
 // recoverConsumerMetadataWithPolicy preserves ordinary replay semantics without
 // treating a live overlay as a certified legacy recovery seed.
 func (c *Coordinator) recoverConsumerMetadataWithPolicy(reader OffsetLogReader, strict, preserveSessionClocks bool) (ConsumerMetadataRecoveryStatus, error) {
-	return c.recoverConsumerMetadataWithValidation(reader, strict, preserveSessionClocks, false)
+	return c.recoverConsumerMetadataWithValidation(reader, strict, preserveSessionClocks, false, nil)
 }
 
 // recoverConsumerMetadataWithValidation materializes committed candidates before
 // publication. Legacy overlay validation is used only on detached strict replay.
-func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogReader, strict, preserveSessionClocks, validateLegacyOverlay bool) (ConsumerMetadataRecoveryStatus, error) {
+func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogReader, strict, preserveSessionClocks, validateLegacyOverlay bool, history *historyPlanReader) (ConsumerMetadataRecoveryStatus, error) {
 	const batchSize = 1024
 	status := ConsumerMetadataRecoveryStatus{Phase: "consumer_metadata_scan"}
 	c.mu.RLock()
 	importGeneration := c.stateImportGeneration
 	c.mu.RUnlock()
 	candidates := newConsumerMetadataCandidates()
+	var chains historyOffsetChains
+	if history != nil && history.compactOffsets && len(c.checkpointStartOffsets) == 0 && len(c.migrationRecords) == 0 {
+		chains = make(historyOffsetChains)
+	}
 	legacy := make(legacyRecoveryState)
 	legacyRecordCounts := make(map[string]int)
 
@@ -858,7 +894,7 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 					continue
 				}
 
-				record, versioned, decodeErr := decodeConsumerMetadataRecord(message.Payload)
+				record, versioned, decodeErr := history.decode(message)
 				if decodeErr != nil {
 					status.CorruptRecords++
 					if !strict && !c.standalone && !strings.HasPrefix(message.Key, "cursus.consumer.offset-reservations.") {
@@ -879,12 +915,26 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 						}
 						return status, fmt.Errorf("internal metadata key mismatch partition=%d offset=%d", partition, message.Offset)
 					}
+					if chains != nil {
+						if len(record.InitialOffsets) != 0 {
+							return status, errConsumerHistoryOffsetOrder
+						}
+						if record.Type == ConsumerMetadataRecordOffsetSnapshot {
+							if err := chains.observe(record, &status); err != nil {
+								return status, err
+							}
+							continue
+						}
+					}
 					if err := candidates.selectLogRecord(record, &status, partition, message.Offset); err != nil {
 						return status, fmt.Errorf("select internal metadata partition=%d offset=%d: %w", partition, message.Offset, err)
 					}
 					continue
 				}
 
+				if chains != nil {
+					return status, errConsumerHistoryOffsetOrder
+				}
 				groupName, topicName, offsets, parseErr := parseOffsetLogPayload(message.Payload)
 				if parseErr != nil {
 					status.CorruptRecords++
@@ -934,6 +984,7 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 		legacy = make(legacyRecoveryState)
 		legacyRecordCounts = make(map[string]int)
 	}
+	chains.materialize(&candidates)
 	for _, raw := range c.migrationRecords {
 		record := canonicalConsumerMetadataRecord(raw)
 		if err := validateConsumerMetadataRecord(record); err != nil {

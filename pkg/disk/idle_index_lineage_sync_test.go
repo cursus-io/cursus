@@ -120,9 +120,10 @@ func TestBackgroundLineageReusesCurrentDataSync(t *testing.T) {
 		return []types.DiskMessage{{Topic: "orders", Offset: offset, Payload: "record"}}
 	}
 
-	// A background capture can establish a proof for this builder even
-	// when the current log has not been covered by an acknowledged batch.
-	capture(true, 0, 1)
+	// The explicit proof above supplied the same file-and-tail durability
+	// witness before the background builder was published. Reuse it here;
+	// a later explicit proof must still perform its own sync.
+	capture(true, 0, 0)
 	for i := 0; i < 5; i++ {
 		capture(true, 0, 0)
 	}

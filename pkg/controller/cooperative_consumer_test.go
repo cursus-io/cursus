@@ -37,6 +37,7 @@ func TestCooperativeOffsetAppendFailureClassification(t *testing.T) {
 	for _, response := range []string{
 		`ERROR: broker_error offset=131 reason="forward raft apply to leader: leader unknown"`,
 		`ERROR: consumer_route_fenced`,
+		`ERROR: PARTITION_LEADER_FENCED offset=8 reason="metadata partition leader changed"`,
 		`ERROR: insufficient_in_sync_replicas`,
 	} {
 		parsed, ok := protocol.ParseErrorResponse(formatCoordinatorError(consumerOffsetAppendError(response)))

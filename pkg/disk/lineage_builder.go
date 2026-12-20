@@ -26,7 +26,6 @@ type lineageBuild struct {
 	checkpointBytes                                uint64
 	endpoints                                      map[uint64]lineageCursor
 	bytesRead, recordsHashed, journalBytes, chunks uint64
-	syncedData                                     committedDataSync
 }
 
 func (d *DiskHandler) lockLineageBuilder(ctx context.Context) (func(), error) {
@@ -74,22 +73,22 @@ func (d *DiskHandler) lineageSnapshot(ctx context.Context, background bool) (raw
 	if d.file == nil {
 		return rawFrameCursor{}, 0, errors.New("lineage log is closed")
 	}
-	// FlushedOffset is a written tail. Capture its fsync witness under ioMu.
-	// Background publication can reuse the current data proof from a committed
-	// write or from this builder's previous capture. Explicit requests still
-	// cross the filesystem boundary independently.
-	current := committedDataSync{file: d.file, revision: d.contentRevision, end: d.writtenTail}
-	progress := d.lineageProgress
-	clean := d.writer == nil || d.writer.Buffered() == 0
-	reusable := background && clean && d.writeAvailabilityError() == nil &&
-		(d.syncedBatch == current || (progress != nil && progress.syncedData == current))
-	if !reusable {
+	// FlushedOffset is a written tail. Background maintenance may reuse the
+	// exact successful periodic/append sync. An explicit recovery proof still
+	// performs its own fresh durability boundary and verifies the sidecar.
+	if !background || !d.currentDataSyncCoversTailLocked() {
 		metrics.RecordRecoveryWork(metrics.RecoveryLineage, metrics.RecoverySyncCalls, 1)
-		if err := d.syncFile(d.file); err != nil {
-			return rawFrameCursor{}, 0, d.markWriteUnavailable(fmt.Errorf("sync lineage log: %w", err))
+		var syncErr error
+		if background {
+			syncErr = d.syncCurrentDataLocked()
+		} else {
+			syncErr = d.syncFile(d.file)
 		}
-		if clean && progress != nil && d.writeAvailabilityError() == nil {
-			progress.syncedData = current
+		if syncErr != nil {
+			return rawFrameCursor{}, 0, d.markWriteUnavailable(fmt.Errorf("sync lineage log: %w", syncErr))
+		}
+		if !background {
+			d.recordCurrentDataSyncLocked()
 		}
 	}
 	start := d.segments[0]

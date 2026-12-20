@@ -467,7 +467,8 @@ func (c *Coordinator) prepareConsumerMetadataReplayIndexed(reader ConsumerMetada
 			}
 		}
 	}
-	status, err := scratch.recoverConsumerMetadataWithValidation(replayReader, !stamp.legacyStartup || stamp.legacyFenced, false, stamp.legacyFenced)
+	history, _ := reader.(*historyPlanReader)
+	status, err := scratch.recoverConsumerMetadataWithValidation(replayReader, !stamp.legacyStartup || stamp.legacyFenced, false, stamp.legacyFenced, history)
 	if errors.Is(err, errConsumerReplayIndexFallback) || err != nil && indexed != nil && indexed.cached != nil {
 		full, fullErr := c.prepareConsumerMetadataReplayIndexed(reader, scope, stamp, false)
 		if full != nil && indexed != nil {

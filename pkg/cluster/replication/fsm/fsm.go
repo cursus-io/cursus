@@ -42,10 +42,11 @@ const (
 	FailureDomainPlacementProtocolVersion     = 14
 	BrokerProtocolVersionCurrent              = FailureDomainPlacementProtocolVersion
 	// Recovery capabilities are additive and do not raise lifecycle requirements.
-	IndexedRecoveryProtocolVersion   = 1
-	BootstrapRecoveryProtocolVersion = 2
-	EmptyISRRecoveryProtocolVersion  = 3
-	RecoveryProtocolVersionCurrent   = EmptyISRRecoveryProtocolVersion
+	IndexedRecoveryProtocolVersion          = 1
+	BootstrapRecoveryProtocolVersion        = 2
+	EmptyISRRecoveryProtocolVersion         = 3
+	ConsumerEmptyISRRecoveryProtocolVersion = 6
+	RecoveryProtocolVersionCurrent          = ConsumerEmptyISRRecoveryProtocolVersion
 )
 
 type ReplicationEntry struct {
@@ -56,14 +57,15 @@ type ReplicationEntry struct {
 }
 
 type BrokerInfo struct {
-	ID                string    `json:"id"`
-	Addr              string    `json:"addr"`
-	ClientAddr        string    `json:"client_addr,omitempty"`
-	FailureDomain     string    `json:"failure_domain,omitempty"`
-	Status            string    `json:"status"`
-	LastSeen          time.Time `json:"last_seen"`
-	LifecycleProtocol int       `json:"lifecycle_protocol,omitempty"`
-	RecoveryProtocol  int       `json:"recovery_protocol,omitempty"`
+	ID                            string    `json:"id"`
+	Addr                          string    `json:"addr"`
+	ClientAddr                    string    `json:"client_addr,omitempty"`
+	FailureDomain                 string    `json:"failure_domain,omitempty"`
+	Status                        string    `json:"status"`
+	LastSeen                      time.Time `json:"last_seen"`
+	LifecycleProtocol             int       `json:"lifecycle_protocol,omitempty"`
+	RecoveryProtocol              int       `json:"recovery_protocol,omitempty"`
+	ConsumerRecoveryDefaultMinISR int       `json:"consumer_recovery_default_min_isr,omitempty"`
 	// Process-owned readiness for new strict routing activation. Missing legacy
 	// registrations are false. This is not a consumer checkpoint or authority.
 	ConsumerRoutingReady      bool `json:"consumer_routing_ready,omitempty"`
@@ -89,6 +91,11 @@ type TransactionCoordinatorShard struct {
 }
 
 type BrokerFSMState struct {
+	ConsumerEmptyISRMinISR              int                                            `json:"consumerEmptyISRMinISR,omitempty"`
+	ConsumerEmptyISRActivated           bool                                           `json:"consumerEmptyISRActivated,omitempty"`
+	ConsumerEmptyISRRevision            uint64                                         `json:"consumerEmptyISRRevision,omitempty"`
+	ConsumerDistributedCertificate      *ConsumerPartitionCertificate                  `json:"consumerDistributedCertificate,omitempty"`
+	ConsumerEmptyISRConflictAuthority   string                                         `json:"consumerEmptyISRConflictAuthority,omitempty"`
 	FailureDomainPlacementActivated     bool                                           `json:"failureDomainPlacementActivated,omitempty"`
 	ConsumerTransactionHistoryActivated bool                                           `json:"consumerTransactionHistoryActivated,omitempty"`
 	CooperativePartitionGrowthActivated bool                                           `json:"cooperativePartitionGrowthActivated,omitempty"`
@@ -115,6 +122,20 @@ type BrokerFSMState struct {
 }
 
 type BrokerFSM struct {
+	consumerEmptyISRMinISR              int
+	consumerEmptyISRActivated           bool
+	consumerEmptyISRProofDisabled       atomic.Bool
+	consumerEmptyISRRevision            uint64
+	consumerEmptyISRConflictAuthority   string
+	consumerDistributedCertificate      *ConsumerPartitionCertificate
+	consumerPartitionWitnesses          map[int]*consumerPartitionLocalWitness
+	consumerPartitionWitnessMu          sync.RWMutex
+	consumerPartitionFailures           map[int]consumerEmptyISRFailure
+	consumerCertifiedReplayProvider     ConsumerCertifiedReplayProvider
+	consumerEmptyISRScanMu              sync.Mutex
+	consumerEmptyISRReplay              *consumerEmptyISRReplayResult
+	consumerEmptyISRCache               *consumerEmptyISRReplayResult // Guarded by consumerEmptyISRScanMu across authority refreshes.
+	consumerEmptyISRFailure             consumerEmptyISRFailure
 	consumerTransactionHistoryActivated bool
 	consumerTransactionHistoryFlag      atomic.Bool
 	cooperativePartitionGrowthActivated bool
@@ -376,8 +397,20 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyReplicaReassignmentCommand(strings.TrimPrefix(data, "REPLICA_REASSIGN:"))
 	case strings.HasPrefix(data, "ISR_CATCHUP:"):
 		res = f.applyISRCatchupCommand(strings.TrimPrefix(data, "ISR_CATCHUP:"))
+	case strings.HasPrefix(data, "ISR_CONSUMER_DISTRIBUTED_RECOVER:"):
+		res = f.applyConsumerDistributedRecovery(strings.TrimPrefix(data, "ISR_CONSUMER_DISTRIBUTED_RECOVER:"))
 	case strings.HasPrefix(data, "ISR_EMPTY_RECOVER:"):
 		res = f.applyISREmptyRecoveryCommand(strings.TrimPrefix(data, "ISR_EMPTY_RECOVER:"))
+	case strings.HasPrefix(data, "ISR_CONSUMER_DISTRIBUTED_READMIT:"):
+		res = f.applyConsumerDistributedReadmissions(strings.TrimPrefix(data, "ISR_CONSUMER_DISTRIBUTED_READMIT:"))
+	case strings.HasPrefix(data, "ISR_CONSUMER_READMIT:"):
+		res = f.applyConsumerCertifiedReadmission(strings.TrimPrefix(data, "ISR_CONSUMER_READMIT:"))
+	case strings.HasPrefix(data, "CONSUMER_EMPTY_ISR_ACTIVATE:"):
+		res = f.applyConsumerEmptyISRActivation(strings.TrimPrefix(data, "CONSUMER_EMPTY_ISR_ACTIVATE:"))
+	case strings.HasPrefix(data, "CONSUMER_PARTITION_CERTIFICATE:"):
+		res = f.applyConsumerPartitionCertificate(strings.TrimPrefix(data, "CONSUMER_PARTITION_CERTIFICATE:"))
+	case strings.HasPrefix(data, "CONSUMER_EMPTY_ISR_CONFLICT:"):
+		res = f.applyConsumerEmptyISRConflict(strings.TrimPrefix(data, "CONSUMER_EMPTY_ISR_CONFLICT:"))
 	case strings.HasPrefix(data, "ISR_QUARANTINE:"):
 		res = f.applyISRQuarantineCommand(strings.TrimPrefix(data, "ISR_QUARANTINE:"))
 	case strings.HasPrefix(data, "LEADER_ELECTION:"):
@@ -408,6 +441,15 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 
 	f.mu.Lock()
 	f.applied = log.Index
+	if f.consumerEmptyISRActivated && changesConsumerEmptyISRAuthority(data) {
+		f.consumerEmptyISRRevision = log.Index
+	}
+	if c := f.consumerDistributedCertificate; c != nil {
+		authority, _, err := f.consumerEmptyISRAuthorityLocked()
+		if err != nil || c.Authority != authority || authority == f.consumerEmptyISRConflictAuthority {
+			f.consumerDistributedCertificate = nil
+		}
+	}
 	f.mu.Unlock()
 
 	return res
@@ -436,7 +478,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		util.Error("Failed to decode snapshot: %v", err)
 		return fmt.Errorf("failed to restore snapshot: %w", err)
 	}
-	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement && header.Version != SnapshotVersionPartitionLocalCommits {
+	if header.Version != SnapshotVersionCurrent && header.Version != SnapshotVersionProducerEpoch && header.Version != SnapshotVersionLegacyEpoch && header.Version != SnapshotVersionCooperative && header.Version != SnapshotVersionCooperativeRuntime && header.Version != SnapshotVersionTransactionHistory && header.Version != SnapshotVersionCooperativePartitionGrowth && header.Version != SnapshotVersionFailureDomainPlacement && header.Version != SnapshotVersionPartitionLocalCommits && header.Version != SnapshotVersionConsumerEmptyISR {
 		return fmt.Errorf("%w: snapshot version %d is not supported; remove all Cursus persistent state and clean bootstrap version %d", ErrUnsupportedRecoveryProtocol, header.Version, SnapshotVersionCurrent)
 	}
 	var state BrokerFSMState
@@ -455,12 +497,28 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		(localCommit && !f.HasPartitionCommitStore()) {
 		return fmt.Errorf("%w: partition-local snapshot authority or commit store unavailable", ErrUnsupportedRecoveryProtocol)
 	}
-	if state.Version != SnapshotVersionPartitionLocalCommits && state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
+	if state.Version != SnapshotVersionPartitionLocalCommits && state.Version != SnapshotVersionConsumerEmptyISR && state.FailureDomainPlacementActivated != (state.Version == SnapshotVersionFailureDomainPlacement) {
 		return fmt.Errorf("invalid failure domain placement snapshot activation")
 	}
 	if state.FailureDomainPlacementActivated {
 		if err := validateFailureDomainPlacementBrokers(state.Brokers); err != nil {
 			return err
+		}
+	}
+	if state.ConsumerEmptyISRActivated != (state.Version == SnapshotVersionConsumerEmptyISR) || (!state.ConsumerEmptyISRActivated && state.ConsumerEmptyISRMinISR != 0) {
+		return fmt.Errorf("invalid consumer empty ISR snapshot activation")
+	}
+	if state.ConsumerEmptyISRActivated {
+		if state.ConsumerEmptyISRMinISR < 1 || !state.ConsumerHistoryActivated || state.ConsumerEmptyISRRevision == 0 || state.ConsumerEmptyISRRevision > state.Applied {
+			return fmt.Errorf("invalid consumer empty ISR snapshot authority")
+		}
+		if err := validateConsumerEmptyISRCapabilities(state.Brokers); err != nil {
+			return err
+		}
+	}
+	if state.ConsumerEmptyISRConflictAuthority != "" {
+		if !state.ConsumerEmptyISRActivated || validateRecoveryDigest(state.ConsumerEmptyISRConflictAuthority) != nil {
+			return fmt.Errorf("invalid consumer empty ISR conflict authority")
 		}
 	}
 	if (state.Version == SnapshotVersionCooperativePartitionGrowth && !state.CooperativePartitionGrowthActivated) ||
@@ -527,6 +585,17 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		return fmt.Errorf("restore topic definitions: %w", err)
 	}
 	restoredTopicState = topicStateFromDefinitions(definitions)
+	if state.ConsumerDistributedCertificate != nil {
+		f.mu.RLock()
+		minimum := f.defaultMinISR
+		f.mu.RUnlock()
+		validator := &BrokerFSM{consumerEmptyISRActivated: state.ConsumerEmptyISRActivated, consumerEmptyISRRevision: state.ConsumerEmptyISRRevision,
+			consumerEmptyISRConflictAuthority: state.ConsumerEmptyISRConflictAuthority, consumerEmptyISRMinISR: state.ConsumerEmptyISRMinISR, brokers: state.Brokers, partitionMetadata: state.PartitionMetadata,
+			topicState: restoredTopicState, defaultMinISR: minimum}
+		if err := validator.validateConsumerPartitionCertificateLocked(state.ConsumerDistributedCertificate); err != nil {
+			return fmt.Errorf("restore consumer partition certificate: %w", err)
+		}
+	}
 	if err := validateTopicCleanupBoundaries(state.TopicCleanupBoundaries, restoredTopicState, state.PartitionMetadata); err != nil {
 		return err
 	}
@@ -604,6 +673,16 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 	f.consumerTransactionHistoryActivated = state.ConsumerTransactionHistoryActivated
 	f.consumerTransactionHistoryFlag.Store(state.ConsumerTransactionHistoryActivated)
 	f.consumerHistoryActivated = state.ConsumerHistoryActivated
+	f.consumerEmptyISRActivated = state.ConsumerEmptyISRActivated
+	f.consumerEmptyISRMinISR = state.ConsumerEmptyISRMinISR
+	if state.ConsumerEmptyISRActivated {
+		metrics.ConsumerEmptyISRActivated.Set(1)
+	} else {
+		metrics.ConsumerEmptyISRActivated.Set(0)
+	}
+	f.consumerEmptyISRRevision = state.ConsumerEmptyISRRevision
+	f.consumerEmptyISRConflictAuthority = state.ConsumerEmptyISRConflictAuthority
+	f.consumerDistributedCertificate = state.ConsumerDistributedCertificate
 	f.consumerHistoryFlag.Store(state.ConsumerHistoryActivated)
 	f.cooperativePartitionGrowthActivated = state.CooperativePartitionGrowthActivated
 	f.failureDomainPlacementActivated = state.FailureDomainPlacementActivated
@@ -1009,6 +1088,9 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 	brokersCopy := make(map[string]*BrokerInfo, len(f.brokers))
 	for k, v := range f.brokers {
 		brokerCopy := *v
+		if !f.consumerEmptyISRActivated {
+			brokerCopy.ConsumerRecoveryDefaultMinISR = 0
+		}
 		// Older brokers reject unknown fields in snapshots. Until placement
 		// activation advances the snapshot version, processes report labels
 		// again after a legacy restore.
@@ -1093,6 +1175,11 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 	util.Debug("Creating FSM snapshot")
 	metrics.ConsumerSnapshotBusyConsecutive.Set(0)
 	return &BrokerFSMSnapshot{
+		consumerEmptyISRActivated:           f.consumerEmptyISRActivated,
+		consumerEmptyISRMinISR:              f.consumerEmptyISRMinISR,
+		consumerEmptyISRRevision:            f.consumerEmptyISRRevision,
+		consumerEmptyISRConflictAuthority:   f.consumerEmptyISRConflictAuthority,
+		consumerDistributedCertificate:      f.consumerDistributedCertificate,
 		partitionLocalCommits:               partitionLocalCommits,
 		failureDomainPlacementActivated:     f.failureDomainPlacementActivated,
 		consumerTransactionHistoryActivated: f.consumerTransactionHistoryActivated,

@@ -78,6 +78,7 @@ func idleConsumerHistoryFixture(t *testing.T, groups int) (*CommandHandler, *fsm
 	require.NoError(t, h.RecoverDistributedConsumerMetadata(context.Background()))
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_ROUTING_ACTIVATE:{"voters":["local"]}`)}))
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_HISTORY_ACTIVATE:{"voters":["local"]}`)}))
+	require.NoError(t, h.refreshLocalGroupRecovery())
 	return h, state, p
 }
 
@@ -86,6 +87,21 @@ func idleHistoryReadBytes(t *testing.T) float64 {
 	var metric dto.Metric
 	require.NoError(t, metrics.ConsumerHistoryReadPayloadBytes.Write(&metric))
 	return metric.GetCounter().GetValue()
+}
+
+func TestConsumerHistoryCompactionBackoffOnExpensiveNoProgress(t *testing.T) {
+	interval := time.Second
+	delay := interval
+	noRemoval := disk.CompactionResult{SkippedReason: "no_superseded_records"}
+	for _, seconds := range []int{2, 4, 8, 16, 30, 30} {
+		delay = nextConsumerHistoryDelay(interval, delay, noRemoval, nil)
+		require.Equal(t, time.Duration(seconds)*time.Second, delay)
+	}
+	require.Equal(t, interval, nextConsumerHistoryDelay(interval, delay, disk.CompactionResult{SkippedReason: "unchanged_history"}, nil))
+	require.Equal(t, interval, nextConsumerHistoryDelay(interval, delay, disk.CompactionResult{RecordsRemoved: 1}, nil))
+	require.Equal(t, interval, nextConsumerHistoryDelay(interval, delay, disk.CompactionResult{SegmentsRewritten: 1}, fmt.Errorf("later segment deferred")))
+	require.Equal(t, 2*time.Second, nextConsumerHistoryDelay(interval, interval, disk.CompactionResult{}, fmt.Errorf("authority changed")))
+	require.Equal(t, 5*time.Minute, nextConsumerHistoryDelay(5*time.Minute, 5*time.Minute, noRemoval, nil))
 }
 
 func TestConsumerHistoryIdleCacheInvalidatesAndReclaims(t *testing.T) {
@@ -187,6 +203,13 @@ func TestConsumerHistoryIdleCacheBindsAllSourcesAndRanges(t *testing.T) {
 	require.False(t, cache.contains(1, 0, 30))
 	cache.resetFor(makeSnapshot())
 	require.True(t, cache.contains(0, 0, 30))
+	appended := makeSnapshot()
+	appended.metadata[1].CommittedHWM++
+	appended.sources[1].end++
+	cache.remember(1, 0, 10)
+	cache.resetFor(appended)
+	require.True(t, cache.contains(0, 0, 30), "unrelated append does not supersede a target record")
+	require.False(t, cache.contains(1, 0, 10), "the appended source needs a new proof")
 	for name, change := range map[string]func(*consumerHistoryIdleSnapshot){
 		"other partition HWM":    func(s *consumerHistoryIdleSnapshot) { s.metadata[1].CommittedHWM++ },
 		"other prefix rewrite":   func(s *consumerHistoryIdleSnapshot) { s.sources[1].identity = "replaced" },
@@ -260,4 +283,47 @@ func TestConsumerHistoryIdleMeasurement(t *testing.T) {
 	peak := max(<-peakResult, finish.HeapAlloc)
 	stop = nil
 	t.Logf("idle_measurement passes=5 source_payload_bytes=%.0f allocation_bytes=%d start_heap_bytes=%d peak_heap_bytes=%d end_heap_bytes=%d elapsed=%s", idleHistoryReadBytes(t)-before, finish.TotalAlloc-start.TotalAlloc, start.HeapAlloc, peak, finish.HeapAlloc, elapsed)
+}
+
+// A new record in an unrelated source must not trigger a complete certification
+// of a previously clean partition. A target append still requires certification
+// and the existing test exercises actual reclamation and restart replay.
+func TestConsumerHistoryIdleCacheSkipsUnrelatedAppend(t *testing.T) {
+	h, state, _ := idleConsumerHistoryFixture(t, 64)
+	ctx := context.Background()
+	cursor := consumerHistoryCursor{}
+	result, err := h.compactConsumerHistory(ctx, &cursor)
+	require.NoError(t, err)
+	require.Equal(t, "no_superseded_records", result.SkippedReason)
+	p, err := h.TopicManager.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(1)
+	require.NoError(t, err)
+	record := coordinator.ConsumerMetadataRecord{Version: 1, Type: coordinator.ConsumerMetadataRecordRegistration,
+		Group: "unrelated-append", Topic: "orders", Epoch: 1, PartitionCount: 1}
+	require.NoError(t, p.ReplicaAppend([]types.Message{consumerMetadataMessage(t, record, 0)}))
+	p.FlushDisk()
+	require.NoError(t, p.ApplyReplicaHWM(1))
+	metadata := state.GetPartitionMetadata(config.ConsumerOffsetsTopicName + "-1")
+	metadata.CommittedHWM = 1
+	applyProjectionMetadata(t, state, 1, metadata)
+	before := idleHistoryReadBytes(t)
+	result, err = h.compactConsumerHistory(ctx, &cursor)
+	require.NoError(t, err)
+	require.Equal(t, "unchanged_history", result.SkippedReason)
+	require.Equal(t, before, idleHistoryReadBytes(t))
+}
+
+func TestConsumerHistoryDefersWhileOwnershipRecoveryIsPending(t *testing.T) {
+	h, _, _ := idleConsumerHistoryFixture(t, 64)
+	h.groupRecoveryMu.Lock()
+	delete(h.groupRecoveryOwnership, 0)
+	h.groupRecoveryMu.Unlock()
+	before := idleHistoryReadBytes(t)
+	result, err := h.compactConsumerHistory(context.Background(), &consumerHistoryCursor{})
+	require.NoError(t, err)
+	require.Equal(t, "ownership_recovery_pending", result.SkippedReason)
+	require.Equal(t, before, idleHistoryReadBytes(t))
+	require.NoError(t, h.refreshLocalGroupRecovery())
+	result, err = h.compactConsumerHistory(context.Background(), &consumerHistoryCursor{})
+	require.NoError(t, err)
+	require.Equal(t, "no_superseded_records", result.SkippedReason)
 }

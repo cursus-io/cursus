@@ -2,7 +2,6 @@ package disk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -20,11 +19,16 @@ type ConsumerHistorySegment struct {
 	generation ContentGeneration
 	first, end uint64
 	empty      bool
+	prunable   bool
 }
 
 func (s ConsumerHistorySegment) Range() (uint64, uint64) { return s.first, s.end }
 
 func (s ConsumerHistorySegment) Empty() bool { return s.empty }
+
+// Prunable reports whether an empty segment has a balanced evidence merge candidate.
+// The checked installation still validates the sidecars and range.
+func (s ConsumerHistorySegment) Prunable() bool { return s.prunable }
 
 // RefreshConsumerHistorySegment is used only after the coordinator validates
 // the sweep's current prefix generation. Recheck the physical boundaries and
@@ -51,7 +55,12 @@ func (d *DiskHandler) RefreshConsumerHistorySegment(ctx context.Context, old Con
 	if err != nil {
 		return ConsumerHistorySegment{}, err
 	}
-	return ConsumerHistorySegment{d, d.contentGenerationLocked(), old.first, old.end, info.Size() == 0}, nil
+	empty := info.Size() == 0
+	prunable, err := d.consumerHistoryPrunable(d.segments, i, empty)
+	if err != nil {
+		return ConsumerHistorySegment{}, err
+	}
+	return ConsumerHistorySegment{d, d.contentGenerationLocked(), old.first, old.end, empty, prunable}, nil
 }
 
 func (d *DiskHandler) ConsumerHistorySegments(ctx context.Context, committed uint64) ([]ConsumerHistorySegment, error) {
@@ -86,10 +95,27 @@ func (d *DiskHandler) ConsumerHistorySegments(ctx context.Context, committed uin
 			if i == 0 && info.Size() == 0 {
 				continue
 			}
-			result = append(result, ConsumerHistorySegment{d, d.contentGenerationLocked(), segments[i], segments[i+1], info.Size() == 0})
+			empty := info.Size() == 0
+			prunable, err := d.consumerHistoryPrunable(segments, i, empty)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, ConsumerHistorySegment{d, d.contentGenerationLocked(), segments[i], segments[i+1], empty, prunable})
 		}
 	}
 	return result, nil
+}
+
+func (d *DiskHandler) consumerHistoryPrunable(segments []uint64, index int, empty bool) (bool, error) {
+	if !empty || index == 0 {
+		return false, nil
+	}
+	previous := d.GetSegmentPath(segments[index-1])
+	info, err := os.Stat(previous)
+	if err != nil {
+		return false, err
+	}
+	return historyEvidenceMergeCandidate(previous, info.Size(), d.GetSegmentPath(segments[index]), segments[index])
 }
 
 // RewriteConsumerHistory accepts only exact ordinary records from a semantic
@@ -169,8 +195,8 @@ func (d *DiskHandler) rewriteConsumerHistoryWithEvidence(ctx context.Context, se
 	gaps := d.segmentAllowsOffsetGaps(segment.first, info.Size())
 	var evidence []historyDigest
 	if preserveEvidence && gaps {
-		evidence, err = readHistoryDigests(historyDigestPath(d.GetSegmentPath(segment.first), info.Size()))
-		if err != nil && !errors.Is(err, ErrConsumerHistoryProofUnavailable) {
+		evidence, err = readOptionalHistoryDigests(historyDigestPath(d.GetSegmentPath(segment.first), info.Size()))
+		if err != nil {
 			return result, err
 		}
 	}

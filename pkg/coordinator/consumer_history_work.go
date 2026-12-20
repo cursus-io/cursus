@@ -113,19 +113,20 @@ func (c *Coordinator) copyConsumerHistoryWorkLocked(stamp consumerMetadataReplay
 }
 
 func (w *ConsumerHistoryWork) Prepare(source ConsumerMetadataIndexReader, partition int, first, end uint64) (*ConsumerHistoryCompactionPlan, error) {
-	return w.prepare(source, partition, first, end, false)
+	return w.PrepareCached(source, partition, first, end, false, nil)
 }
 
 // PrepareSweep certifies a prefix for individually durable publications.
 func (w *ConsumerHistoryWork) PrepareSweep(source ConsumerMetadataIndexReader, partition int, first, end uint64) (*ConsumerHistoryCompactionPlan, error) {
-	return w.prepare(source, partition, first, end, true)
+	return w.PrepareCached(source, partition, first, end, true, nil)
 }
 
-func (w *ConsumerHistoryWork) prepare(source ConsumerMetadataIndexReader, partition int, first, end uint64, orderedSweep bool) (*ConsumerHistoryCompactionPlan, error) {
+// PrepareCached may reuse raw, transaction-free physical prefixes.
+func (w *ConsumerHistoryWork) PrepareCached(source ConsumerMetadataIndexReader, partition int, first, end uint64, orderedSweep bool, cache *ConsumerHistoryRawCache) (*ConsumerHistoryCompactionPlan, error) {
 	if w == nil || w.proof == nil {
 		return nil, fmt.Errorf("missing consumer history work")
 	}
-	plan, err := w.proof.prepareConsumerHistoryCompaction(source, partition, first, end, orderedSweep)
+	plan, err := w.proof.prepareConsumerHistoryCompaction(source, partition, first, end, orderedSweep, cache)
 	if err != nil {
 		return nil, err
 	}

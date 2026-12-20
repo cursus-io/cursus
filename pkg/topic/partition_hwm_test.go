@@ -1124,3 +1124,23 @@ func TestPartition_ReplicaAppendDoesNotAdvanceStateWhenDurableBatchFails(t *test
 	require.Equal(t, uint64(0), p.GetHWM())
 	storage.AssertExpectations(t)
 }
+
+type committedAckFlushStorage struct{ *MockStorageHandler }
+
+func (s *committedAckFlushStorage) FlushCommittedData(hwm uint64) {
+	s.Called(hwm)
+}
+
+func TestPartition_FlushOnAckUsesCurrentCommittedDataFence(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.EnabledDistribution = true
+	base := new(MockStorageHandler)
+	base.On("GetLatestOffset").Return(uint64(0)).Once()
+	storage := &committedAckFlushStorage{base}
+	p := NewPartition(0, "orders", storage, nil, cfg)
+	p.SetHWM(3)
+	storage.On("FlushCommittedData", uint64(3)).Once()
+	p.FlushOnAck()
+	storage.AssertNotCalled(t, "Flush")
+	storage.AssertExpectations(t)
+}

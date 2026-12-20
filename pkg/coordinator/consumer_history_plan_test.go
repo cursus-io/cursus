@@ -26,6 +26,24 @@ func (r historyDivergentReader) ReadCommittedConsumerMetadata(topic string, p in
 	return out, err
 }
 
+func TestConsumerEmptyISRRawWitnessOnlyLimitsNewEntries(t *testing.T) {
+	_, reader := newIndexFixture(t, 1)
+	message := reader.messages[0][0]
+	message.ProducerID = ""
+	witness := NewConsumerEmptyISRRawWitness()
+	for offset := range uint64(1 << 18) {
+		witness.records[offset] = consumerEmptyISRTransactionRecord{Offset: offset}
+	}
+	require.NoError(t, witness.Observe(message, false), "ordinary records do not grow the transaction inventory")
+	for offset := range 1 << 18 {
+		witness.producerLast[fmt.Sprint(offset)] = uint64(offset)
+	}
+	message.ProducerID = "0"
+	require.NoError(t, witness.Observe(message, false), "existing producer records do not grow the producer inventory")
+	message.ProducerID = "new-producer"
+	require.ErrorContains(t, witness.Observe(message, false), "exceeds bounded inventory")
+}
+
 func TestConsumerHistoryPlanRejectsDivergentVisibility(t *testing.T) {
 	c, r := newIndexFixture(t, 10)
 	_, err := c.PrepareConsumerHistoryCompaction(historyDivergentReader{r}, 0, 0, 11)
