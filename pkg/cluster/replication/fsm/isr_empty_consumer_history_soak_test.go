@@ -56,6 +56,34 @@ func soakStatus(client *e2e.BrokerClient) (map[string]soakPartition, error) {
 	return result, nil
 }
 
+// Parse the leader-election result returned by the Raft owner. A successful
+// but unchanged response does not establish that a requested move happened.
+func soakElectionEpoch(response, target string, before int) (int, bool) {
+	fields := make(map[string]string)
+	for _, field := range strings.Fields(response) {
+		if key, value, ok := strings.Cut(field, "="); ok {
+			fields[key] = value
+		}
+	}
+	epoch, err := strconv.Atoi(fields["leader_epoch"])
+	return epoch, strings.HasPrefix(response, "OK ") && err == nil && fields["leader"] == target && fields["changed"] == "true" && epoch > before
+}
+
+func TestSoakElectionResultRequiresActualNewLeader(t *testing.T) {
+	for _, tc := range []struct {
+		response string
+		want     bool
+	}{
+		{"OK topic=orders partition=0 previous_leader=old leader=new leader_epoch=8 changed=true", true},
+		{"OK topic=orders partition=0 previous_leader=new leader=new leader_epoch=8 changed=false", false},
+		{"OK topic=orders partition=0 previous_leader=old leader=other leader_epoch=8 changed=true", false},
+		{"OK topic=orders partition=0 previous_leader=old leader=new leader_epoch=7 changed=true", false},
+	} {
+		_, got := soakElectionEpoch(tc.response, "new", 7)
+		require.Equal(t, tc.want, got, tc.response)
+	}
+}
+
 func soakGroup(partition int) string {
 	for i := 0; ; i++ {
 		group := fmt.Sprintf("soak-group-%d-%d", partition, i)
@@ -232,8 +260,12 @@ func TestConsumerEmptyISRProcessSustained(t *testing.T) {
 		move := e2e.NewBrokerClient(addrs)
 		defer move.Close()
 		keys := []string{"__consumer_offsets-2", "__consumer_offsets-3", soakTopic + "-0"}
-		for round := 0; time.Until(deadline) > 30*time.Second; round++ {
-			time.Sleep(30 * time.Second)
+		for round := 0; ; round++ {
+			scheduled := started.Add(time.Duration(round+1) * 30 * time.Second)
+			if !scheduled.Before(deadline) {
+				return
+			}
+			time.Sleep(time.Until(scheduled))
 			status, err := soakStatus(move)
 			key := keys[round%len(keys)]
 			p := status[key]
@@ -263,15 +295,35 @@ func TestConsumerEmptyISRProcessSustained(t *testing.T) {
 				t.Logf("PROCESS_SOAK_ELECTION rejected key=%s err=%v response=%s", key, err, response)
 				continue
 			}
-			// Acknowledge only an election visible at a newer epoch.
-			moved, err := soakStatus(move)
-			if err != nil || moved[key].Epoch <= p.Epoch || moved[key].HWM < p.HWM {
+			// ELECT_LEADER returns the applied Raft result. The subsequent
+			// read may reach a follower before it has applied that entry.
+			// Verify the actual target and new epoch, then observe that
+			// committed epoch (or a later one) without accepting HWM loss.
+			electedEpoch, valid := soakElectionEpoch(response, target, p.Epoch)
+			if !valid {
 				electionErrors++
-				t.Logf("PROCESS_SOAK_ELECTION unconfirmed key=%s err=%v", key, err)
+				t.Logf("PROCESS_SOAK_ELECTION invalid_result key=%s response=%s", key, response)
+				continue
+			}
+			confirmed := false
+			var observed soakPartition
+			for until := time.Now().Add(5 * time.Second); time.Now().Before(until); {
+				moved, err := soakStatus(move)
+				observed = moved[key]
+				if err == nil && observed.HWM >= p.HWM &&
+					(observed.Epoch > electedEpoch || observed.Epoch == electedEpoch && observed.Leader == target) {
+					confirmed = true
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if !confirmed {
+				electionErrors++
+				t.Logf("PROCESS_SOAK_ELECTION unconfirmed key=%s elected_epoch=%d observed=%s/%d", key, electedEpoch, observed.Leader, observed.Epoch)
 				continue
 			}
 			elections++
-			t.Logf("PROCESS_SOAK_ELECTION key=%s from=%s target=%s epoch=%d published=%d", key, p.Leader, target, moved[key].Epoch, produced.Load())
+			t.Logf("PROCESS_SOAK_ELECTION key=%s from=%s target=%s epoch=%d observed_epoch=%d published=%d", key, p.Leader, target, electedEpoch, observed.Epoch, produced.Load())
 		}
 	})
 	peak := startCost

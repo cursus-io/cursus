@@ -497,7 +497,11 @@ during concurrent ordinary publishes and membership-fenced consumer commits.
 It uses four independent idempotent writers on one replicated partition and
 two consumer groups targeting different offsets partitions. Clean elections
 target existing ISR members every 30 seconds, including the ordinary partition.
-The existing automatic preferred elections remain enabled.
+The existing automatic preferred elections remain enabled. The sustained
+driver validates the Raft owner's actual changed-leader result and new epoch,
+then waits for the observing broker to apply that epoch without a committed
+HWM regression. The fixed 30-second schedule continues even when follower
+observation takes several polling intervals.
 
 ### Design comparison
 
