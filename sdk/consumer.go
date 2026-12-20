@@ -650,7 +650,9 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 	c.commitConnMu.Lock()
 	defer c.commitConnMu.Unlock()
 
-	for attempt := 0; attempt < 2; attempt++ {
+	loadingBackoff := 100 * time.Millisecond
+	retryUsed := false
+	for attempt := 0; ; attempt++ {
 		if err := requestCtx.Err(); err != nil {
 			LogDebug("Batch commit stopped before attempt %d: %v", attempt+1, err)
 			return false
@@ -681,20 +683,28 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 				redirected := c.handleNotCoordinatorResponse(conn, "BATCH_COMMIT", brokerErr)
 				if redirected || retryableCoordinatorCommit(brokerErr) {
 					c.discardCommitConnLocked(conn)
-					if attempt == 0 && c.assignmentCanCommit(assignmentGeneration, allowClosing) {
-						if redirected {
-							continue
-						}
-						timer := time.NewTimer(100 * time.Millisecond)
-						select {
-						case <-requestCtx.Done():
-							timer.Stop()
-							return false
-						case <-timer.C:
-							continue
-						}
+					if !c.assignmentCanCommit(assignmentGeneration, allowClosing) {
+						return false
 					}
-					return false
+					if redirected {
+						if retryUsed {
+							return false
+						}
+						retryUsed = true
+						continue
+					}
+					// Loading is an explicit coordinator response. Preserve the
+					// original generation, member and vector until the existing
+					// request deadline; transport ambiguity still has one retry.
+					timer := time.NewTimer(loadingBackoff)
+					select {
+					case <-requestCtx.Done():
+						timer.Stop()
+						return false
+					case <-timer.C:
+					}
+					loadingBackoff = min(2*loadingBackoff, time.Second)
+					continue
 				}
 				switch strings.ToUpper(brokerErr.Code) {
 				case "NOT_OWNER", "GEN_MISMATCH", "REBALANCE_REQUIRED", "MEMBER_NOT_FOUND":
@@ -706,12 +716,13 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 				LogError("Batch commit rejected: %v", brokerErr)
 				return false
 			}
-			LogError("Batch commit transport failed (attempt %d/2): %v", attempt+1, err)
+			LogError("Batch commit transport failed (attempt %d): %v", attempt+1, err)
 			c.markCoordinatorReconnect()
 			c.discardCommitConnLocked(conn)
-			if attempt == 0 && requestCtx.Err() == nil &&
+			if !retryUsed && requestCtx.Err() == nil &&
 				c.assignmentCanCommit(assignmentGeneration, allowClosing) &&
 				isRetryableCommitTransportError(err) {
+				retryUsed = true
 				continue
 			}
 			return false
@@ -727,8 +738,6 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 		LogError("Batch commit rejected: %s", respStr)
 		return false
 	}
-
-	return false
 }
 
 func (c *Consumer) assignmentCanCommit(generation uint64, allowClosing bool) bool {

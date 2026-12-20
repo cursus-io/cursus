@@ -55,6 +55,12 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	if err = ch.consumerReadinessError(); err != nil {
 		return result, err
 	}
+	// A newly owned partition needs the recovery lease promptly. Avoid
+	// repeatedly scanning or claiming maintenance admission while it loads.
+	if !ch.localConsumerOwnershipRecovered() {
+		result.SkippedReason = "ownership_recovery_pending"
+		return result, nil
+	}
 	var plan *consumerRecoveryPlan
 	phaseStart := time.Now()
 	metadata, err := state.ConsumerMetadataRecoverySnapshot()
@@ -383,6 +389,9 @@ func (r *consumerHistoryCountingReader) ReadRawConsumerMetadataIndex(p int, offs
 }
 
 func (ch *CommandHandler) withConsumerHistoryFence(ctx context.Context, fn func([]fsm.PartitionMetadata) error) error {
+	if !ch.localConsumerOwnershipRecovered() {
+		return ErrConsumerRecoveryPending
+	}
 	release, err := ch.Coordinator.TryBeginConsumerHistoryPublication(ctx)
 	if errors.Is(err, coordinator.ErrConsumerSnapshotBusy) {
 		return fsm.ErrConsumerMetadataFencePending

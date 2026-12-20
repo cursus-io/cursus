@@ -152,7 +152,7 @@ func (d *DiskHandler) syncLoop() {
 			syncSuccess := false
 
 			if d.file != nil {
-				if err := d.syncFile(d.file); err == nil {
+				if err := d.syncCurrentDataLocked(); err == nil {
 					syncSuccess = true
 				} else {
 					util.Error("failed to sync data file: %v", err)
@@ -500,6 +500,11 @@ func (d *DiskHandler) WriteDirect(topic string, partition int, msg types.Message
 			d.indexBytesWritten += uint64(types.IndexEntrySize)
 		}
 	}
+	// The direct write crossed the same data sync boundary as a synchronous
+	// batch. Record its proof only after all required index work succeeded.
+	if newAbsOffset == d.writtenTail {
+		d.syncedBatch = committedDataSync{file: d.file, revision: d.contentRevision, end: newAbsOffset}
+	}
 	if d.lineage != nil && msg.Offset < d.lineage.tail.EndOffset {
 		d.lineage = nil
 	}
@@ -627,7 +632,7 @@ func (d *DiskHandler) Flush() {
 }
 
 // FlushCommittedData drains pending writes and synchronizes the data file
-// unless a synchronous batch already covered the current log and committed offset.
+// unless a successful sync already covered the current log and committed offset.
 func (d *DiskHandler) FlushCommittedData(hwm uint64) {
 	d.flush(hwm)
 }

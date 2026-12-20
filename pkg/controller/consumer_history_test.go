@@ -176,6 +176,7 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 	require.Equal(t, "activation_pending", result.SkippedReason)
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_ROUTING_ACTIVATE:{"voters":["local"]}`)}))
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_HISTORY_ACTIVATE:{"voters":["local"]}`)}))
+	require.NoError(t, h.refreshLocalGroupRecovery())
 	if mode == "transactions" {
 		_, err := h.compactConsumerHistory(context.Background(), &cursor)
 		require.ErrorContains(t, err, "consumer transaction history activation pending")

@@ -86,6 +86,7 @@ func TestCoordinatorHandoffRetryPreservesConsumerIdentity(t *testing.T) {
 	for _, command := range []string{
 		"COMMIT_OFFSET topic=orders group=workers partition=0 offset=7 generation=1 member=m",
 		"SYNC_GROUP topic=orders group=workers generation=1 member=m",
+		"HEARTBEAT topic=orders group=workers generation=1 member=m",
 	} {
 		for _, code := range []string{"consumer_metadata_recovering", "coordinator_not_available"} {
 			if !shouldRetryBrokerError(command, &wire.BrokerError{Code: code, Retryable: true}) {
@@ -95,12 +96,12 @@ func TestCoordinatorHandoffRetryPreservesConsumerIdentity(t *testing.T) {
 		if shouldRetryBrokerError(command, &wire.BrokerError{Code: "GEN_MISMATCH", Retryable: false}) {
 			t.Fatalf("stale membership must remain fenced: %s", command)
 		}
-		if strings.HasPrefix(command, "COMMIT_OFFSET") {
+		if strings.HasPrefix(command, "COMMIT_OFFSET") || strings.HasPrefix(command, "HEARTBEAT") {
 			if !isIdempotent(command) {
-				t.Fatalf("the identical membership-fenced offset commit must survive an ambiguous response: %s", command)
+				t.Fatalf("the identical membership-fenced request must survive an ambiguous response: %s", command)
 			}
 		} else if isIdempotent(command) {
-			t.Fatalf("ambiguous sync failures remain distinct: %s", command)
+			t.Fatalf("ambiguous membership operation failures remain distinct: %s", command)
 		}
 	}
 }
@@ -112,6 +113,10 @@ func TestOffsetRetryRequiresCompleteMembershipFence(t *testing.T) {
 		"COMMIT_OFFSET topic=orders group=workers partition=0 generation=1 member=m",
 		"COMMIT_OFFSET topic=orders group=workers partition=0 offset=7 generation=0 member=m",
 		"JOIN_GROUP topic=orders group=workers member=m",
+		"HEARTBEAT topic=orders group=workers member=m",
+		"HEARTBEAT topic=orders group=workers generation=1",
+		"HEARTBEAT topic=orders group=workers generation=0 member=m",
+		"HEARTBEAT topic=orders group=workers generation=1 member=m protocol=cooperative",
 	} {
 		if isIdempotent(command) {
 			t.Fatalf("incomplete or non-idempotent consumer identity must not be replayed: %s", command)

@@ -264,7 +264,7 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 
 func isConsumerCoordinatorCommand(command wire.Command) bool {
 	switch command {
-	case wire.CommandJoinGroup, wire.CommandSyncGroup, wire.CommandCommitOffset, wire.CommandFetchOffset, wire.CommandGroupStatus, wire.CommandSendOffsetsToTxn:
+	case wire.CommandJoinGroup, wire.CommandSyncGroup, wire.CommandCommitOffset, wire.CommandFetchOffset, wire.CommandGroupStatus, wire.CommandSendOffsetsToTxn, wire.CommandHeartbeat:
 		return true
 	default:
 		return false
@@ -290,9 +290,9 @@ func shouldRetryBrokerError(cmdPayload string, brokerErr *wire.BrokerError) bool
 		// after that boundary must remain terminal to this retry.
 		return (brokerErr.Code == "consumer_metadata_recovering" || brokerErr.Code == "coordinator_not_available") &&
 			brokerErr.Fields["reason"] == ""
-	case wire.CommandCommitOffset, wire.CommandSyncGroup:
-		// Membership/generation fences and monotonic offset commits make
-		// repeating this exact request safe after a coordinator rejection.
+	case wire.CommandCommitOffset, wire.CommandSyncGroup, wire.CommandHeartbeat:
+		// The same membership/generation and, for commits, monotonic offset
+		// permit a retry after explicit coordinator unavailability.
 		return brokerErr.Code == "consumer_metadata_recovering" || brokerErr.Code == "coordinator_not_available"
 	case wire.CommandJoinGroup:
 	default:
@@ -446,6 +446,12 @@ func isIdempotent(payload string) bool {
 		_, partitionErr := strconv.ParseUint(request.Fields["partition"], 10, 64)
 		return generationErr == nil && generation > 0 && offsetErr == nil && partitionErr == nil &&
 			request.Fields["member"] != "" && request.Fields["group"] != "" && request.Fields["topic"] != "" && request.Fields["ownership"] == ""
+	case wire.CommandHeartbeat:
+		// Repeating this same heartbeat only refreshes an existing member's
+		// session. A replaced generation or member is still rejected.
+		generation, err := strconv.ParseUint(request.Fields["generation"], 10, 64)
+		return err == nil && generation > 0 && request.Fields["member"] != "" &&
+			request.Fields["group"] != "" && request.Fields["topic"] != "" && request.Fields["protocol"] == ""
 	case wire.CommandPublish:
 		return strings.EqualFold(request.Fields["isIdempotent"], "true")
 	default:

@@ -1698,7 +1698,9 @@ func (p *Partition) FlushOnAck() {
 	if !p.flushSyncOnAck {
 		return
 	}
-	p.FlushDisk()
+	// The data barrier still drains queued writes. Storage can reuse a
+	// successful sync only if it covers the complete current file and cut.
+	p.FlushCommittedData(p.GetHWM())
 }
 
 func (p *Partition) GetFirstOffset() uint64 {

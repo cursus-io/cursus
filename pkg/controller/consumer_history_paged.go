@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/coordinator"
 	"github.com/cursus-io/cursus/pkg/metrics"
+	"github.com/cursus-io/cursus/pkg/topic"
 	"github.com/cursus-io/cursus/pkg/types"
 )
 
@@ -16,7 +18,7 @@ import (
 // certificate. An append beyond the captured committed end stays invisible.
 type consumerHistoryPagedSource struct {
 	ctx    context.Context
-	ch     *CommandHandler
+	reader consumerRecoveryReader
 	plan   *consumerRecoveryPlan
 	budget consumerHistoryReadBudget
 }
@@ -37,30 +39,61 @@ func newConsumerHistoryPagedSource(ctx context.Context, ch *CommandHandler, plan
 	if bytesPerSecond <= 0 {
 		bytesPerSecond = 4 << 20
 	}
+	reader := consumerRecoveryReader{
+		ctx: ctx, views: make([]*topic.PartitionReadView, len(plan.metadata)),
+		ends: plan.ends, staged: plan.staged, metadata: plan.metadata,
+	}
+	if t := ch.TopicManager.GetTopic(config.ConsumerOffsetsTopicName); t != nil {
+		reader.indexTopicInstance = t.Definition().InstanceID
+	}
 	return &consumerHistoryPagedSource{
-		ctx: ctx, ch: ch, plan: plan,
+		ctx: ctx, reader: reader, plan: plan,
 		budget: consumerHistoryReadBudget{recordsPerSecond: int64(recordsPerSecond), bytesPerSecond: int64(bytesPerSecond)},
 	}
 }
 
-func (s *consumerHistoryPagedSource) withSource(fn func(consumerHistorySource) error) error {
-	return s.ch.withConsumerRecoveryPlan(s.ctx, s.plan, -1, nil, func(reader *consumerRecoveryReader) error {
-		return fn(consumerHistorySource{reader})
+// A page or source check concerns only its requested partition. The cut vector
+// and identities are captured once and checked again under the live publication
+// fence. Holding unrelated read views while reading or syncing local storage
+// would unnecessarily block their consumer commits and ownership changes.
+func (s *consumerHistoryPagedSource) withPartition(partition int, fn func(consumerHistorySource) error) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if partition < 0 || partition >= len(s.plan.local) {
+		return ErrConsumerRecoveryPending
+	}
+	source := consumerHistorySource{&s.reader}
+	p := s.plan.local[partition]
+	if p == nil {
+		if s.plan.staged == nil {
+			return ErrConsumerRecoveryPending
+		}
+		return fn(source)
+	}
+	if p.BootstrapPending() || p.SnapshotRecoveryPending() || !p.HWMKnown() {
+		return ErrConsumerRecoveryPending
+	}
+	if err := p.RecoveryError(); err != nil {
+		return err
+	}
+	return p.WithReadViewContext(s.ctx, func(view *topic.PartitionReadView) error {
+		if view.CommittedEnd() < s.plan.ends[partition] {
+			return fmt.Errorf("%w: partition %d committed end is below the captured cut", ErrConsumerRecoveryPending, partition)
+		}
+		s.reader.views[partition] = view
+		defer func() { s.reader.views[partition] = nil }()
+		return fn(source)
 	})
 }
 
-func (s *consumerHistoryPagedSource) ExistingPartitionCount(name string) (int, error) {
-	var count int
-	err := s.withSource(func(source consumerHistorySource) (err error) {
-		count, err = source.ExistingPartitionCount(name)
-		return err
-	})
-	return count, err
+func (s *consumerHistoryPagedSource) ExistingPartitionCount(string) (int, error) {
+	return len(s.plan.local), s.ctx.Err()
 }
 
 func (s *consumerHistoryPagedSource) EarliestTopicOffset(name string, partition int) (uint64, error) {
 	var first uint64
-	err := s.withSource(func(source consumerHistorySource) (err error) {
+	err := s.withPartition(partition, func(source consumerHistorySource) (err error) {
 		first, err = source.EarliestTopicOffset(name, partition)
 		return err
 	})
@@ -69,7 +102,7 @@ func (s *consumerHistoryPagedSource) EarliestTopicOffset(name string, partition 
 
 func (s *consumerHistoryPagedSource) EndTopicOffset(name string, partition int) (uint64, error) {
 	var end uint64
-	err := s.withSource(func(source consumerHistorySource) (err error) {
+	err := s.withPartition(partition, func(source consumerHistorySource) (err error) {
 		end, err = source.EndTopicOffset(name, partition)
 		return err
 	})
@@ -78,7 +111,7 @@ func (s *consumerHistoryPagedSource) EndTopicOffset(name string, partition int) 
 
 func (s *consumerHistoryPagedSource) ConsumerMetadataIndexIdentity(partition int) (string, error) {
 	var identity string
-	err := s.withSource(func(source consumerHistorySource) (err error) {
+	err := s.withPartition(partition, func(source consumerHistorySource) (err error) {
 		identity, err = source.ConsumerMetadataIndexIdentity(partition)
 		return err
 	})
@@ -95,7 +128,7 @@ func (s *consumerHistoryPagedSource) ReadCommittedConsumerMetadata(name string, 
 		var scanNext uint64
 		var scannedRecords, payloadBytes, decodedBytes int
 		var local bool
-		err := s.withSource(func(source consumerHistorySource) (err error) {
+		err := s.withPartition(partition, func(source consumerHistorySource) (err error) {
 			local = source.views[partition] != nil
 			if !local {
 				messages, err = source.ReadCommittedConsumerMetadata(name, partition, cursor, min(max, consumerHistoryScanPageRecords))
@@ -139,7 +172,7 @@ func consumerHistoryPayloadBytes(messages []types.Message) int {
 
 func (s *consumerHistoryPagedSource) ReadRawConsumerMetadataIndex(partition int, next uint64, max int) ([]types.Message, error) {
 	var messages []types.Message
-	err := s.withSource(func(source consumerHistorySource) (err error) {
+	err := s.withPartition(partition, func(source consumerHistorySource) (err error) {
 		messages, err = source.ReadRawConsumerMetadataIndex(partition, next, min(max, consumerHistoryScanPageRecords))
 		return err
 	})
@@ -150,9 +183,18 @@ func (s *consumerHistoryPagedSource) ReadRawConsumerMetadataIndex(partition int,
 }
 
 func (s *consumerHistoryPagedSource) SyncConsumerMetadataIndex() error {
-	return s.withSource(func(source consumerHistorySource) error {
-		return source.SyncConsumerMetadataIndex()
-	})
+	for partition := range s.plan.local {
+		if err := s.withPartition(partition, func(source consumerHistorySource) error {
+			if view := source.views[partition]; view != nil {
+				return view.SyncConsumerReplayIndex(s.ctx)
+			}
+			_, err := source.ConsumerMetadataIndexIdentity(partition)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return s.ctx.Err()
 }
 
 // The budget is cumulative over the whole certificate, including all passes

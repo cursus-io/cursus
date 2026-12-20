@@ -1,6 +1,7 @@
 """Run the certified consumer ISR recovery against three disposable brokers."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -20,8 +21,14 @@ def main():
     parser.add_argument("--steady-label", help="run the steady workload after recovery, without tracing or injected crashes")
     parser.add_argument("--steady-allow-quiet-compaction", action="store_true",
                         help="measure healthy foreground throughput even if no compaction work occurs in the sampled window")
+    parser.add_argument("--soak-seconds", type=int, default=0, help="sustained concurrent writes, compaction and leader moves")
+    parser.add_argument("--profile", action="store_true", help="collect loopback pprof from an instrumented test binary")
     parser.add_argument("--keep", action="store_true", help="retain the test containers and volumes")
     args = parser.parse_args()
+    if args.soak_seconds and (not args.steady_label or args.soak_seconds < 60):
+        parser.error("sustained mode requires --steady-label and at least 60 seconds")
+    if args.profile and not args.soak_seconds:
+        parser.error("--profile requires sustained mode")
     if args.steady_label and args.distributed:
         parser.error("steady comparison uses the three-broker shared-assignment fixture")
     root = Path(__file__).resolve().parents[2]
@@ -92,14 +99,22 @@ def main():
             selected = [line for line in metrics.stdout.splitlines()
                         if line.startswith(("cursus_recovery_work_total", "cursus_recovery_attempts_total",
                                             "cursus_empty_isr_proof_attempts_total", "cursus_consumer_empty_isr_replay_cache_total",
-                                            "process_cpu_seconds_total", "process_resident_memory_bytes", "go_memstats_heap_alloc_bytes"))]
+                                            "cursus_consumer_history_", "cursus_broker_command_",
+                                            "cursus_broker_replication_retries_total", "process_cpu_seconds_total",
+                                            "process_resident_memory_bytes", "go_memstats_heap_alloc_bytes"))]
             result[f"broker-{i}-metrics"] = selected
+            stats = run(*docker, "exec", name, "sh", "-c",
+                        'for f in /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.current /sys/fs/cgroup/io.stat '
+                        '/sys/fs/cgroup/cpu/cpu.stat /sys/fs/cgroup/cpuacct/cpuacct.usage '
+                        '/sys/fs/cgroup/memory/memory.usage_in_bytes /sys/fs/cgroup/blkio/blkio.throttle.io_service_bytes; '
+                        'do if [ -r "$f" ]; then printf "%s\n" "$f"; cat "$f"; fi; done', check=False)
+            result[f"broker-{i}-cgroup"] = stats.stdout
         (artifacts / f"measurement-{label}.json").write_text(json.dumps(result, indent=2))
 
     config_path = root / "test/cluster/config.yaml"
     if args.steady_label:
         config_path = artifacts / "steady-config.yaml"
-        config_path.write_text((root / "test/cluster/config.yaml").read_text().replace("log_cleanup_interval: 300", "log_cleanup_interval: 1"))
+        config_path.write_text((root / "test/cluster/config.yaml").read_text() + "\nlog_compaction_check_interval_ms: 1000\n")
 
     completed = False
     try:
@@ -155,6 +170,63 @@ def main():
         (artifacts / "recovery-wall-seconds.txt").write_text(f"{time.monotonic() - recovery_started:.3f}\n")
         sample("after-recovery")
         if args.steady_label:
+            if args.soak_seconds:
+                def collect_profiles():
+                    time.sleep(15)
+                    def collect(name, i):
+                        for kind in ("profile?seconds=30", "mutex", "block", "heap", "goroutine"):
+                            suffix = kind.split("?")[0]
+                            run(*docker, "exec", name, "curl", "-fsS", "--max-time", "40",
+                                "http://localhost:6060/debug/pprof/" + kind, log=f"broker-{i}-{suffix}.pprof")
+                    with ThreadPoolExecutor(max_workers=len(names)) as profiles:
+                        list(profiles.map(lambda pair: collect(*pair), zip(names, range(1, len(names)+1))))
+
+                sample("before-soak")
+                with ThreadPoolExecutor(max_workers=1) as profiles:
+                    profile_task = profiles.submit(collect_profiles) if args.profile else None
+                    workload = run(*docker, "run", "--rm", "--network", network, "--pull", "never", *binaries,
+                        *scale, "-e", "CURSUS_PROCESS_SOAK_SECONDS=" + str(args.soak_seconds),
+                        image, "/bin/sh", "-ec",
+                        "cp /tests/process.test /tmp/process.test; chmod +x /tmp/process.test; "
+                        "/tmp/process.test -test.run=^TestConsumerEmptyISRProcessSustained$ -test.v -test.timeout="
+                        + str(args.soak_seconds + 240) + "s", log="soak.log", check=False)
+                    if profile_task:
+                        profile_task.result()
+                sample("after-soak")
+                ledger = None
+                for line in (artifacts / "soak.log").read_text().splitlines():
+                    if "PROCESS_SOAK_LEDGER=" in line:
+                        ledger = json.loads(line.split("PROCESS_SOAK_LEDGER=", 1)[1])
+                for i, name in enumerate(names, 1):
+                    run(*docker, "logs", name, log=f"broker-{i}-soak.log", check=False)
+                if ledger is None:
+                    raise RuntimeError("sustained workload did not establish its committed ledger")
+                encoded = json.dumps(ledger, separators=(",", ":"))
+                (artifacts / "soak-ledger.json").write_text(encoded)
+                for name in names:
+                    run(*docker, "kill", name)
+                for name in names:
+                    run(*docker, "start", name)
+                run(*docker, "run", "--rm", "--network", network, "--pull", "never", *binaries, *scale,
+                    "-e", "CURSUS_PROCESS_SOAK_VERIFY=restart", "-e", "CURSUS_PROCESS_SOAK_LEDGER=" + encoded,
+                    image, "/bin/sh", "-ec",
+                    "cp /tests/process.test /tmp/process.test; chmod +x /tmp/process.test; "
+                    "/tmp/process.test -test.run=^TestVerifyConsumerEmptyISRProcessSustainedRestart$ -test.v -test.timeout=7m",
+                    log="soak-restart.log")
+                sample("after-restart")
+                for name in names:
+                    run(*docker, "stop", "--time", "15", name)
+                run(*docker, "run", "--rm", "--network", "none", "--pull", "never", *binaries, *volumes, *scale,
+                    "-e", "CURSUS_PROCESS_SOAK_VERIFY=storage", "-e", "CURSUS_PROCESS_SOAK_LEDGER=" + encoded,
+                    image, "/bin/sh", "-ec",
+                    "cp /tests/process.test /tmp/process.test; chmod +x /tmp/process.test; "
+                    "/tmp/process.test -test.run=^TestVerifyConsumerEmptyISRProcessSustainedStorage$ -test.v -test.timeout=7m",
+                    log="soak-storage.log")
+                completed = True
+                if workload.returncode:
+                    raise RuntimeError("sustained availability or compaction checks failed; restart/storage checks passed")
+                print(f"PASS: sustained foreground, compaction, movement and storage checks; logs in {artifacts}")
+                return
             time.sleep(60)
             sample("before-steady")
             run(*docker, "run", "--rm", "--network", network, "--pull", "never", *binaries,

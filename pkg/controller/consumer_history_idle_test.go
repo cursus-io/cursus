@@ -78,6 +78,7 @@ func idleConsumerHistoryFixture(t *testing.T, groups int) (*CommandHandler, *fsm
 	require.NoError(t, h.RecoverDistributedConsumerMetadata(context.Background()))
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_ROUTING_ACTIVATE:{"voters":["local"]}`)}))
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_HISTORY_ACTIVATE:{"voters":["local"]}`)}))
+	require.NoError(t, h.refreshLocalGroupRecovery())
 	return h, state, p
 }
 
@@ -309,4 +310,20 @@ func TestConsumerHistoryIdleCacheSkipsUnrelatedAppend(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "unchanged_history", result.SkippedReason)
 	require.Equal(t, before, idleHistoryReadBytes(t))
+}
+
+func TestConsumerHistoryDefersWhileOwnershipRecoveryIsPending(t *testing.T) {
+	h, _, _ := idleConsumerHistoryFixture(t, 64)
+	h.groupRecoveryMu.Lock()
+	delete(h.groupRecoveryOwnership, 0)
+	h.groupRecoveryMu.Unlock()
+	before := idleHistoryReadBytes(t)
+	result, err := h.compactConsumerHistory(context.Background(), &consumerHistoryCursor{})
+	require.NoError(t, err)
+	require.Equal(t, "ownership_recovery_pending", result.SkippedReason)
+	require.Equal(t, before, idleHistoryReadBytes(t))
+	require.NoError(t, h.refreshLocalGroupRecovery())
+	result, err = h.compactConsumerHistory(context.Background(), &consumerHistoryCursor{})
+	require.NoError(t, err)
+	require.Equal(t, "no_superseded_records", result.SkippedReason)
 }

@@ -52,8 +52,8 @@ type DiskHandler struct {
 	contentPins       int
 	runtimeFilesMu    sync.Mutex // only acquired by storage observation
 	runtimeFilesCache runtimeFileCache
-	// Protected by mu and ioMu. Only a successful synchronous batch supplies
-	// this proof for skipping the FSM's repeat sync.
+	// Protected by mu and ioMu. A successful synchronous write or checkpoint sync supplies
+	// this proof for avoiding duplicate syncs of the same file and tail.
 	syncedBatch committedDataSync
 
 	indexFile         *os.File

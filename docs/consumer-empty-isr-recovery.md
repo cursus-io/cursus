@@ -485,3 +485,130 @@ go test ./pkg/coordinator -run '^(TestCanonicalConsumerMetadataVersionPreservesS
 go tool pprof -top cpu.pprof
 go tool pprof -top -alloc_space mem.pprof
 ```
+
+## Sustained compaction and leader movement
+
+The short quiet-window benchmark accidentally set the general log cleanup
+interval instead of the consumer history compaction interval. It measured
+foreground operations and recorded zero actual cleaning work. The process
+runner now sets `log_compaction_check_interval_ms: 1000` explicitly. Its
+sustained mode requires successful certification and physical record removal
+during concurrent ordinary publishes and membership-fenced consumer commits.
+It uses four independent idempotent writers on one replicated partition and
+two consumer groups targeting different offsets partitions. Clean elections
+target existing ISR members every 30 seconds, including the ordinary partition.
+The existing automatic preferred elections remain enabled.
+
+### Design comparison
+
+[Kafka's compaction design](https://kafka.apache.org/42/design/design/#log-compaction)
+and the [4.1.0 LogCleanerManager](https://github.com/apache/kafka/blob/4.1.0/storage/src/main/java/org/apache/kafka/storage/internals/log/LogCleanerManager.java)
+select independent dirty partitions, track work in progress, and use a
+cleanable-ratio threshold. Its [4.1.0 LogCleaner](https://github.com/apache/kafka/blob/4.1.0/storage/src/main/java/org/apache/kafka/storage/internals/log/LogCleaner.java)
+has a shared I/O throttler and supports pausing cleaning for one partition.
+Cursus adopts the separation of maintenance from foreground partition
+operations. Cursus must still certify the entire committed consumer history
+vector because historical group and transaction records may cross partition
+boundaries. It holds the full authority fence only for checked publication,
+and defers maintenance while newly owned consumer metadata is recovering.
+Every individual scan page and sync now needs only its own partition read view.
+The captured vector, durable identities, committed/filtered replay comparison,
+and final installation checks remain mandatory.
+
+A successful data sync already covers the file, content revision and complete
+written tail. The existing in-memory durability proof is reusable for
+checkpoint, periodic data sync and ACK flush requests when those values still
+match. A new async suffix, replacement, rotation, or write failure invalidates
+that reuse. Index sync, dirty-data sync and explicit recovery flush behavior
+remain in the normal paths. This changes neither the durable format nor the
+recovery capability.
+
+A pre-append leader or recovery rejection now carries an explicit retryable
+routing or availability code and the nonacceptance outcome. For a post-append
+leader fence, only the ordinary idempotent request with a verifiably newer
+leader epoch in the same topic instance, lifecycle and partition count can
+receive a retryable unknown-outcome response. Producer and transaction fencing,
+unverified lifecycle changes and non-idempotent requests retain their
+existing protection. The new leader must verify the same producer sequence and
+commit boundary. Consumer group heartbeats can retry explicit coordinator
+loading under the original membership fence.
+
+### Reproduction
+
+```powershell
+python test/e2e-cluster/consumer_empty_isr_process.py --docker-context desktop-linux --steady-label before --soak-seconds 360 --broker-binary <prior-linux-broker> --artifacts <before>
+python test/e2e-cluster/consumer_empty_isr_process.py --docker-context desktop-linux --steady-label after --soak-seconds 360 --broker-binary <current-linux-broker> --artifacts <after>
+go test ./pkg/controller ./pkg/disk ./pkg/topic -run 'TestConsumerHistory|TestCleanupCheckpoint|TestPeriodicSync|TestFlushCommittedData|TestPartition_FlushOnAck|TestRetryablePublishHandoff' -count=1
+```
+
+The optional `--profile` mode expects a separate diagnostic binary exposing
+Go pprof only on loopback. It is built with a Go overlay containing a test-only
+`init` that starts `net/http/pprof` at `127.0.0.1:6060`, sets mutex
+sampling to 1 in 5 events and block sampling to 1 ms. All production broker
+binaries retain their existing listeners. The runner stores a 30-second CPU
+sample from each broker alongside block, mutex and heap profiles, numeric
+process/cgroup counters and the committed ledger. Restart verification and
+offline reads compare all original-history digests, full committed replicas,
+every newly acknowledged ordinary producer sequence and payload, both group
+offsets and original transaction/deletion state.
+
+The prior head's initial six-minute diagnostic run recorded 631 ordinary
+acknowledgements, 946 offset commits, 11 acknowledged clean elections,
+1,016,054 examined history records, 2,496 durable removals and 35 foreground
+request failures. The final ledger, original history and all ordinary records
+survived the all-broker restart and stopped-volume verification. The aggregate
+30-second CPU profiles (90 seconds of process sampling) attributed 17.55% of
+samples to certified compaction and the mutex profile attributed 2.37 s
+cumulative contention to the nested recovery read views and 3.95 s to periodic
+disk synchronization. Those profiles include scheduler effects and process
+startup in mutex counters. The original implementation failed three focused
+regressions for unrelated-partition blocking and repeated checkpoint/periodic
+sync, which pass after the changes.
+
+
+The first matched instrumented comparison ran for approximately six minutes per
+binary on one host with one vCPU and 1 GiB per broker. Both deployments
+preserved every acknowledged record and group offset across restart and
+offline checks. Request-level failures were counted before the subsequent
+test-client change to retry a complete generation-fenced heartbeat after a
+transport interruption.
+
+| Measurement | Prior head | Updated broker |
+| --- | ---: | ---: |
+| Ordinary acknowledgements/s | 1.75 | 3.64 |
+| Consumer commits/s | 2.62 | 5.90 |
+| Foreground request failures | 35 | 1 |
+| Publish p95 / max | 4.484 / 10.357 s | 1.575 / 6.510 s |
+| Commit p95 / max | 0.945 / 3.748 s | 0.428 / 3.062 s |
+| Cluster heartbeat p95 / max | 21.55 / 518.83 ms | 8.42 / 155.02 ms |
+| Process CPU | 309.56 s | 185.36 s |
+| Peak sampled aggregate RSS | 1,140.71 MB | 1,157.29 MB |
+| Peak sampled aggregate Go heap | 1,574.32 MB | 1,610.45 MB |
+| Certification source records | 1,016,054 | 1,040,742 |
+| Durable record removals | 2,496 | 3,508 |
+| Kernel process read / write bytes | 7.46 / 189.53 MB | 2.04 / 386.96 MB |
+| Process read-transfer bytes | 56.47 MB | 69.05 MB |
+| Explicit clean elections | 11 | 11 |
+| All-process restart verification | 36.28 s | 28.76 s |
+
+The updated broker processed more than twice as many foreground operations,
+removed 40.5% more history records, and used 40.1% less aggregate CPU. Process
+physical writes increased with completed work; per acknowledged publish or
+commit they decreased from about 120.2 to 112.5 kB. Peak sampled memory grew
+slightly. Source scanning and device reads are separate measurements. The
+number of client-side transport timeout log entries fell from 283 to 33.
+Server-side generic publish errors fell from 32 to two, while typed routing
+and availability responses remained observable. The strict first workload
+still failed its zero-error assertion on one heartbeat transport timeout.
+The independent restart and storage verifiers passed.
+
+The first CPU profiles contained 13.79 and 11.53 sampled CPU seconds over
+approximately 90 cumulative process-seconds. The nested multi-partition read
+view's cumulative CPU declined from 1.31 to 0.52 seconds; the new page-local
+view accounted for 0.93 seconds in the updated profile. The periodic sync
+stack's cumulative mutex wait declined from 3.95 to 3.61 seconds, despite more
+foreground operations. The profile includes startup, runtime scheduling and
+different executed work, so these figures describe the sampled workload.
+SDK batch-commit tests additionally verify repeated explicit coordinator
+loading within the request deadline (four loading responses), cancellation or
+assignment replacement, and preservation of the original offset vector.

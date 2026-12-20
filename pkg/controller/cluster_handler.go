@@ -27,6 +27,8 @@ import (
 const DefaultFSMApplyTimeout = 5 * time.Second
 const groupRecoveryMonitorInterval = 500 * time.Millisecond
 
+var errPartitionPreparationPending = errors.New("partition recovery pending")
+
 type raftApplyOutcome uint8
 
 const (
@@ -639,7 +641,7 @@ func (ch *CommandHandler) isPartitionLeaderAndForwardContext(ctx context.Context
 		resp, err := ch.Cluster.Router.ForwardToPartitionLeader(topic, partition, cmd)
 		if err == nil {
 			code, isError := protocol.ErrorCode(resp)
-			isLeaderRedirect := isError && strings.EqualFold(code, "NOT_LEADER")
+			isLeaderRedirect := isError && (strings.EqualFold(code, "NOT_LEADER") || strings.EqualFold(code, "NOT_PARTITION_LEADER"))
 			if !isLeaderRedirect {
 				return resp, true, nil
 			}
@@ -923,12 +925,12 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 		return fail(fmt.Errorf("partition committed HWM is not initialized; clean bootstrap required"))
 	}
 	if len(metadata.RecoveryReplicas) > 0 {
-		return fail(fmt.Errorf("replica_recovery_pending brokers=%s", strings.Join(metadata.RecoveryReplicas, ",")))
+		return fail(fmt.Errorf("%w: replica recovery pending brokers=%s", errPartitionPreparationPending, strings.Join(metadata.RecoveryReplicas, ",")))
 	}
 	// Only verified stream append outcomes can be resumed; storage failures
 	// and unknown recovery markers still fail the recovery check below.
 	if repaired, err := ch.reconcileStreamAppendLocked(ctx, topicName, partitionID, p, snapshot, requiredISR); err != nil {
-		return fail(fmt.Errorf("partition recovery pending: %w", err))
+		return fail(fmt.Errorf("%w: %w", errPartitionPreparationPending, err))
 	} else if repaired {
 		metadata = fsmRef.GetPartitionMetadata(fmt.Sprintf("%s-%d", topicName, partitionID))
 		updated, refreshErr := ch.Cluster.GetPartitionReplicationSnapshot(topicName, partitionID)
@@ -955,17 +957,17 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 		metadata.CommittedHWM = updated.CommittedHWM
 	}
 	if recoveryErr := p.RecoveryError(); recoveryErr != nil {
-		return fail(fmt.Errorf("partition recovery pending: %w", recoveryErr))
+		return fail(fmt.Errorf("%w: %w", errPartitionPreparationPending, recoveryErr))
 	}
 	if p.NextOffset() < metadata.CommittedHWM || p.GetHWM() > metadata.CommittedHWM {
-		return fail(fmt.Errorf("partition is behind authoritative committed HWM: leo=%d hwm=%d committed=%d", p.NextOffset(), p.GetHWM(), metadata.CommittedHWM))
+		return fail(fmt.Errorf("%w: partition is behind authoritative committed HWM: leo=%d hwm=%d committed=%d", errPartitionPreparationPending, p.NextOffset(), p.GetHWM(), metadata.CommittedHWM))
 	}
 	// This preparation runs for every leader append, not only when leadership
 	// changes. A steady partition follows the configured ACK sync policy; any
 	// truncation or HWM reconciliation remains an explicit recovery sync point.
 	recoveryFlushRequired := p.NextOffset() != metadata.CommittedHWM || p.GetHWM() != metadata.CommittedHWM
 	if err := p.ReconcileCommittedHWM(metadata.CommittedHWM); err != nil {
-		return fail(fmt.Errorf("partition is not ready for leadership: %w", err))
+		return fail(fmt.Errorf("%w: partition is not ready for leadership: %w", errPartitionPreparationPending, err))
 	}
 	if recoveryFlushRequired {
 		p.FlushDisk()
@@ -979,6 +981,14 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 func (ch *CommandHandler) partitionPreparationErrorResponse(err error) string {
 	if err == nil {
 		return ""
+	}
+	// No append has occurred yet. Report a typed routing/admission rejection
+	// and preserve terminal lifecycle or producer fencing in later stages.
+	if errors.Is(err, clusterController.ErrPartitionLeaderFenced) {
+		return fmt.Sprintf("ERROR: NOT_PARTITION_LEADER outcome=not_accepted reason=%q", err)
+	}
+	if errors.Is(err, errPartitionPreparationPending) {
+		return fmt.Sprintf("ERROR: partition_recovery_pending outcome=not_accepted reason=%q", err)
 	}
 	if strings.HasPrefix(err.Error(), "insufficient_in_sync_replicas") {
 		return "ERROR: " + err.Error()

@@ -459,3 +459,91 @@ func TestFetchOffsetLoadingRetryHonorsAssignmentCancellation(t *testing.T) {
 	require.Error(t, err)
 	require.Less(t, time.Since(started), time.Second)
 }
+
+func TestBatchCommitRetriesRepeatedCoordinatorLoadingWithinRequestBudget(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	const loading = 4
+	commands := make(chan string, loading+1)
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i <= loading; i++ {
+			conn, err := listener.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			response := "ERROR: consumer_metadata_recovering"
+			if i == loading {
+				response = "OK"
+			}
+			if err := serveCommitRequest(conn, commands, response); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	c := newCommitTestConsumer(t, context.Background())
+	c.config.RequestTimeoutMS = 5000
+	c.mu.Lock()
+	c.coordinatorAddr = listener.Addr().String()
+	c.mu.Unlock()
+	require.True(t, c.sendBatchCommit(map[int]uint64{0: 42}, commitTestAssignmentGeneration))
+	require.NoError(t, <-done)
+	first := <-commands
+	for i := 0; i < loading; i++ {
+		require.Equal(t, first, <-commands)
+	}
+}
+
+func TestBatchCommitLoadingRetryStopsOnNewAssignment(t *testing.T) {
+	c := newCommitTestConsumer(t, context.Background())
+	c.config.RequestTimeoutMS = 5000
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	c.mu.Lock()
+	c.coordinatorAddr = listener.Addr().String()
+	c.mu.Unlock()
+	firstCommands := make(chan string, 1)
+	firstConn, firstDone := newCommitPipe(t, firstCommands, "ERROR: consumer_metadata_recovering")
+	c.commitConn = firstConn
+	go func() {
+		<-firstCommands
+		c.assignmentGeneration.Add(1)
+	}()
+	require.False(t, c.sendBatchCommit(map[int]uint64{0: 42}, commitTestAssignmentGeneration))
+	require.NoError(t, <-firstDone)
+	expectNoConnection(t, listener)
+}
+
+func TestBatchCommitLoadingRetryHonorsRequestBudget(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = serveCommitRequest(conn, nil, "ERROR: consumer_metadata_recovering")
+		}
+	}()
+	c := newCommitTestConsumer(t, context.Background())
+	c.config.RequestTimeoutMS = 350
+	c.mu.Lock()
+	c.coordinatorAddr = listener.Addr().String()
+	c.mu.Unlock()
+	started := time.Now()
+	require.False(t, c.sendBatchCommit(map[int]uint64{0: 42}, commitTestAssignmentGeneration))
+	elapsed := time.Since(started)
+	require.GreaterOrEqual(t, elapsed, 300*time.Millisecond)
+	require.Less(t, elapsed, 2*time.Second)
+	require.NoError(t, listener.Close())
+	<-done
+}

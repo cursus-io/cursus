@@ -31,6 +31,10 @@ func (ch *CommandHandler) ConsumerRoutingRecoveryReady() bool {
 		ch.Coordinator.ConsumerOperationsReadinessError() != nil || ch.Coordinator.ValidateConsumerMetadataBootstrapEligibility(0) != nil {
 		return false
 	}
+	return ch.localConsumerOwnershipRecovered()
+}
+
+func (ch *CommandHandler) localConsumerOwnershipRecovered() bool {
 	epochs, err := ch.localGroupRecoveryEpochs()
 	if err != nil {
 		return false
