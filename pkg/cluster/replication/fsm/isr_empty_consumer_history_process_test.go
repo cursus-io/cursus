@@ -271,7 +271,12 @@ func TestVerifyConsumerEmptyISRProcessNetwork(t *testing.T) {
 	if phase == "restart" && os.Getenv("CURSUS_PROCESS_VERIFY_HANDOFF") == "1" {
 		got, err := client.FetchCommittedOffset("orders", 0, processHandoffGroup(t))
 		require.NoError(t, err)
-		require.Equal(t, uint64(24), got)
+		expected := uint64(24)
+		if raw := os.Getenv("CURSUS_PROCESS_HANDOFF_OFFSET"); raw != "" {
+			expected, err = strconv.ParseUint(raw, 10, 64)
+			require.NoError(t, err)
+		}
+		require.Equal(t, expected, got)
 	}
 	encoded, err := json.Marshal(cut)
 	require.NoError(t, err)
@@ -326,8 +331,12 @@ func TestVerifyConsumerEmptyISRProcessStorage(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, page.Messages, int(end))
 			require.Equal(t, "process-recovery-acknowledged", page.Messages[0].Payload)
-			for _, message := range page.Messages[1:] {
+			require.Equal(t, "process-recovery-producer", page.Messages[0].ProducerID)
+			require.Equal(t, uint64(1), page.Messages[0].SeqNum)
+			for i, message := range page.Messages[1:] {
 				require.Equal(t, "synthetic", message.Payload)
+				require.Equal(t, "process-handoff-producer", message.ProducerID)
+				require.Equal(t, uint64(i+1), message.SeqNum)
 			}
 		}
 		dm.CloseAllHandlers()
@@ -562,7 +571,7 @@ func processSteadyHeartbeat(address string, source *BrokerInfo) error {
 func processHandoffGroup(t *testing.T) string {
 	t.Helper()
 	for i := 0; ; i++ {
-		group := fmt.Sprintf("process-coordinator-handoff-%d", i)
+		group := fmt.Sprintf("process-coordinator-handoff-%s%d", os.Getenv("CURSUS_PROCESS_HANDOFF_LABEL"), i)
 		p, err := consumerRoutePartition(group, 4)
 		require.NoError(t, err)
 		if p == 2 {
@@ -615,16 +624,38 @@ func TestConsumerEmptyISRProcessCoordinatorHandoff(t *testing.T) {
 		before = p
 		return err == nil && len(p.ISR) == 3
 	}, time.Minute, 250*time.Millisecond)
+	const rounds = 3
+	commitsPerRound := 8
+	if os.Getenv("CURSUS_PROCESS_HANDOFF_EXISTING") == "1" {
+		// Isolate the consumer handoff from ordinary producer pressure.
+		// Every commit still advances through already committed records.
+		response, err := control.SendCommand("admin", "CLUSTER_STATUS", 5*time.Second)
+		require.NoError(t, err)
+		var status struct {
+			Partitions []owner `json:"partitions"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(response, "OK cluster=")), &status))
+		var committed uint64
+		for _, partition := range status.Partitions {
+			if partition.Key == eventTopic+"-0" {
+				require.Len(t, partition.ISR, 3)
+				committed = partition.HWM
+			}
+		}
+		require.GreaterOrEqual(t, committed, uint64(rounds))
+		commitsPerRound = int(min(uint64(commitsPerRound), committed/rounds))
+	} else {
+		for i := 1; i <= rounds*commitsPerRound; i++ {
+			require.NoError(t, client.PublishIdempotentToPartition(eventTopic, "process-handoff-producer", 0, uint64(i), 1, "synthetic", "all", true))
+		}
+	}
 	generation, member, err := client.JoinGroup(eventTopic, group)
 	require.NoError(t, err)
 	_, err = client.SyncGroup(eventTopic, group, generation, member)
 	require.NoError(t, err)
-	const rounds, commitsPerRound = 3, 8
-	for i := 1; i <= rounds*commitsPerRound; i++ {
-		require.NoError(t, client.PublishIdempotentToPartition(eventTopic, "process-handoff-producer", 0, uint64(i), 1, "synthetic", "all", true))
-	}
 	offset := uint64(0)
 	for round := 0; round < rounds; round++ {
+		require.NoError(t, client.SendHeartbeat())
 		current, err := readOwner()
 		require.NoError(t, err)
 		require.Len(t, current.ISR, 3)
@@ -704,4 +735,5 @@ func TestConsumerEmptyISRProcessCoordinatorHandoff(t *testing.T) {
 	encoded, err := json.Marshal(cut)
 	require.NoError(t, err)
 	t.Logf("PROCESS_HANDOFF_CUT=%s", encoded)
+	t.Logf("PROCESS_HANDOFF_OFFSET=%d", offset)
 }
