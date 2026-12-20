@@ -18,6 +18,8 @@ def main():
     parser.add_argument("--distributed", action="store_true", help="six brokers with disjoint offsets replica assignments")
     parser.add_argument("--broker-binary", type=Path, help="previous Linux broker binary for a controlled comparison")
     parser.add_argument("--steady-label", help="run the steady workload after recovery, without tracing or injected crashes")
+    parser.add_argument("--steady-allow-quiet-compaction", action="store_true",
+                        help="measure healthy foreground throughput even if no compaction work occurs in the sampled window")
     parser.add_argument("--keep", action="store_true", help="retain the test containers and volumes")
     args = parser.parse_args()
     if args.steady_label and args.distributed:
@@ -157,7 +159,9 @@ def main():
             sample("before-steady")
             run(*docker, "run", "--rm", "--network", network, "--pull", "never", *binaries,
                 *scale, "-e", "CURSUS_PROCESS_STEADY_LABEL=" + args.steady_label,
-                "-e", "CURSUS_PROCESS_COMPACTION_ENABLED=1", image, "/bin/sh", "-ec",
+                "-e", "CURSUS_PROCESS_COMPACTION_ENABLED=1",
+                "-e", "CURSUS_PROCESS_STEADY_ALLOW_QUIET=" + ("1" if args.steady_allow_quiet_compaction else "0"),
+                image, "/bin/sh", "-ec",
                 "cp /tests/process.test /tmp/process.test; chmod +x /tmp/process.test; "
                 "/tmp/process.test -test.run=^TestConsumerEmptyISRProcessSteadyPerformance$ -test.v -test.timeout=8m",
                 log="steady.log")
