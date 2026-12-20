@@ -16,16 +16,24 @@ type ConsumerCertifiedReadmission struct {
 }
 
 func (f *BrokerFSM) BuildConsumerCertifiedReadmission(proofs []ISRCatchupProof) (ConsumerCertifiedReadmission, bool, error) {
-	if len(proofs) == 0 {
-		return ConsumerCertifiedReadmission{}, false, nil
-	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	pairs, err := f.buildConsumerCertifiedReadmissionsLocked(proofs)
+	if err != nil || len(pairs) == 0 {
+		return ConsumerCertifiedReadmission{}, false, err
+	}
+	return pairs[0], true, nil
+}
+
+func (f *BrokerFSM) buildConsumerCertifiedReadmissionsLocked(proofs []ISRCatchupProof) ([]ConsumerCertifiedReadmission, error) {
+	if len(proofs) == 0 || f.consumerDistributedHasEmptyISRLocked() {
+		return nil, nil
+	}
 	first := proofs[0]
 	key := first.Topic + "-" + strconv.Itoa(first.Partition)
 	meta := f.partitionMetadata[key]
 	if meta == nil || len(meta.ISR) == 0 || len(meta.ISR) == len(meta.Replicas) {
-		return ConsumerCertifiedReadmission{}, false, nil
+		return nil, nil
 	}
 	byBroker := make(map[string]ISRCatchupProof, len(proofs))
 	for _, proof := range proofs {
@@ -33,15 +41,15 @@ func (f *BrokerFSM) BuildConsumerCertifiedReadmission(proofs []ISRCatchupProof) 
 			continue
 		}
 		if old, ok := byBroker[proof.BrokerID]; ok && consumerEmptyISRConflictReason(old, proof) != "" {
-			return ConsumerCertifiedReadmission{}, false, &ConsumerEmptyISRConflictError{First: old, Second: proof}
+			return nil, &ConsumerEmptyISRConflictError{First: old, Second: proof}
 		}
 		byBroker[proof.BrokerID] = proof
 	}
 	source, ok := byBroker[meta.Leader]
 	if !ok {
-		return ConsumerCertifiedReadmission{}, false, nil
+		return nil, nil
 	}
-	var selected *ISRCatchupProof
+	var selected []ConsumerCertifiedReadmission
 	for _, broker := range meta.Replicas {
 		if containsString(meta.ISR, broker) {
 			continue
@@ -51,21 +59,15 @@ func (f *BrokerFSM) BuildConsumerCertifiedReadmission(proofs []ISRCatchupProof) 
 			continue
 		}
 		if consumerEmptyISRConflictReason(source, receiver) != "" {
-			return ConsumerCertifiedReadmission{}, false, &ConsumerEmptyISRConflictError{First: source, Second: receiver}
+			return nil, &ConsumerEmptyISRConflictError{First: source, Second: receiver}
 		}
 		if emptyISRProofIdentity(source) != emptyISRProofIdentity(receiver) {
 			metrics.EmptyISRProofAttempts.WithLabelValues("readmission_history_mismatch").Inc()
 			continue
 		}
-		if selected == nil {
-			copy := receiver
-			selected = &copy
-		}
+		selected = append(selected, ConsumerCertifiedReadmission{Source: source, Receiver: receiver})
 	}
-	if selected == nil {
-		return ConsumerCertifiedReadmission{}, false, nil
-	}
-	return ConsumerCertifiedReadmission{Source: source, Receiver: *selected}, true, nil
+	return selected, nil
 }
 
 func (f *BrokerFSM) applyConsumerCertifiedReadmission(data string) interface{} {
@@ -75,23 +77,34 @@ func (f *BrokerFSM) applyConsumerCertifiedReadmission(data string) interface{} {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	meta, err := f.validateConsumerCertifiedReadmissionLocked(command)
+	if err != nil || meta == nil {
+		return err
+	}
+	return addISRCatchupMemberLocked(meta, command.Receiver.BrokerID, command.Receiver.Topic+"-"+strconv.Itoa(command.Receiver.Partition))
+}
+
+func (f *BrokerFSM) validateConsumerCertifiedReadmissionLocked(command ConsumerCertifiedReadmission) (*PartitionMetadata, error) {
 	a, b := command.Source, command.Receiver
 	if a.Topic != b.Topic || a.Partition != b.Partition || a.BrokerID == b.BrokerID || !a.ConsumerReadmission || !b.ConsumerReadmission {
-		return fmt.Errorf("invalid consumer certified readmission identity")
+		return nil, fmt.Errorf("invalid consumer certified readmission identity")
 	}
 	key := b.Topic + "-" + strconv.Itoa(b.Partition)
 	meta := f.partitionMetadata[key]
 	if meta != nil && containsString(meta.ISR, b.BrokerID) {
-		return nil
+		return nil, nil
+	}
+	if f.consumerDistributedHasEmptyISRLocked() {
+		return nil, fmt.Errorf("distributed empty ISR recovery pending")
 	}
 	if err := f.validateCertifiedISRRecoveryWitnessLocked(a, true); err != nil {
-		return err
+		return nil, err
 	}
 	if err := f.validateCertifiedISRRecoveryWitnessLocked(b, true); err != nil {
-		return err
+		return nil, err
 	}
 	if a.BrokerID != meta.Leader || !containsString(meta.ISR, a.BrokerID) || emptyISRProofIdentity(a) != emptyISRProofIdentity(b) {
-		return fmt.Errorf("consumer certified readmission history or source mismatch")
+		return nil, fmt.Errorf("consumer certified readmission history or source mismatch")
 	}
-	return addISRCatchupMemberLocked(meta, b.BrokerID, key)
+	return meta, nil
 }

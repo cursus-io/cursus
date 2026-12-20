@@ -69,6 +69,11 @@ func (f *BrokerFSM) PrepareMetadataBootstrapSource(ctx context.Context, local Bo
 	if err != nil {
 		return nil, metadataBootstrapStorageError(err)
 	}
+	if request.RecoveryAuthority != "" {
+		if sealed, ok := f.consumerPartitionSourceGeneration(request); !ok || sealed != generation {
+			return nil, ErrBootstrapTransferStaleFence
+		}
+	}
 	anchor, err := p.ReplicaFirstOffsetContext(ctx)
 	if err != nil {
 		return nil, metadataBootstrapStorageError(err)
@@ -108,8 +113,13 @@ func (f *BrokerFSM) metadataBootstrapPartition(ctx context.Context, local Bootst
 	meta := f.partitionMetadata[fmt.Sprintf("%s-%d", r.Topic, r.Partition)]
 	source, requester := f.brokers[r.Source.BrokerID], f.brokers[r.Requester.BrokerID]
 	count := 0
-	valid := definition != nil && meta != nil && definition.Name == r.Topic && definition.Partitions > 0 && r.Partition < definition.Partitions && definition.LifecycleEpoch == r.LifecycleEpoch && meta.PartitionCount == definition.Partitions && meta.LifecycleEpoch == r.LifecycleEpoch && meta.Leader == r.Leader && meta.LeaderEpoch == r.LeaderEpoch && meta.CommittedHWMKnown && meta.CommittedHWM >= r.FixedEnd && containsString(meta.Replicas, r.Source.BrokerID) && containsString(meta.ISR, r.Source.BrokerID) && containsString(meta.Replicas, r.Leader) && currentBootstrapProcess(source, r.Source) && currentBootstrapProcess(requester, r.Requester)
+	valid := definition != nil && meta != nil && definition.Name == r.Topic && definition.Partitions > 0 && r.Partition < definition.Partitions && definition.LifecycleEpoch == r.LifecycleEpoch && meta.PartitionCount == definition.Partitions && meta.LifecycleEpoch == r.LifecycleEpoch && meta.Leader == r.Leader && meta.LeaderEpoch == r.LeaderEpoch && meta.CommittedHWMKnown && meta.CommittedHWM >= r.FixedEnd && containsString(meta.Replicas, r.Source.BrokerID) && containsString(meta.Replicas, r.Leader) && currentBootstrapProcess(source, r.Source) && currentBootstrapProcess(requester, r.Requester)
 	if valid {
+		if r.RecoveryAuthority == "" {
+			valid = containsString(meta.ISR, r.Source.BrokerID)
+		} else {
+			_, valid = f.consumerPartitionSourceWitnessLocked(r)
+		}
 		count = definition.Partitions
 	}
 	f.mu.RUnlock()
@@ -190,6 +200,11 @@ func (f *BrokerFSM) WithMetadataBootstrapSourceFence(ctx context.Context, t *Met
 	p, count, err := f.metadataBootstrapPartition(ctx, t.local, t.request)
 	if err != nil {
 		return err
+	}
+	if t.request.RecoveryAuthority != "" {
+		if sealed, ok := f.consumerPartitionSourceGeneration(t.request); !ok || sealed != t.generation {
+			return ErrBootstrapTransferStaleFence
+		}
 	}
 	if p != t.partition || count != t.partitionCount {
 		return ErrBootstrapTransferStaleFence

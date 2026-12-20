@@ -39,7 +39,7 @@ func TestStageConsumerEmptyISRProcessFixture(t *testing.T) {
 		ends = []uint64{0, 0, 45608, 155916}
 	}
 	var configuration raft.Configuration
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= processBrokerCount(); i++ {
 		configuration.Servers = append(configuration.Servers, raft.Server{
 			ID: raft.ServerID(fmt.Sprintf("broker-%d-9000", i)), Address: raft.ServerAddress(fmt.Sprintf("broker-%d:9001", i)), Suffrage: raft.Voter,
 		})
@@ -54,28 +54,33 @@ func TestStageConsumerEmptyISRProcessFixture(t *testing.T) {
 		if i == 1 {
 			lag = 7
 		}
-		fixture := consumerEmptyISRReplicaAt(t, dir, i, ends, lag, consumerEmptyISRHealthy)
+		assigned := make([]bool, len(ends))
+		for partition := range ends {
+			assigned[partition] = slices.Contains(processFixtureReplicas(partition), string(server.ID))
+		}
+		fixture := consumerEmptyISRReplicaAt(t, dir, i%3, ends, lag, consumerEmptyISRHealthy, assigned)
 		f := fixture.state
 		f.consumerEmptyISRActivated = false
 		f.applied = 1
 		f.brokers = make(map[string]*BrokerInfo)
-		var replicas []string
 		for _, member := range configuration.Servers {
 			id := string(member.ID)
-			replicas = append(replicas, id)
 			f.brokers[id] = &BrokerInfo{
 				ID: id, Addr: string(member.Address), Status: "active",
 				IncarnationID: id + "-fixture", IncarnationEpoch: 1,
 				LifecycleProtocol: BrokerProtocolVersionCurrent, RecoveryProtocol: RecoveryProtocolVersionCurrent,
 			}
 		}
-		for _, meta := range f.partitionMetadata {
+		for partition := range ends {
+			meta := f.partitionMetadata[fmt.Sprintf("%s-%d", config.ConsumerOffsetsTopicName, partition)]
+			replicas := processFixtureReplicas(partition)
 			meta.Replicas = replicas
 			meta.Leader = replicas[2]
 			if len(meta.ISR) != 0 {
 				meta.ISR = replicas
 			}
 		}
+		replicas := processFixtureReplicas(0)
 		definition := topic.DefaultDefinition("orders", nil)
 		definition.Partitions, definition.ReplicationFactor = 1, 3
 		f.topicState[definition.Name] = &definition
@@ -110,6 +115,29 @@ func TestStageConsumerEmptyISRProcessFixture(t *testing.T) {
 	}
 }
 
+func processBrokerCount() int {
+	if os.Getenv("CURSUS_PROCESS_DISTRIBUTED") == "1" {
+		return 6
+	}
+	return 3
+}
+
+func processFixtureReplicas(partition int) []string {
+	first := 1
+	if processBrokerCount() == 6 && partition%2 == 1 {
+		first = 4
+	}
+	return []string{fmt.Sprintf("broker-%d-9000", first), fmt.Sprintf("broker-%d-9000", first+1), fmt.Sprintf("broker-%d-9000", first+2)}
+}
+
+func processFixtureAddresses() []string {
+	addrs := make([]string, processBrokerCount())
+	for i := range addrs {
+		addrs[i] = fmt.Sprintf("broker-%d:9000", i+1)
+	}
+	return addrs
+}
+
 func processFixtureEnds() []uint64 {
 	if os.Getenv("RUN_CONSUMER_EMPTY_ISR_INCIDENT_SCALE") == "1" {
 		return []uint64{0, 0, 45608, 155916}
@@ -125,7 +153,7 @@ func TestVerifyConsumerEmptyISRProcessNetwork(t *testing.T) {
 	}
 	require.Contains(t, []string{"initial", "write", "restart"}, phase)
 	ends := processFixtureEnds()
-	addrs := []string{"broker-1:9000", "broker-2:9000", "broker-3:9000"}
+	addrs := processFixtureAddresses()
 	httpClient := &http.Client{Timeout: 2 * time.Second}
 	var expectedCut map[string]uint64
 	if phase == "restart" {
@@ -158,7 +186,7 @@ func TestVerifyConsumerEmptyISRProcessNetwork(t *testing.T) {
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(result, "OK cluster=")), &status); err != nil {
 			return nil, err
 		}
-		if status.BrokerCount != 3 || len(status.Partitions) != 5 {
+		if status.BrokerCount != processBrokerCount() || len(status.Partitions) != 5 {
 			return nil, fmt.Errorf("unexpected topology brokers=%d partitions=%d", status.BrokerCount, len(status.Partitions))
 		}
 		cut := make(map[string]uint64)
@@ -174,7 +202,7 @@ func TestVerifyConsumerEmptyISRProcessNetwork(t *testing.T) {
 	waitFull := func(exact bool) {
 		t.Helper()
 		require.Eventually(t, func() bool {
-			for i := 1; i <= 3; i++ {
+			for i := 1; i <= processBrokerCount(); i++ {
 				host := fmt.Sprintf("broker-%d", i)
 				observed, err := readStatus(host)
 				if err != nil {
@@ -196,7 +224,7 @@ func TestVerifyConsumerEmptyISRProcessNetwork(t *testing.T) {
 				}
 			}
 			return true
-		}, 10*time.Minute, 500*time.Millisecond, "three actual brokers must return to full ISR and preserve the committed cut")
+		}, 10*time.Minute, 500*time.Millisecond, "all actual brokers must return to full ISR and preserve the committed cut")
 		t.Logf("full ISR cut=%v", cut)
 	}
 	waitFull(phase != "restart")
@@ -253,11 +281,14 @@ func TestVerifyConsumerEmptyISRProcessStorage(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(encoded), &expectedCut))
 	}
 	fullDigests := make(map[int]string)
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= processBrokerCount(); i++ {
 		cfg := config.DefaultConfig()
 		cfg.LogDir = filepath.Join("/fixture", fmt.Sprintf("broker-%d", i))
 		dm := disk.NewDiskManager(cfg)
 		for _, partition := range []int{2, 3} {
+			if !slices.Contains(processFixtureReplicas(partition), fmt.Sprintf("broker-%d-9000", i)) {
+				continue
+			}
 			_, hashes := consumerEmptyISRRecords(t, partition, ends[partition], false)
 			expected := consumerEmptyISRExpectedHistory(t, hashes)
 			storage, err := dm.GetHandlerWithPolicy(config.ConsumerOffsetsTopicName, partition, config.CleanupPolicyCompact, 0, 0)
@@ -268,19 +299,21 @@ func TestVerifyConsumerEmptyISRProcessStorage(t *testing.T) {
 			if cut, ok := expectedCut[fmt.Sprintf("%s-%d", config.ConsumerOffsetsTopicName, partition)]; ok {
 				digest, _, err := storage.(*disk.DiskHandler).ConsumerHistoryPrefixDigest(t.Context(), 0, cut)
 				require.NoError(t, err)
-				if i == 1 {
+				if _, exists := fullDigests[partition]; !exists {
 					fullDigests[partition] = digest
 				} else {
 					require.Equal(t, fullDigests[partition], digest, "broker=%d full committed cut partition=%d", i, partition)
 				}
 			}
 		}
-		storage, err := dm.GetHandler("orders", 0)
-		require.NoError(t, err)
-		page, err := storage.(*disk.DiskHandler).ReadRetainedPage(context.Background(), 0, 1, 10, 1<<20)
-		require.NoError(t, err)
-		require.Len(t, page.Messages, 1)
-		require.Equal(t, "process-recovery-acknowledged", page.Messages[0].Payload)
+		if i <= 3 {
+			storage, err := dm.GetHandler("orders", 0)
+			require.NoError(t, err)
+			page, err := storage.(*disk.DiskHandler).ReadRetainedPage(context.Background(), 0, 1, 10, 1<<20)
+			require.NoError(t, err)
+			require.Len(t, page.Messages, 1)
+			require.Equal(t, "process-recovery-acknowledged", page.Messages[0].Payload)
+		}
 		dm.CloseAllHandlers()
 	}
 }

@@ -83,9 +83,18 @@ func (f *BrokerFSM) buildCertifiedISRProofs(ctx context.Context, brokerID string
 		return nil, fmt.Errorf("invalid empty ISR proof builder arguments")
 	}
 	f.releaseStaleConsumerEmptyISRReplay()
+	var partitionProofs []ISRCatchupProof
+	var partitionErr error
+	if !readmission {
+		partitionProofs, partitionErr = f.BuildConsumerPartitionWitnesses(ctx, brokerID)
+	}
 	candidates, err := f.emptyISRProofCandidates(ctx, brokerID, readmission)
 	proofs := make([]ISRCatchupProof, 0, len(candidates))
 	firstErr := err
+	if firstErr == nil {
+		firstErr = partitionErr
+	}
+	proofs = append(proofs, partitionProofs...)
 	for _, candidate := range candidates {
 		started := time.Now()
 		proof, err := f.buildEmptyISRRecoveryProof(ctx, candidate)
@@ -335,6 +344,9 @@ func (f *BrokerFSM) buildConsumerEmptyISRProof(ctx context.Context, candidate em
 	if f.consumerEmptyISRProofDisabled.Load() && !candidate.readmission {
 		return ISRCatchupProof{}, errConsumerEmptyISRDisabled
 	}
+	if candidate.readmission && f.ConsumerDistributedRecovery() && !f.ConsumerPartitionCertificateCurrent() {
+		return ISRCatchupProof{}, errConsumerEmptyISRCoverage
+	}
 	if candidate.anchor != 0 {
 		return ISRCatchupProof{}, disk.ErrConsumerHistoryProofUnavailable
 	}
@@ -351,7 +363,7 @@ func (f *BrokerFSM) buildConsumerEmptyISRProof(ctx context.Context, candidate em
 	}
 	defer f.consumerEmptyISRScanMu.Unlock()
 	replay := f.consumerEmptyISRReplay
-	if replay == nil || f.checkConsumerEmptyISRReplay(ctx, replay) != nil {
+	if replay == nil || f.checkConsumerEmptyISRReplay(ctx, replay) != nil || replay.distributed && replay.reader.partitions[candidate.partition].partition != candidate.local {
 		var sealed *consumerEmptyISRReplayResult
 		if replay != nil && replay.pin != nil {
 			// Coordinator recovery can finish after publication. Keep the
@@ -377,7 +389,11 @@ func (f *BrokerFSM) buildConsumerEmptyISRProof(ctx context.Context, candidate em
 			return ISRCatchupProof{}, failure.err
 		}
 		var err error
-		replay, err = f.buildConsumerEmptyISRReplay(ctx)
+		if f.ConsumerDistributedRecovery() {
+			replay, err = f.buildDistributedConsumerReplay(ctx, candidate.broker.ID)
+		} else {
+			replay, err = f.buildConsumerEmptyISRReplay(ctx)
+		}
 		if err == nil && sealed != nil && !replay.renewPinnedWitness(sealed) {
 			err = errConsumerEmptyISRSealed
 		}

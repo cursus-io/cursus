@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import time
@@ -14,14 +15,19 @@ def main():
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--docker-context")
     parser.add_argument("--small", action="store_true")
+    parser.add_argument("--distributed", action="store_true", help="six brokers with disjoint offsets replica assignments")
+    parser.add_argument("--broker-binary", type=Path, help="previous Linux broker binary for a controlled comparison")
+    parser.add_argument("--steady-label", help="run the steady workload after recovery, without tracing or injected crashes")
     parser.add_argument("--keep", action="store_true", help="retain the test containers and volumes")
     args = parser.parse_args()
+    if args.steady_label and args.distributed:
+        parser.error("steady comparison uses the three-broker shared-assignment fixture")
     root = Path(__file__).resolve().parents[2]
     artifacts = args.artifacts.resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
     prefix = "cursus-isr-process-" + uuid.uuid4().hex[:10]
     network = prefix + "-net"
-    names = [f"{prefix}-broker-{i}" for i in range(1, 4)]
+    names = [f"{prefix}-broker-{i}" for i in range(1, 7 if args.distributed else 4)]
     image = prefix + ":test"
     docker = ["docker"]
     if args.docker_context:
@@ -37,8 +43,11 @@ def main():
         return result
 
     environment = {**os.environ, "GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "0"}
-    subprocess.run(["go", "build", "-o", str(artifacts / "broker"), "./cmd/broker"],
-                   cwd=root, env=environment, check=True)
+    if args.broker_binary:
+        shutil.copyfile(args.broker_binary, artifacts / "broker")
+    else:
+        subprocess.run(["go", "build", "-o", str(artifacts / "broker"), "./cmd/broker"],
+                       cwd=root, env=environment, check=True)
     subprocess.run(["go", "test", "-c", "./pkg/cluster/replication/fsm", "-o", str(artifacts / "process.test")],
                    cwd=root, env=environment, check=True)
     run(*docker, "build", "--platform=linux/amd64", "--pull=false", "-f",
@@ -49,6 +58,8 @@ def main():
     volumes = [item for i, name in enumerate(names, 1) for item in (
         "--mount", f"type=volume,source={name},target=/fixture/broker-{i}")]
     scale = [] if args.small else ["-e", "RUN_CONSUMER_EMPTY_ISR_INCIDENT_SCALE=1"]
+    if args.distributed:
+        scale += ["-e", "CURSUS_PROCESS_DISTRIBUTED=1"]
 
     def phase(mode, expected=None):
         env = ["-e", "CURSUS_PROCESS_VERIFY_PHASE=" + mode]
@@ -65,6 +76,29 @@ def main():
                 return json.loads(line.split("PROCESS_CUT=", 1)[1])
         raise RuntimeError(f"missing verified committed cut in {log}")
 
+    def sample(label):
+        # Physical block accounting and process lifetime peak RSS are distinct
+        # from logical recovery counters. The logs contain only numeric metrics.
+        result = {}
+        for i, name in enumerate(names, 1):
+            io = run(*docker, "exec", name, "/bin/sh", "-ec",
+                     'for process in /proc/[0-9]*; do [ -r "$process/comm" ] || continue; read -r name < "$process/comm" || continue; if [ "$name" = broker ]; then cat "$process/io"; grep -E "^Vm(HWM|RSS):" "$process/status"; break; fi; done',
+                     check=False)
+            result[f"broker-{i}"] = io.stdout
+            metrics = run(*docker, "exec", name, "curl", "-fsS", "--max-time", "3",
+                          "http://localhost:9100/metrics", check=False)
+            selected = [line for line in metrics.stdout.splitlines()
+                        if line.startswith(("cursus_recovery_work_total", "cursus_recovery_attempts_total",
+                                            "cursus_empty_isr_proof_attempts_total", "cursus_consumer_empty_isr_replay_cache_total",
+                                            "process_cpu_seconds_total", "process_resident_memory_bytes", "go_memstats_heap_alloc_bytes"))]
+            result[f"broker-{i}-metrics"] = selected
+        (artifacts / f"measurement-{label}.json").write_text(json.dumps(result, indent=2))
+
+    config_path = root / "test/cluster/config.yaml"
+    if args.steady_label:
+        config_path = artifacts / "steady-config.yaml"
+        config_path.write_text((root / "test/cluster/config.yaml").read_text().replace("log_cleanup_interval: 300", "log_cleanup_interval: 1"))
+
     completed = False
     try:
         run(*docker, "network", "create", "--internal", network)
@@ -78,21 +112,23 @@ def main():
             log="stage.log")
 
         for i, name in enumerate(names, 1):
-            run(*docker, "run", "-d", "--pull", "never", "--name", name, "--network", network,
+            launch = ("cp /tests/broker /tmp/broker; chmod +x /tmp/broker; exec /tmp/broker" if args.steady_label else
+                      "cp /tests/broker /tmp/broker; chmod +x /tmp/broker; "
+                      "exec strace -f -s 0 -qq -tt -T -e trace=pread64,pwrite64,fsync,fdatasync "
+                      "-e inject=pread64:delay_enter=5ms:when=1+8 -e inject=pwrite64:delay_enter=5ms:when=1+8 "
+                      "-e inject=fsync:delay_enter=20ms -e inject=fdatasync:delay_enter=20ms "
+                      "-o /data/process-trace-$(date +%s).log /tmp/broker")
+            limits = ["--cpus", "1", "--memory", "1g"] if args.steady_label else []
+            run(*docker, "run", "-d", "--pull", "never", *limits, "--name", name, "--network", network,
                 "--network-alias", f"broker-{i}", "--cap-add", "SYS_PTRACE", *binaries,
                 "--mount", f"type=volume,source={name},target=/data",
-                "--mount", f"type=bind,source={root / 'test/cluster/config.yaml'},target=/config.yaml,readonly",
+                "--mount", f"type=bind,source={config_path},target=/config.yaml,readonly",
                 "-e", "CONFIG_PATH=/config.yaml", "-e", "LOG_DIR=/data",
                 "-e", f"ADVERTISED_HOST=broker-{i}", "-e", "BOOTSTRAP_CLUSTER=false",
-                "-e", "CONSUMER_EMPTY_ISR_RECOVERY_ENABLED=true", "-e", "CONSUMER_HISTORY_COMPACTION_ENABLED=false",
+                "-e", "CONSUMER_EMPTY_ISR_RECOVERY_ENABLED=true", "-e", f"CONSUMER_HISTORY_COMPACTION_ENABLED={str(bool(args.steady_label)).lower()}",
                 "-e", "DISK_MIN_FREE_PERCENT=0", "-e", "LOG_SEGMENT_BYTES=65536", "-e", "LOG_LEVEL=info",
-                image, "/bin/sh", "-ec",
-                "cp /tests/broker /tmp/broker; chmod +x /tmp/broker; "
-                "exec strace -f -s 0 -qq -tt -T -e trace=pread64,pwrite64,fsync,fdatasync "
-                "-e inject=pread64:delay_enter=5ms:when=1+8 -e inject=pwrite64:delay_enter=5ms:when=1+8 "
-                "-e inject=fsync:delay_enter=20ms -e inject=fdatasync:delay_enter=20ms "
-                "-o /data/process-trace-$(date +%s).log /tmp/broker")
-        for attempt in range(2):
+                image, "/bin/sh", "-ec", launch)
+        for attempt in range(0 if args.steady_label else 2):
             deadline = time.monotonic() + 60
             while True:
                 live = run(*docker, "exec", names[1], "curl", "-fsS", "--max-time", "2",
@@ -111,13 +147,31 @@ def main():
             run(*docker, "kill", names[1])
             run(*docker, "start", names[1])
 
+        recovery_started = time.monotonic()
+        sample("before-recovery")
         phase("initial")
+        (artifacts / "recovery-wall-seconds.txt").write_text(f"{time.monotonic() - recovery_started:.3f}\n")
+        sample("after-recovery")
+        if args.steady_label:
+            time.sleep(60)
+            sample("before-steady")
+            run(*docker, "run", "--rm", "--network", network, "--pull", "never", *binaries,
+                *scale, "-e", "CURSUS_PROCESS_STEADY_LABEL=" + args.steady_label,
+                "-e", "CURSUS_PROCESS_COMPACTION_ENABLED=1", image, "/bin/sh", "-ec",
+                "cp /tests/process.test /tmp/process.test; chmod +x /tmp/process.test; "
+                "/tmp/process.test -test.run=^TestConsumerEmptyISRProcessSteadyPerformance$ -test.v -test.timeout=8m",
+                log="steady.log")
+            sample("after-steady")
+            completed = True
+            print(f"PASS: steady comparison {args.steady_label}; logs in {artifacts}")
+            return
         committed = phase("write")
         for name in names:
             run(*docker, "kill", name)
         for name in names:
             run(*docker, "start", name)
         phase("restart", committed)
+        sample("after-restart")
         for i, name in enumerate(names, 1):
             run(*docker, "logs", name, log=f"broker-{i}.log")
             run(*docker, "exec", name, "/bin/sh", "-ec",

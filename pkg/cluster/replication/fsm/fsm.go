@@ -45,7 +45,7 @@ const (
 	IndexedRecoveryProtocolVersion          = 1
 	BootstrapRecoveryProtocolVersion        = 2
 	EmptyISRRecoveryProtocolVersion         = 3
-	ConsumerEmptyISRRecoveryProtocolVersion = 4
+	ConsumerEmptyISRRecoveryProtocolVersion = 5
 	RecoveryProtocolVersionCurrent          = ConsumerEmptyISRRecoveryProtocolVersion
 )
 
@@ -92,6 +92,7 @@ type TransactionCoordinatorShard struct {
 type BrokerFSMState struct {
 	ConsumerEmptyISRActivated           bool                                           `json:"consumerEmptyISRActivated,omitempty"`
 	ConsumerEmptyISRRevision            uint64                                         `json:"consumerEmptyISRRevision,omitempty"`
+	ConsumerDistributedCertificate      *ConsumerPartitionCertificate                  `json:"consumerDistributedCertificate,omitempty"`
 	ConsumerEmptyISRConflictAuthority   string                                         `json:"consumerEmptyISRConflictAuthority,omitempty"`
 	FailureDomainPlacementActivated     bool                                           `json:"failureDomainPlacementActivated,omitempty"`
 	ConsumerTransactionHistoryActivated bool                                           `json:"consumerTransactionHistoryActivated,omitempty"`
@@ -123,6 +124,11 @@ type BrokerFSM struct {
 	consumerEmptyISRProofDisabled       atomic.Bool
 	consumerEmptyISRRevision            uint64
 	consumerEmptyISRConflictAuthority   string
+	consumerDistributedCertificate      *ConsumerPartitionCertificate
+	consumerPartitionWitnesses          map[int]*consumerPartitionLocalWitness
+	consumerPartitionWitnessMu          sync.RWMutex
+	consumerPartitionFailures           map[int]consumerEmptyISRFailure
+	consumerCertifiedReplayProvider     ConsumerCertifiedReplayProvider
 	consumerEmptyISRScanMu              sync.Mutex
 	consumerEmptyISRReplay              *consumerEmptyISRReplayResult
 	consumerEmptyISRCache               *consumerEmptyISRReplayResult // Guarded by consumerEmptyISRScanMu across authority refreshes.
@@ -388,12 +394,18 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 		res = f.applyReplicaReassignmentCommand(strings.TrimPrefix(data, "REPLICA_REASSIGN:"))
 	case strings.HasPrefix(data, "ISR_CATCHUP:"):
 		res = f.applyISRCatchupCommand(strings.TrimPrefix(data, "ISR_CATCHUP:"))
+	case strings.HasPrefix(data, "ISR_CONSUMER_DISTRIBUTED_RECOVER:"):
+		res = f.applyConsumerDistributedRecovery(strings.TrimPrefix(data, "ISR_CONSUMER_DISTRIBUTED_RECOVER:"))
 	case strings.HasPrefix(data, "ISR_EMPTY_RECOVER:"):
 		res = f.applyISREmptyRecoveryCommand(strings.TrimPrefix(data, "ISR_EMPTY_RECOVER:"))
+	case strings.HasPrefix(data, "ISR_CONSUMER_DISTRIBUTED_READMIT:"):
+		res = f.applyConsumerDistributedReadmissions(strings.TrimPrefix(data, "ISR_CONSUMER_DISTRIBUTED_READMIT:"))
 	case strings.HasPrefix(data, "ISR_CONSUMER_READMIT:"):
 		res = f.applyConsumerCertifiedReadmission(strings.TrimPrefix(data, "ISR_CONSUMER_READMIT:"))
 	case strings.HasPrefix(data, "CONSUMER_EMPTY_ISR_ACTIVATE:"):
 		res = f.applyConsumerEmptyISRActivation(strings.TrimPrefix(data, "CONSUMER_EMPTY_ISR_ACTIVATE:"))
+	case strings.HasPrefix(data, "CONSUMER_PARTITION_CERTIFICATE:"):
+		res = f.applyConsumerPartitionCertificate(strings.TrimPrefix(data, "CONSUMER_PARTITION_CERTIFICATE:"))
 	case strings.HasPrefix(data, "CONSUMER_EMPTY_ISR_CONFLICT:"):
 		res = f.applyConsumerEmptyISRConflict(strings.TrimPrefix(data, "CONSUMER_EMPTY_ISR_CONFLICT:"))
 	case strings.HasPrefix(data, "ISR_QUARANTINE:"):
@@ -428,6 +440,12 @@ func (f *BrokerFSM) Apply(log *raft.Log) interface{} {
 	f.applied = log.Index
 	if f.consumerEmptyISRActivated && changesConsumerEmptyISRAuthority(data) {
 		f.consumerEmptyISRRevision = log.Index
+	}
+	if c := f.consumerDistributedCertificate; c != nil {
+		authority, _, err := f.consumerEmptyISRAuthorityLocked()
+		if err != nil || c.Authority != authority || authority == f.consumerEmptyISRConflictAuthority {
+			f.consumerDistributedCertificate = nil
+		}
 	}
 	f.mu.Unlock()
 
@@ -564,6 +582,17 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 		return fmt.Errorf("restore topic definitions: %w", err)
 	}
 	restoredTopicState = topicStateFromDefinitions(definitions)
+	if state.ConsumerDistributedCertificate != nil {
+		f.mu.RLock()
+		minimum := f.defaultMinISR
+		f.mu.RUnlock()
+		validator := &BrokerFSM{consumerEmptyISRActivated: state.ConsumerEmptyISRActivated, consumerEmptyISRRevision: state.ConsumerEmptyISRRevision,
+			consumerEmptyISRConflictAuthority: state.ConsumerEmptyISRConflictAuthority, brokers: state.Brokers, partitionMetadata: state.PartitionMetadata,
+			topicState: restoredTopicState, defaultMinISR: minimum}
+		if err := validator.validateConsumerPartitionCertificateLocked(state.ConsumerDistributedCertificate); err != nil {
+			return fmt.Errorf("restore consumer partition certificate: %w", err)
+		}
+	}
 	if err := validateTopicCleanupBoundaries(state.TopicCleanupBoundaries, restoredTopicState, state.PartitionMetadata); err != nil {
 		return err
 	}
@@ -649,6 +678,7 @@ func (f *BrokerFSM) Restore(rc io.ReadCloser) (restoreErr error) {
 	}
 	f.consumerEmptyISRRevision = state.ConsumerEmptyISRRevision
 	f.consumerEmptyISRConflictAuthority = state.ConsumerEmptyISRConflictAuthority
+	f.consumerDistributedCertificate = state.ConsumerDistributedCertificate
 	f.consumerHistoryFlag.Store(state.ConsumerHistoryActivated)
 	f.cooperativePartitionGrowthActivated = state.CooperativePartitionGrowthActivated
 	f.failureDomainPlacementActivated = state.FailureDomainPlacementActivated
@@ -1141,6 +1171,7 @@ func (f *BrokerFSM) Snapshot() (raft.FSMSnapshot, error) {
 		consumerEmptyISRActivated:           f.consumerEmptyISRActivated,
 		consumerEmptyISRRevision:            f.consumerEmptyISRRevision,
 		consumerEmptyISRConflictAuthority:   f.consumerEmptyISRConflictAuthority,
+		consumerDistributedCertificate:      f.consumerDistributedCertificate,
 		partitionLocalCommits:               partitionLocalCommits,
 		failureDomainPlacementActivated:     f.failureDomainPlacementActivated,
 		consumerTransactionHistoryActivated: f.consumerTransactionHistoryActivated,

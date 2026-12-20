@@ -18,6 +18,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/disk"
 	"github.com/cursus-io/cursus/pkg/metrics"
 	"github.com/cursus-io/cursus/pkg/topic"
+	"github.com/cursus-io/cursus/pkg/transaction"
 	"github.com/cursus-io/cursus/pkg/types"
 )
 
@@ -28,6 +29,7 @@ type ConsumerEmptyISRProof struct {
 	HistoryVectorDigest string `json:"history_vector_digest"`
 	ReplayDigest        string `json:"replay_digest"`
 	LocalWitnessID      string `json:"local_witness_id"`
+	PartitionOnly       bool   `json:"partition_only,omitempty"`
 }
 
 func digestEmptyISRValue(value any) (string, error) {
@@ -54,24 +56,47 @@ func (f *BrokerFSM) consumerEmptyISRAuthorityLocked() (string, []PartitionMetada
 		}
 		metadata[i] = *m
 	}
+	if !f.consumerDistributedRecoveryLocked() {
+		digest, err := digestEmptyISRValue(struct {
+			Definition *topic.Definition
+			Metadata   []PartitionMetadata
+			Revision   uint64
+		}{def, metadata, f.consumerEmptyISRRevision})
+		return digest, metadata, err
+	}
+	type process struct {
+		Status, Incarnation string
+		Epoch               uint64
+		Protocol            int
+	}
+	processes := make(map[string]process)
+	for _, m := range metadata {
+		for _, id := range m.Replicas {
+			if b := f.brokers[id]; b != nil {
+				processes[id] = process{b.Status, b.IncarnationID, b.IncarnationEpoch, b.RecoveryProtocol}
+			}
+		}
+	}
 	digest, err := digestEmptyISRValue(struct {
 		Definition *topic.Definition
 		Metadata   []PartitionMetadata
 		Revision   uint64
-	}{def, metadata, f.consumerEmptyISRRevision})
+		Processes  map[string]process
+	}{def, metadata, f.consumerEmptyISRRevision, processes})
 	return digest, metadata, err
 }
 
 type consumerEmptyISRReplayPartition struct {
-	partition  *topic.Partition
-	generation disk.ContentGeneration
-	visibility topic.ConsumerHistoryVisibility
-	end        uint64
-	raw        []types.Message
-	visible    []bool
-	rawDigest  string
-	cacheBytes int
-	cached     bool
+	partition      *topic.Partition
+	generation     disk.ContentGeneration
+	visibility     topic.ConsumerHistoryVisibility
+	end            uint64
+	raw            []types.Message
+	visible        []bool
+	rawDigest      string
+	remoteIdentity string
+	cacheBytes     int
+	cached         bool
 }
 
 // Bound decoded recovery data per broker, including a conservative allowance
@@ -94,6 +119,7 @@ type consumerEmptyISRReplayReader struct {
 	cacheBytes     int
 	reused, suffix int
 	replayReused   bool
+	remote         ConsumerCertifiedReplaySource
 }
 
 func (r *consumerEmptyISRReplayReader) ExistingPartitionCount(name string) (int, error) {
@@ -119,6 +145,23 @@ func (r *consumerEmptyISRReplayReader) readPage(input consumerEmptyISRReplayPart
 
 func (r *consumerEmptyISRReplayReader) ReadCommittedConsumerMetadata(_ string, p int, offset uint64, maxRecords int) ([]types.Message, error) {
 	input := r.partitions[p]
+	if input.partition == nil {
+		if r.remote == nil {
+			return nil, errConsumerEmptyISRCoverage
+		}
+		messages, err := r.remote.ReadCommittedConsumerMetadata(consumerOffsets, p, offset, min(maxRecords, 256))
+		if err != nil {
+			return nil, err
+		}
+		bytes := 0
+		for _, m := range messages {
+			bytes += len(m.Payload) + len(m.Key) + 512
+		}
+		if err := r.pace(len(messages), bytes); err != nil {
+			return nil, err
+		}
+		return messages, nil
+	}
 	if input.cached {
 		if maxRecords <= 0 {
 			return nil, fmt.Errorf("consumer empty ISR replay requires a positive page limit")
@@ -295,12 +338,15 @@ func (r *consumerEmptyISRReplayReader) validatePartition(p int, old consumerEmpt
 }
 
 type consumerEmptyISRReplayResult struct {
-	proof    ConsumerEmptyISRProof
-	history  []string
-	retained map[int]disk.RetainedPrefix
-	reader   *consumerEmptyISRReplayReader
-	work     *coordinator.ConsumerHistoryWork
-	pin      *disk.ContentGenerationPin
+	proof       ConsumerEmptyISRProof
+	history     []string
+	retained    map[int]disk.RetainedPrefix
+	reader      *consumerEmptyISRReplayReader
+	work        *coordinator.ConsumerHistoryWork
+	pin         *disk.ContentGenerationPin
+	distributed bool
+	txn         *transaction.Manager
+	decision    uint64
 }
 
 // A published proof may have reached the Raft leader. Revalidation can renew
@@ -314,9 +360,30 @@ func (r *consumerEmptyISRReplayResult) renewPinnedWitness(previous *consumerEmpt
 	}
 	for i, current := range r.reader.partitions {
 		old := previous.reader.partitions[i]
+		if r.distributed && previous.distributed && old.partition == nil {
+			continue
+		}
 		if !current.samePrefix(old) || current.end != old.end {
 			return false
 		}
+	}
+	if r.distributed && previous.distributed {
+		// A previously remote partition may have caught up locally without
+		// changing the Raft cut. Pin the expanded local set before releasing
+		// the previous proof's pins. Existing sealed data is never dropped.
+		tokens := make([]disk.ContentGeneration, 0, len(r.reader.partitions))
+		for _, input := range r.reader.partitions {
+			if input.partition != nil {
+				tokens = append(tokens, input.generation)
+			}
+		}
+		pin, err := disk.TryPinContentGenerations(tokens)
+		if err != nil {
+			return false
+		}
+		previous.pin.Release()
+		previous.pin, r.pin = nil, pin
+		return true
 	}
 	r.pin, previous.pin = previous.pin, nil
 	return true
@@ -439,7 +506,7 @@ func (f *BrokerFSM) buildConsumerEmptyISRReplay(ctx context.Context) (*consumerE
 	if _, err := rand.Read(localID[:]); err != nil {
 		return nil, err
 	}
-	result.proof = ConsumerEmptyISRProof{authority, vector, replay, hex.EncodeToString(localID[:])}
+	result.proof = ConsumerEmptyISRProof{AuthorityDigest: authority, HistoryVectorDigest: vector, ReplayDigest: replay, LocalWitnessID: hex.EncodeToString(localID[:])}
 	if err := f.checkConsumerEmptyISRReplay(ctx, result); err != nil {
 		f.retainUnpublishedConsumerReplay(ctx, result)
 		return nil, err
@@ -475,8 +542,9 @@ func (f *BrokerFSM) checkConsumerEmptyISRReplay(ctx context.Context, result *con
 	f.mu.RLock()
 	authority, _, err := f.consumerEmptyISRAuthorityLocked()
 	tm, cd := f.tm, f.cd
+	decisionCurrent := f.checkDistributedReplayDecisionLocked(result)
 	f.mu.RUnlock()
-	if err != nil || tm == nil || cd == nil || authority != result.proof.AuthorityDigest || !cd.CheckEmptyISRReplayWork(result.work) {
+	if err != nil || !decisionCurrent || tm == nil || cd == nil || authority != result.proof.AuthorityDigest || !cd.CheckEmptyISRReplayWork(result.work) {
 		return fmt.Errorf("consumer empty ISR replay authority changed")
 	}
 	local := tm.GetTopic(config.ConsumerOffsetsTopicName)
@@ -484,6 +552,9 @@ func (f *BrokerFSM) checkConsumerEmptyISRReplay(ctx context.Context, result *con
 		return fmt.Errorf("consumer empty ISR replay topic changed")
 	}
 	for i, captured := range result.reader.partitions {
+		if result.distributed && captured.partition == nil {
+			continue
+		}
 		p, err := local.GetPartition(i)
 		if err != nil || p != captured.partition || p.GetHWM() != captured.end || p.NextOffset() < captured.end ||
 			p.BootstrapPending() || p.SnapshotRecoveryPending() || p.RecoveryError() != nil || cd.PendingConsumerLogRepair(i) != 0 {
@@ -513,6 +584,9 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 	if proof.ConsumerHistory == nil {
 		return true
 	}
+	if proof.ConsumerHistory.PartitionOnly {
+		return f.consumerPartitionWitnessStillLocal(proof)
+	}
 	outcome := "publication_local_busy"
 	defer func() { metrics.EmptyISRProofAttempts.WithLabelValues(outcome).Inc() }()
 	if (f.consumerEmptyISRProofDisabled.Load() && !proof.ConsumerReadmission) || !f.consumerEmptyISRScanMu.TryLock() {
@@ -525,11 +599,17 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 	}
 	defer f.mu.RUnlock()
 	outcome = "publication_authority"
-	if f.cd == nil || f.validateCertifiedISRRecoveryWitnessLocked(proof, proof.ConsumerReadmission) != nil || !f.cd.CheckEmptyISRReplayWork(result.work) {
+	if f.cd == nil || f.validateCertifiedISRRecoveryWitnessLocked(proof, proof.ConsumerReadmission) != nil || !f.cd.CheckEmptyISRReplayWork(result.work) || !f.checkDistributedReplayDecisionLocked(result) {
 		return false
 	}
-	tokens := make([]disk.ContentGeneration, len(result.reader.partitions))
+	tokens := make([]disk.ContentGeneration, 0, len(result.reader.partitions))
 	for i, partition := range result.reader.partitions {
+		if result.distributed && partition.partition == nil {
+			if i == proof.Partition {
+				return false
+			}
+			continue
+		}
 		outcome = "publication_visibility"
 		metadata := f.partitionMetadata[proof.Topic+"-"+strconv.Itoa(i)]
 		// A non-ISR replica of another partition may still need destructive
@@ -543,7 +623,7 @@ func (f *BrokerFSM) ConsumerEmptyISRProofStillLocal(proof ISRCatchupProof) bool 
 			!partition.partition.TryCheckReplicaCatchupWitness(proof.LeaderEpoch, proof.LifecycleEpoch, proof.CommittedHWM, partition.generation) {
 			return false
 		}
-		tokens[i] = partition.generation
+		tokens = append(tokens, partition.generation)
 	}
 	outcome = "publication_generation"
 	if result.pin == nil {

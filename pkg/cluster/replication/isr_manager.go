@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/metrics"
 	"github.com/cursus-io/cursus/util"
 )
@@ -33,16 +34,17 @@ type ISRManager struct {
 	heartbeatTimeout time.Duration
 	leaderSince      time.Time
 
-	proofMu              sync.Mutex
-	emptyProofs          map[string]map[string]receivedEmptyISRProof
-	consumerReadmissions map[string]map[string]receivedEmptyISRProof
-	emptyPending         map[string]fsm.ISREmptyRecoveryCommand
-	emptyRecoveryActive  map[string]bool
-	localProofs          []fsm.ISRCatchupProof
-	localProofsAt        time.Time
-	ordinaryProofs       []fsm.ISRCatchupProof
-	ordinaryProofsAt     time.Time
-	emptyObserved        map[string]time.Time
+	proofMu                    sync.Mutex
+	emptyProofs                map[string]map[string]receivedEmptyISRProof
+	consumerReadmissions       map[string]map[string]receivedEmptyISRProof
+	consumerPartitionWitnesses map[string]map[string]receivedEmptyISRProof
+	emptyPending               map[string]fsm.ISREmptyRecoveryCommand
+	emptyRecoveryActive        map[string]bool
+	localProofs                []fsm.ISRCatchupProof
+	localProofsAt              time.Time
+	ordinaryProofs             []fsm.ISRCatchupProof
+	ordinaryProofsAt           time.Time
+	emptyObserved              map[string]time.Time
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -78,19 +80,20 @@ func NewISRManager(ctx context.Context, brokerFSM *fsm.BrokerFSM, brokerID strin
 	}
 
 	return &ISRManager{
-		fsm:                  brokerFSM,
-		brokerID:             brokerID,
-		applier:              applier,
-		lastSeen:             lastSeen,
-		heartbeatTimeout:     heartbeatTimeout,
-		emptyProofs:          make(map[string]map[string]receivedEmptyISRProof),
-		consumerReadmissions: make(map[string]map[string]receivedEmptyISRProof),
-		emptyPending:         make(map[string]fsm.ISREmptyRecoveryCommand),
-		emptyRecoveryActive:  make(map[string]bool),
-		emptyObserved:        make(map[string]time.Time),
-		ctx:                  childCtx,
-		cancel:               cancel,
-		done:                 make(chan struct{}),
+		fsm:                        brokerFSM,
+		brokerID:                   brokerID,
+		applier:                    applier,
+		lastSeen:                   lastSeen,
+		heartbeatTimeout:           heartbeatTimeout,
+		emptyProofs:                make(map[string]map[string]receivedEmptyISRProof),
+		consumerReadmissions:       make(map[string]map[string]receivedEmptyISRProof),
+		consumerPartitionWitnesses: make(map[string]map[string]receivedEmptyISRProof),
+		emptyPending:               make(map[string]fsm.ISREmptyRecoveryCommand),
+		emptyRecoveryActive:        make(map[string]bool),
+		emptyObserved:              make(map[string]time.Time),
+		ctx:                        childCtx,
+		cancel:                     cancel,
+		done:                       make(chan struct{}),
 	}
 }
 
@@ -345,6 +348,14 @@ func (i *ISRManager) SubmitCatchupProofs(nodeID string, proofs []fsm.ISRCatchupP
 	requiredProofs := make([]fsm.ISRCatchupProof, 0, len(proofs))
 	emptyKeys := make(map[string]struct{})
 	for _, proof := range proofs {
+		if proof.ConsumerHistory != nil && proof.ConsumerHistory.PartitionOnly {
+			if i.fsm.ValidateConsumerPartitionWitness(proof) == nil {
+				i.proofMu.Lock()
+				i.storeCertifiedProofLocked(i.consumerPartitionWitnesses, emptyISRPartitionKey(proof), proof)
+				i.proofMu.Unlock()
+			}
+			continue
+		}
 		if proof.ConsumerReadmission {
 			if err := i.fsm.ValidateConsumerCertifiedReadmissionWitness(proof); err != nil {
 				recordISRProof(ISRProofOutcomeRejected, ISRProofReasonValidation)
@@ -462,6 +473,11 @@ func emptyISRPartitionKey(proof fsm.ISRCatchupProof) string {
 }
 
 func (i *ISRManager) retryPendingEmptyISRRecoveries() error {
+	if i.fsm != nil && i.fsm.ConsumerDistributedRecoveryNeeded() && i.applier != nil && i.applier.IsLeader() {
+		if err := i.tryConsumerDistributedRecovery(); err != nil {
+			return err
+		}
+	}
 	i.proofMu.Lock()
 	keySet := make(map[string]bool, len(i.emptyPending))
 	for key := range i.emptyPending {
@@ -532,6 +548,9 @@ func (i *ISRManager) applyRecoveryCommand(prefix string, data []byte) error {
 }
 
 func (i *ISRManager) tryConsumerCertifiedReadmission(key string) error {
+	if i.fsm != nil && i.fsm.ConsumerDistributedRecovery() {
+		return nil
+	}
 	if i.applier == nil || !i.applier.IsLeader() {
 		return nil
 	}
@@ -585,6 +604,9 @@ func (i *ISRManager) recordConsumerCertifiedConflict(key string, err error) erro
 }
 
 func (i *ISRManager) tryEmptyISRRecovery(key string) error {
+	if strings.HasPrefix(key, config.ConsumerOffsetsTopicName+"-") && i.fsm != nil && i.fsm.ConsumerDistributedRecovery() {
+		return nil
+	}
 	if i.applier == nil || !i.applier.IsLeader() {
 		return nil
 	}
@@ -710,6 +732,7 @@ func (i *ISRManager) SetLeader(isLeader bool) {
 	}
 	i.emptyProofs = make(map[string]map[string]receivedEmptyISRProof)
 	i.consumerReadmissions = make(map[string]map[string]receivedEmptyISRProof)
+	i.consumerPartitionWitnesses = make(map[string]map[string]receivedEmptyISRProof)
 	i.emptyPending = make(map[string]fsm.ISREmptyRecoveryCommand)
 	i.emptyRecoveryActive = make(map[string]bool)
 	i.proofMu.Unlock()
@@ -869,4 +892,98 @@ func (i *ISRManager) CleanStaleHeartbeats() {
 		}
 	}
 	i.proofMu.Unlock()
+}
+
+// Gather only fresh broker-authenticated proofs. Certificate formation and
+// the atomic replay quorum run on the dedicated recovery worker.
+func (i *ISRManager) tryConsumerDistributedRecovery() error {
+	i.proofMu.Lock()
+	collect := func(inventory map[string]map[string]receivedEmptyISRProof) []fsm.ISRCatchupProof {
+		var result []fsm.ISRCatchupProof
+		now := time.Now()
+		for key, received := range inventory {
+			if !strings.HasPrefix(key, config.ConsumerOffsetsTopicName+"-") {
+				continue
+			}
+			for id, entry := range received {
+				if now.Sub(entry.receivedAt) > i.heartbeatTimeout {
+					delete(received, id)
+					continue
+				}
+				result = append(result, entry.proof)
+				if entry.contradiction != nil {
+					result = append(result, *entry.contradiction)
+				}
+			}
+			if len(received) == 0 {
+				delete(inventory, key)
+			}
+		}
+		return result
+	}
+	local := collect(i.consumerPartitionWitnesses)
+	replayed := collect(i.emptyProofs)
+	readmissions := collect(i.consumerReadmissions)
+	i.proofMu.Unlock()
+	certificate, ready, err := i.fsm.BuildConsumerPartitionCertificate(local)
+	if err != nil {
+		return i.recordConsumerCertifiedConflict(config.ConsumerOffsetsTopicName, err)
+	}
+	if ready {
+		data, err := json.Marshal(certificate)
+		if err != nil {
+			return err
+		}
+		if err := i.applyRecoveryCommand("CONSUMER_PARTITION_CERTIFICATE", data); err != nil {
+			return err
+		}
+		metrics.EmptyISRProofAttempts.WithLabelValues("partition_certificate_applied").Inc()
+		util.Info("consumer partition certificate established: partitions=%d", len(certificate.Partitions))
+		return nil
+	}
+	command, ready, err := i.fsm.BuildConsumerDistributedRecovery(replayed)
+	if err != nil {
+		return i.recordConsumerCertifiedConflict(config.ConsumerOffsetsTopicName, err)
+	}
+	if !ready {
+		batch, available, err := i.fsm.BuildConsumerDistributedReadmissions(readmissions)
+		if err != nil {
+			return i.recordConsumerCertifiedConflict(config.ConsumerOffsetsTopicName, err)
+		}
+		if !available {
+			return nil
+		}
+		data, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		if err := i.applyRecoveryCommand("ISR_CONSUMER_DISTRIBUTED_READMIT", data); err != nil {
+			return err
+		}
+		i.proofMu.Lock()
+		for _, pair := range batch.Readmissions {
+			delete(i.consumerReadmissions, emptyISRPartitionKey(pair.Receiver))
+			metrics.EmptyISRProgress.WithLabelValues(pair.Receiver.Topic, strconv.Itoa(pair.Receiver.Partition)).SetToCurrentTime()
+		}
+		i.proofMu.Unlock()
+		return nil
+	}
+	data, err := json.Marshal(command)
+	if err != nil {
+		return err
+	}
+	if err := i.applyRecoveryCommand("ISR_CONSUMER_DISTRIBUTED_RECOVER", data); err != nil {
+		return err
+	}
+	metrics.EmptyISRProofAttempts.WithLabelValues("distributed_recovery_applied").Inc()
+	util.Info("distributed consumer empty ISR recovery applied: partitions=%d", len(command.Partitions))
+	i.proofMu.Lock()
+	for _, part := range command.Partitions {
+		key := part.Topic + "-" + strconv.Itoa(part.Partition)
+		delete(i.emptyProofs, key)
+		delete(i.emptyPending, key)
+		metrics.EmptyISRProgress.WithLabelValues(part.Topic, strconv.Itoa(part.Partition)).SetToCurrentTime()
+	}
+	i.proofMu.Unlock()
+	return nil
 }

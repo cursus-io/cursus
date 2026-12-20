@@ -24,14 +24,17 @@ func (e *ConsumerEmptyISRConflictError) Error() string {
 
 func consumerEmptyISRConflictReason(a, b ISRCatchupProof) string {
 	if a.ConsumerHistory == nil || b.ConsumerHistory == nil || a.RetainedPrefix == nil || b.RetainedPrefix == nil ||
-		a.Topic != b.Topic || a.Partition != b.Partition || a.ConsumerReadmission != b.ConsumerReadmission || a.ConsumerHistory.AuthorityDigest != b.ConsumerHistory.AuthorityDigest {
+		a.Topic != b.Topic || a.ConsumerHistory.PartitionOnly != b.ConsumerHistory.PartitionOnly || a.ConsumerReadmission != b.ConsumerReadmission || a.ConsumerHistory.AuthorityDigest != b.ConsumerHistory.AuthorityDigest {
 		return ""
 	}
-	if a.BrokerID == b.BrokerID && emptyISRProofIdentity(a) != emptyISRProofIdentity(b) {
+	if a.ConsumerHistory.PartitionOnly && a.Partition != b.Partition {
+		return ""
+	}
+	if a.Partition == b.Partition && a.BrokerID == b.BrokerID && emptyISRProofIdentity(a) != emptyISRProofIdentity(b) {
 		return "conflicting consumer empty ISR witnesses from one broker"
 	}
 	if a.ConsumerHistory.HistoryVectorDigest == b.ConsumerHistory.HistoryVectorDigest &&
-		(a.ConsumerHistory.ReplayDigest != b.ConsumerHistory.ReplayDigest || a.RetainedPrefix.HistoryDigest != b.RetainedPrefix.HistoryDigest) {
+		(a.ConsumerHistory.ReplayDigest != b.ConsumerHistory.ReplayDigest || a.Partition == b.Partition && a.RetainedPrefix.HistoryDigest != b.RetainedPrefix.HistoryDigest) {
 		return "consumer empty ISR original history has conflicting replay results"
 	}
 	return ""
@@ -54,10 +57,16 @@ func (f *BrokerFSM) applyConsumerEmptyISRConflict(data string) interface{} {
 	if f.consumerEmptyISRConflictAuthority == authority {
 		return nil
 	}
-	if err := f.validateCertifiedISRRecoveryWitnessLocked(conflict.First, conflict.First.ConsumerReadmission); err != nil {
+	validate := func(p ISRCatchupProof) error {
+		if p.ConsumerHistory.PartitionOnly {
+			return f.validateConsumerPartitionWitnessLocked(p)
+		}
+		return f.validateCertifiedISRRecoveryWitnessLocked(p, p.ConsumerReadmission)
+	}
+	if err := validate(conflict.First); err != nil {
 		return err
 	}
-	if err := f.validateCertifiedISRRecoveryWitnessLocked(conflict.Second, conflict.Second.ConsumerReadmission); err != nil {
+	if err := validate(conflict.Second); err != nil {
 		return err
 	}
 	f.consumerEmptyISRConflictAuthority = authority
@@ -81,8 +90,7 @@ func validateConsumerEmptyISRCapabilities(brokers map[string]*BrokerInfo) error 
 	return nil
 }
 
-// ConsumerEmptyISRActivationCoverage requires all offsets partitions to share
-// a replica set. The current strict replay certificate spans all partitions.
+// ConsumerEmptyISRActivationCoverage requires authoritative offsets partition metadata.
 func (f *BrokerFSM) ConsumerEmptyISRActivationCoverage() bool {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -100,7 +108,7 @@ func (f *BrokerFSM) consumerEmptyISRActivationCoverageLocked() bool {
 	}
 	for partition := 1; partition < definition.Partitions; partition++ {
 		meta := f.partitionMetadata[fmt.Sprintf("%s-%d", definition.Name, partition)]
-		if meta == nil || !meta.CommittedHWMKnown || meta.LocalCommit || !sameStringSet(first.Replicas, meta.Replicas) {
+		if meta == nil || !meta.CommittedHWMKnown || meta.LocalCommit || len(meta.Replicas) == 0 {
 			return false
 		}
 	}
@@ -142,7 +150,7 @@ func (f *BrokerFSM) applyConsumerEmptyISRActivation(data string) interface{} {
 		return fmt.Errorf("consumer empty ISR activation requires an empty offsets ISR with known HWM")
 	}
 	if !f.consumerEmptyISRActivationCoverageLocked() {
-		return fmt.Errorf("consumer empty ISR activation requires a shared offsets replica assignment")
+		return fmt.Errorf("consumer empty ISR activation requires known committed replica assignments")
 	}
 	if err := validateConsumerEmptyISRCapabilities(f.brokers); err != nil {
 		return err

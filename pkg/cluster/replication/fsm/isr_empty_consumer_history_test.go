@@ -345,10 +345,10 @@ const (
 
 func consumerEmptyISRReplica(t *testing.T, index int, ends []uint64, lag uint64, fault consumerEmptyISRFixtureFault) consumerEmptyISRFixture {
 	t.Helper()
-	return consumerEmptyISRReplicaAt(t, t.TempDir(), index, ends, lag, fault)
+	return consumerEmptyISRReplicaAt(t, t.TempDir(), index, ends, lag, fault, nil)
 }
 
-func consumerEmptyISRReplicaAt(t *testing.T, directory string, index int, ends []uint64, lag uint64, fault consumerEmptyISRFixtureFault) consumerEmptyISRFixture {
+func consumerEmptyISRReplicaAt(t *testing.T, directory string, index int, ends []uint64, lag uint64, fault consumerEmptyISRFixtureFault, assigned []bool) consumerEmptyISRFixture {
 	t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.LogDir, cfg.EnabledDistribution, cfg.DiskMinFreeBytes, cfg.DiskMinFreePercent = directory, true, 1, 0.1
@@ -378,9 +378,15 @@ func consumerEmptyISRReplicaAt(t *testing.T, directory string, index int, ends [
 		if partition == 2 {
 			localEnd -= lag
 		}
-		if localEnd > 0 {
+		if assigned != nil && !assigned[partition] {
+			localEnd = 0
+		}
+		if end > 0 {
 			records, hashes := consumerEmptyISRRecords(t, partition, end, fault == consumerEmptyISRDifferentHistory)
 			original[partition] = consumerEmptyISRExpectedHistory(t, hashes)
+			if localEnd == 0 {
+				records, hashes = nil, nil
+			}
 			// Simulate independent certified compaction ranges with different
 			// retained subsets and segment boundaries.
 			chunk := uint64(11 + index*7)
@@ -1121,7 +1127,7 @@ func TestConsumerEmptyISRReplayPacingLargeByteCount(t *testing.T) {
 	require.Equal(t, 1500*time.Millisecond, replayWorkDuration(6000, 4000))
 }
 
-func TestConsumerEmptyISRActivationRequiresSharedAssignment(t *testing.T) {
+func TestConsumerEmptyISRActivationAllowsDistinctAssignments(t *testing.T) {
 	f, _ := consumerEmptyISRQuorumFixture(t)
 	f.consumerEmptyISRActivated = false
 	f.consumerHistoryActivated = true
@@ -1131,10 +1137,10 @@ func TestConsumerEmptyISRActivationRequiresSharedAssignment(t *testing.T) {
 	second := *first
 	second.Replicas = []string{"node-1", "node-2"}
 	f.partitionMetadata[definition.Name+"-1"] = &second
-	require.False(t, f.ConsumerEmptyISRActivationCoverage())
+	require.True(t, f.ConsumerEmptyISRActivationCoverage())
 	activation := []byte("CONSUMER_EMPTY_ISR_ACTIVATE:{\"voters\":[\"node-1\",\"node-2\",\"node-3\"]}")
-	require.ErrorContains(t, f.Apply(&raft.Log{Data: activation, Index: 1}).(error), "shared offsets replica assignment")
-	require.False(t, f.ConsumerEmptyISREnabled())
+	require.Nil(t, f.Apply(&raft.Log{Data: activation, Index: 1}))
+	require.True(t, f.ConsumerEmptyISREnabled())
 }
 
 func TestConsumerEmptyISRActivationRejectsMixedAndSurvivesRestart(t *testing.T) {

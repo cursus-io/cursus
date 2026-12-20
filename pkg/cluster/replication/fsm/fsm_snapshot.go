@@ -14,6 +14,7 @@ type BrokerFSMSnapshot struct {
 	consumerEmptyISRActivated           bool
 	consumerEmptyISRRevision            uint64
 	consumerEmptyISRConflictAuthority   string
+	consumerDistributedCertificate      *ConsumerPartitionCertificate
 	partitionLocalCommits               bool
 	failureDomainPlacementActivated     bool
 	consumerTransactionHistoryActivated bool
@@ -44,6 +45,7 @@ func (s *BrokerFSMSnapshot) Persist(sink raft.SnapshotSink) error {
 		ConsumerEmptyISRActivated:           s.consumerEmptyISRActivated,
 		ConsumerEmptyISRRevision:            s.consumerEmptyISRRevision,
 		ConsumerEmptyISRConflictAuthority:   s.consumerEmptyISRConflictAuthority,
+		ConsumerDistributedCertificate:      s.consumerDistributedCertificate,
 		FailureDomainPlacementActivated:     s.failureDomainPlacementActivated,
 		ConsumerTransactionHistoryActivated: s.consumerTransactionHistoryActivated,
 		CooperativePartitionGrowthActivated: s.cooperativePartitionGrowthActivated,

@@ -109,6 +109,9 @@ func (f *BrokerFSM) validateCertifiedISRRecoveryWitnessLocked(proof ISRCatchupPr
 		return fmt.Errorf("partition lifecycle epoch conflicts with topic %s", proof.Topic)
 	}
 	if proof.ConsumerHistory != nil {
+		if proof.ConsumerHistory.PartitionOnly {
+			return fmt.Errorf("partition witness cannot authorize ISR recovery")
+		}
 		if !f.consumerEmptyISRActivated || !consumerEmptyISRCapable(broker) || !config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
 			return fmt.Errorf("consumer empty ISR proof capability is unavailable")
 		}
@@ -118,6 +121,16 @@ func (f *BrokerFSM) validateCertifiedISRRecoveryWitnessLocked(proof ISRCatchupPr
 		}
 		if authority == f.consumerEmptyISRConflictAuthority {
 			return errConsumerEmptyISRConflict
+		}
+		if f.consumerDistributedRecoveryLocked() {
+			certificate := f.consumerPartitionCertificateLocked(authority)
+			if certificate == nil {
+				return fmt.Errorf("consumer partition certificate pending")
+			}
+			vector, err := certificate.historyVector()
+			if err != nil || vector != proof.ConsumerHistory.HistoryVectorDigest || proof.Partition >= len(certificate.Partitions) || proof.RetainedPrefix == nil || certificate.Partitions[proof.Partition][0].RetainedPrefix.HistoryDigest != proof.RetainedPrefix.HistoryDigest {
+				return fmt.Errorf("consumer partition certificate mismatch")
+			}
 		}
 	} else if proof.Topic == config.ConsumerOffsetsTopicName && f.consumerEmptyISRActivated && config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
 		return fmt.Errorf("consumer empty ISR requires complete original history and replay proof")
@@ -297,6 +310,13 @@ func (f *BrokerFSM) applyISREmptyRecoveryCommand(jsonData string) interface{} {
 }
 
 func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand) error {
+	if command.Topic == consumerOffsets && f.consumerDistributedRecoveryLocked() {
+		return fmt.Errorf("distributed consumer ISR recovery requires an atomic batch")
+	}
+	return f.validateAndApplyISREmptyRecoveryLocked(command, false)
+}
+
+func (f *BrokerFSM) validateAndApplyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand, validateOnly bool) error {
 	if command.Topic == "" || command.Partition < 0 || command.ExpectedLeader == "" || command.RequiredMinISR < 1 {
 		return fmt.Errorf("invalid empty ISR recovery command")
 	}
@@ -377,6 +397,9 @@ func (f *BrokerFSM) applyISREmptyRecoveryLocked(command ISREmptyRecoveryCommand)
 		if err := f.validateEmptyISRRecoveryProofLocked(proof); err != nil {
 			return err
 		}
+	}
+	if validateOnly {
+		return nil
 	}
 	metadata.setISR(append([]string(nil), selected...))
 	metadata.Leader = targetLeader

@@ -17,7 +17,7 @@ const (
 	SnapshotVersionCooperativePartitionGrowth = 15
 	SnapshotVersionFailureDomainPlacement     = 16
 	SnapshotVersionPartitionLocalCommits      = 17
-	SnapshotVersionConsumerEmptyISR           = 18
+	SnapshotVersionConsumerEmptyISR           = 19
 	SnapshotVersionLegacyEpoch                = 9
 	CommittedHWMVersionCurrent                = 1
 )

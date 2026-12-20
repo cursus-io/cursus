@@ -38,6 +38,21 @@ func (s *stagedConsumerMetadata) ConsumerHistoryIdentity(p int) (string, error) 
 	return fmt.Sprintf("%s:%d:%d:%d:%d", s.historyIdentities[p], b.StartOffset, b.EndOffset, b.RawBytes, b.IndexBytes), nil
 }
 
+func (s *stagedConsumerMetadata) ConsumerRawVisible(p int, m types.Message) (bool, error) {
+	lease, err := s.lease(config.ConsumerOffsetsTopicName, p)
+	if err != nil {
+		return false, err
+	}
+	if err := s.ctx.Err(); err != nil {
+		return false, err
+	}
+	var resolver topic.TransactionDecisionResolver
+	if s.ch.TxnManager != nil {
+		resolver = s.ch.TxnManager
+	}
+	return lease.ConsumerRawVisible(m, resolver)
+}
+
 func (s *stagedConsumerMetadata) ReadRawConsumerHistory(p int, next uint64, max int) ([]types.Message, error) {
 	lease, err := s.lease(config.ConsumerOffsetsTopicName, p)
 	if err != nil {
