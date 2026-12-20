@@ -83,7 +83,11 @@ func (f *BrokerFSM) PrepareMetadataBootstrapSource(ctx context.Context, local Bo
 	}
 	start := anchor
 	if prior != nil {
-		if request.PriorCertificateID == "" || prior.owner != f || prior.partition != p || prior.generation != generation || prior.source != local || prior.topic != request.Topic || prior.partitionID != request.Partition || prior.leader != request.Leader || prior.leaderEpoch != request.LeaderEpoch || prior.lifecycle != request.LifecycleEpoch || prior.anchor != anchor || prior.end != request.SuffixStart || prior.partitionCount != count || request.SuffixStart < anchor {
+		// A clean leader handoff may retain exactly the same source bytes.
+		// The current request passed the new metadata fence above; the old
+		// certificate supplies content continuity only, never authority for
+		// the new epoch or for a source that left ISR.
+		if request.PriorCertificateID == "" || prior.owner != f || prior.partition != p || prior.generation != generation || prior.source != local || prior.topic != request.Topic || prior.partitionID != request.Partition || prior.leaderEpoch > request.LeaderEpoch || (prior.leaderEpoch == request.LeaderEpoch && prior.leader != request.Leader) || prior.lifecycle != request.LifecycleEpoch || prior.anchor != anchor || prior.end != request.SuffixStart || prior.partitionCount != count || request.SuffixStart < anchor {
 			return nil, ErrBootstrapContinuityMiss
 		}
 		start = request.SuffixStart

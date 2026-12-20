@@ -1170,47 +1170,53 @@ func parseGroupAssignments(resp string) []int {
 }
 
 func (c *Consumer) fetchOffsetWithRetry(partition int) (uint64, error) {
-	ctx := c.assignmentContext()
-	var lastErr error
-	for attempt := 1; attempt <= 5; attempt++ {
-		offset, err := c.fetchOffset(partition)
+	ctx, cancel := boundedRequestContext(c.assignmentContext(), c.requestTimeout())
+	defer cancel()
+	backoff := 100 * time.Millisecond
+	nonLoadingAttempts := 0
+	for {
+		offset, err := c.fetchOffset(ctx, partition)
 		if err == nil {
 			return offset, nil
 		}
-		lastErr = err
 		if !isRetryableFetchOffsetError(err) {
 			return 0, err
 		}
-		if attempt == 5 {
-			var brokerErr *BrokerError
-			if errors.As(err, &brokerErr) && strings.EqualFold(brokerErr.Code, "NOT_COORDINATOR") {
-				c.logCoordinatorRetryExhausted("FETCH_OFFSET", attempt, 5)
+		var brokerErr *BrokerError
+		loading := errors.As(err, &brokerErr) && retryableCoordinatorCommit(brokerErr)
+		// Offset fetch is read-only. A loading coordinator can take longer
+		// than five quick retries; use the configured request deadline and
+		// the assignment cancellation fence for this explicit rejection.
+		if !loading {
+			nonLoadingAttempts++
+			if nonLoadingAttempts >= 5 {
+				if brokerErr != nil && strings.EqualFold(brokerErr.Code, "NOT_COORDINATOR") {
+					c.logCoordinatorRetryExhausted("FETCH_OFFSET", nonLoadingAttempts, 5)
+				}
+				return 0, err
 			}
-			break
 		}
 		select {
 		case <-ctx.Done():
 			return 0, ctx.Err()
-		case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+		case <-time.After(backoff):
 		}
+		backoff = min(backoff*2, time.Second)
 	}
-	return 0, lastErr
 }
 
-func (c *Consumer) fetchOffset(partition int) (uint64, error) {
-	if err := c.assignmentContext().Err(); err != nil {
+func (c *Consumer) fetchOffset(ctx context.Context, partition int) (uint64, error) {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 
-	requestCtx, cancelRequest := boundedRequestContext(c.assignmentContext(), c.requestTimeout())
-	defer cancelRequest()
-	conn, err := c.getCoordinatorConnContext(requestCtx)
+	conn, err := c.getCoordinatorConnContext(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer c.forgetCoordinatorConnection(conn)
 	defer func() { _ = conn.Close() }()
-	cleanup, err := bindConnectionToContext(requestCtx, conn)
+	cleanup, err := bindConnectionToContext(ctx, conn)
 	if err != nil {
 		return 0, err
 	}

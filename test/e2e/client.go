@@ -144,9 +144,13 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 	bc.requestMu.Lock()
 	defer bc.requestMu.Unlock()
 	const maxRetries = 5
+	const coordinatorLoadingTimeout = 30 * time.Second
 	var lastErr error
+	loadingDeadline := time.Now().Add(coordinatorLoadingTimeout)
+	loading := false
 
-	for i := 0; i <= maxRetries; i++ {
+	for i := 0; i <= maxRetries || loading && time.Now().Before(loadingDeadline); i++ {
+		loading = false
 		if err := bc.connect(); err != nil {
 			lastErr = err
 			bc.rotateAddrs()
@@ -190,7 +194,11 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 					bc.closeInternal()
 					bc.preferAddr(redirectAddr)
 					lastErr = err
-					util.Debug("Coordinator moved to %s, retrying (%d/%d)", redirectAddr, i, maxRetries)
+					loading = isConsumerCoordinatorCommand(command)
+					if loading && !time.Now().Before(loadingDeadline) {
+						return "", fmt.Errorf("coordinator routing timeout: %w", err)
+					}
+					util.Debug("Coordinator moved to %s, retrying (attempt=%d)", redirectAddr, i+1)
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
@@ -205,19 +213,32 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 				if shouldRetryBrokerError(cmdPayload, brokerErr) {
 					delay := 100 * time.Millisecond
 					if isConsumerCoordinatorCommand(command) {
-						delay = min(delay<<i, 2*time.Second)
+						delay = min(delay<<min(i, 5), 2*time.Second)
 					}
 					// A loading response is an explicit rejection on a live
 					// connection. Retrying the same coordinator avoids wasting
 					// the bounded attempts on needless redirect round trips.
-					if isConsumerCoordinatorCommand(command) && brokerErr.Code == "consumer_metadata_recovering" {
-						_ = conn.SetReadDeadline(time.Time{})
+					if isConsumerCoordinatorCommand(command) && (brokerErr.Code == "consumer_metadata_recovering" || brokerErr.Code == "coordinator_not_available") {
+						// Continue safe read-only requests or explicitly rejected,
+						// membership-fenced requests within the bounded recovery
+						// budget; do not extend ambiguous transport retries.
+						loading = true
+						if !time.Now().Before(loadingDeadline) {
+							return "", fmt.Errorf("coordinator loading timeout: %w", err)
+						}
+						delay = min(delay, time.Until(loadingDeadline))
+						if brokerErr.Code == "consumer_metadata_recovering" {
+							_ = conn.SetReadDeadline(time.Time{})
+						} else {
+							bc.closeInternal()
+							bc.rotateAddrs()
+						}
 					} else {
 						bc.closeInternal()
 						bc.rotateAddrs()
 					}
 					lastErr = err
-					util.Debug("Retryable broker error, retrying (%d/%d): %v", i, maxRetries, err)
+					util.Debug("Retryable broker error, retrying (attempt=%d): %v", i+1, err)
 					time.Sleep(delay)
 					continue
 				}

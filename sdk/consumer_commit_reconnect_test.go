@@ -394,3 +394,68 @@ func TestBatchCommitRetriesDuringCoordinatorRecoveryWithSameIdentity(t *testing.
 	require.NoError(t, <-retryDone)
 	require.Equal(t, <-firstCommands, <-retryCommands)
 }
+
+func TestFetchOffsetRetriesCoordinatorLoadingWithinRequestBudget(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	const loadResponses = 6
+	commands := make(chan string, loadResponses+1)
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i <= loadResponses; i++ {
+			conn, err := listener.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			response := "ERROR: consumer_metadata_recovering"
+			if i == loadResponses {
+				response = "OK offset=42"
+			}
+			if err := serveCommitRequest(conn, commands, response); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	c := newCommitTestConsumer(t, context.Background())
+	c.config.RequestTimeoutMS = 7000
+	c.mu.Lock()
+	c.coordinatorAddr = listener.Addr().String()
+	c.mu.Unlock()
+	offset, err := c.fetchOffsetWithRetry(0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), offset)
+	require.NoError(t, <-done)
+	for i := 0; i <= loadResponses; i++ {
+		require.Equal(t, "FETCH_OFFSET topic=commit-topic partition=0 group=commit-group", <-commands)
+	}
+}
+
+func TestFetchOffsetLoadingRetryHonorsAssignmentCancellation(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newCommitTestConsumer(t, ctx)
+	c.config.RequestTimeoutMS = 5000
+	c.mu.Lock()
+	c.coordinatorAddr = listener.Addr().String()
+	c.mu.Unlock()
+	rejected := make(chan struct{})
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			_ = serveCommitRequest(conn, nil, "ERROR: consumer_metadata_recovering")
+		}
+		close(rejected)
+	}()
+	go func() { <-rejected; cancel() }()
+	started := time.Now()
+	_, err = c.fetchOffsetWithRetry(0)
+	require.Error(t, err)
+	require.Less(t, time.Since(started), time.Second)
+}

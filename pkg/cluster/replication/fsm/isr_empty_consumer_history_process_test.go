@@ -262,7 +262,16 @@ func TestVerifyConsumerEmptyISRProcessNetwork(t *testing.T) {
 		offset, err := client.FetchCommittedOffset("orders", 0, "process-post-recovery")
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), offset)
-		require.Equal(t, uint64(1), cut["orders-0"])
+		if phase == "restart" {
+			require.Equal(t, expectedCut["orders-0"], cut["orders-0"])
+		} else {
+			require.Equal(t, uint64(1), cut["orders-0"])
+		}
+	}
+	if phase == "restart" && os.Getenv("CURSUS_PROCESS_VERIFY_HANDOFF") == "1" {
+		got, err := client.FetchCommittedOffset("orders", 0, processHandoffGroup(t))
+		require.NoError(t, err)
+		require.Equal(t, uint64(24), got)
 	}
 	encoded, err := json.Marshal(cut)
 	require.NoError(t, err)
@@ -309,10 +318,17 @@ func TestVerifyConsumerEmptyISRProcessStorage(t *testing.T) {
 		if i <= 3 {
 			storage, err := dm.GetHandler("orders", 0)
 			require.NoError(t, err)
-			page, err := storage.(*disk.DiskHandler).ReadRetainedPage(context.Background(), 0, 1, 10, 1<<20)
+			end := expectedCut["orders-0"]
+			if end == 0 {
+				end = 1
+			}
+			page, err := storage.(*disk.DiskHandler).ReadRetainedPage(context.Background(), 0, end, 100, 1<<20)
 			require.NoError(t, err)
-			require.Len(t, page.Messages, 1)
+			require.Len(t, page.Messages, int(end))
 			require.Equal(t, "process-recovery-acknowledged", page.Messages[0].Payload)
+			for _, message := range page.Messages[1:] {
+				require.Equal(t, "synthetic", message.Payload)
+			}
 		}
 		dm.CloseAllHandlers()
 	}
@@ -543,27 +559,31 @@ func processSteadyHeartbeat(address string, source *BrokerInfo) error {
 	return nil
 }
 
+func processHandoffGroup(t *testing.T) string {
+	t.Helper()
+	for i := 0; ; i++ {
+		group := fmt.Sprintf("process-coordinator-handoff-%d", i)
+		p, err := consumerRoutePartition(group, 4)
+		require.NoError(t, err)
+		if p == 2 {
+			return group
+		}
+	}
+}
+
 // The handoff uses ordinary, topology-fenced leader elections to ISR members.
 // No process is promoted with incomplete data and no membership is replaced.
 func TestConsumerEmptyISRProcessCoordinatorHandoff(t *testing.T) {
 	if os.Getenv("CURSUS_PROCESS_LEADER_HANDOFF") != "1" {
-		t.Skip("requires an isolated three-broker process cluster")
+		t.Skip("requires an isolated process cluster")
 	}
-	addrs := []string{"broker-1:9000", "broker-2:9000", "broker-3:9000"}
+	addrs := processFixtureAddresses()
 	client := e2e.NewBrokerClient(addrs)
 	defer client.Close()
 	control := e2e.NewBrokerClient(addrs)
 	defer control.Close()
 	const eventTopic = "orders"
-	group := ""
-	for i := 0; ; i++ {
-		group = fmt.Sprintf("process-coordinator-handoff-%d", i)
-		p, err := consumerRoutePartition(group, 4)
-		require.NoError(t, err)
-		if p == 2 {
-			break
-		}
-	}
+	group := processHandoffGroup(t)
 	type owner struct {
 		Key    string   `json:"key"`
 		Leader string   `json:"leader"`
@@ -626,6 +646,11 @@ func TestConsumerEmptyISRProcessCoordinatorHandoff(t *testing.T) {
 			}
 			election <- err
 		}()
+		// A read issued during a clean handoff may be explicitly rejected
+		// while the new coordinator reconstructs its committed state.
+		observed, err := client.FetchCommittedOffset(eventTopic, 0, group)
+		require.NoError(t, err)
+		require.Equal(t, offset, observed)
 		for i := 0; i < commitsPerRound; i++ {
 			offset++
 			err := client.CommitOffset(eventTopic, 0, group, offset)
@@ -663,4 +688,20 @@ func TestConsumerEmptyISRProcessCoordinatorHandoff(t *testing.T) {
 			require.Equal(t, expected, got)
 		}
 	}
+	_, err = client.SendCommand("admin", fmt.Sprintf("LEAVE_GROUP topic=%s group=%s member=%s generation=%d", eventTopic, group, member, generation), 5*time.Second)
+	require.NoError(t, err)
+	response, err := control.SendCommand("admin", "CLUSTER_STATUS", 5*time.Second)
+	require.NoError(t, err)
+	var status struct {
+		Partitions []owner `json:"partitions"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(response, "OK cluster=")), &status))
+	cut := make(map[string]uint64, len(status.Partitions))
+	for _, partition := range status.Partitions {
+		require.Len(t, partition.ISR, 3)
+		cut[partition.Key] = partition.HWM
+	}
+	encoded, err := json.Marshal(cut)
+	require.NoError(t, err)
+	t.Logf("PROCESS_HANDOFF_CUT=%s", encoded)
 }

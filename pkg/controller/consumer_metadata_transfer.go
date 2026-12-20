@@ -49,7 +49,11 @@ func compatibleConsumerMetadata(entry *consumerMetadataCacheEntry, r fsm.Bootstr
 		return false
 	}
 	old := entry.request
-	return (old.RecoveryAuthority == "") == (r.RecoveryAuthority == "") && old.Requester == r.Requester && old.Source == r.Source && old.Topic == r.Topic && old.Partition == r.Partition && old.Leader == r.Leader && old.LeaderEpoch == r.LeaderEpoch && old.LifecycleEpoch == r.LifecycleEpoch
+	// The source will check the current request authority and its original
+	// local generation before granting a suffix. This also lets a certified
+	// detached prefix become ordinary metadata input after ISR recovery.
+	forwardLeader := old.LeaderEpoch < r.LeaderEpoch || old.LeaderEpoch == r.LeaderEpoch && old.Leader == r.Leader
+	return old.Requester == r.Requester && old.Source == r.Source && old.Topic == r.Topic && old.Partition == r.Partition && forwardLeader && old.LifecycleEpoch == r.LifecycleEpoch
 }
 
 // Retry only delivery failures, preserving the exact attempt fingerprint.

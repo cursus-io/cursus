@@ -547,7 +547,7 @@ func TestConsumerMetadataCacheSharedInboundAdmission(t *testing.T) {
 	require.Empty(t, permits)
 }
 
-func TestConsumerMetadataCacheCountAndLeaderChangesRequireFullCapture(t *testing.T) {
+func TestConsumerMetadataCacheCountChangeRequiresFullCaptureAndCleanLeaderChangeReusesPrefix(t *testing.T) {
 	receiver, source, probe, r := metadataCacheFixture(t)
 	transferAppend(t, source, source.bootstrapSource, r)
 	stageMetadataCache(t, receiver, source)
@@ -564,10 +564,15 @@ func TestConsumerMetadataCacheCountAndLeaderChangesRequireFullCapture(t *testing
 	require.Equal(t, prior.certificate, probe.requests[1].PriorCertificateID)
 	require.Equal(t, fsm.BootstrapCaptureFull, probe.responses[1].CaptureMode)
 	require.NotSame(t, prior, receiver.consumerRecoveryCache.entries[0])
+	current := receiver.consumerRecoveryCache.entries[0]
+	oldCertificate := current.certificate
 	transferMetadata(t, source.bootstrapSource, *r, func(m *fsm.PartitionMetadata) { m.LeaderEpoch++ })
 	stageMetadataCache(t, receiver, source)
-	require.Empty(t, probe.requests[2].PriorCertificateID)
-	require.Equal(t, fsm.BootstrapCaptureFull, probe.responses[2].CaptureMode)
+	require.NotEqual(t, oldCertificate, receiver.consumerRecoveryCache.entries[0].certificate)
+	require.Equal(t, oldCertificate, probe.requests[2].PriorCertificateID)
+	require.Equal(t, fsm.BootstrapCaptureSuffix, probe.responses[2].CaptureMode)
+	require.Same(t, current, receiver.consumerRecoveryCache.entries[0])
+	require.Equal(t, uint64(current.bounds.EndOffset), probe.requests[2].SuffixStart)
 }
 
 func TestConsumerMetadataCacheLifecycleRetiresOldGenerationBeforeTransfer(t *testing.T) {
