@@ -92,16 +92,28 @@ func (d *DiskHandler) syncCurrentDataLocked() error {
 	if d.file == nil {
 		return nil
 	}
-	proof := d.syncedBatch
-	clean := d.writer == nil || d.writer.Buffered() == 0
-	if clean && proof.file == d.file && proof.revision == d.contentRevision && proof.end == d.writtenTail && d.writeAvailabilityError() == nil {
+	if d.currentDataSyncCoversTailLocked() {
 		return nil
 	}
 	if err := d.syncFile(d.file); err != nil {
 		return err
 	}
-	if clean && d.writeAvailabilityError() == nil {
+	d.recordCurrentDataSyncLocked()
+	return nil
+}
+
+// Caller holds mu and ioMu and has just successfully synced the data file.
+func (d *DiskHandler) recordCurrentDataSyncLocked() {
+	if d.file != nil && (d.writer == nil || d.writer.Buffered() == 0) && d.writeAvailabilityError() == nil {
 		d.syncedBatch = committedDataSync{file: d.file, revision: d.contentRevision, end: d.writtenTail}
 	}
-	return nil
+}
+
+// Caller holds mu and ioMu. A buffered or replaced suffix cannot inherit a
+// durability witness from the previously written log.
+func (d *DiskHandler) currentDataSyncCoversTailLocked() bool {
+	proof := d.syncedBatch
+	return proof.file != nil && proof.file == d.file && proof.revision == d.contentRevision &&
+		proof.end == d.writtenTail && (d.writer == nil || d.writer.Buffered() == 0) &&
+		d.writeAvailabilityError() == nil
 }

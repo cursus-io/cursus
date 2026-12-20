@@ -353,7 +353,9 @@ func TestConsumerEmptyISRProcessSteadyPerformance(t *testing.T) {
 	addrs := []string{"broker-1:9000", "broker-2:9000", "broker-3:9000"}
 	client := e2e.NewBrokerClient(addrs)
 	defer client.Close()
-	name := "steady-" + label
+	// Every trial uses the same topic and group names. Otherwise placement
+	// and coordinator hashing can change the network path between binaries.
+	const name = "steady-orders"
 	response, err := client.SendCommand("admin", "CREATE topic="+name+" partitions=1 replication_factor=3 min_in_sync_replicas=2 idempotent=true", 10*time.Second)
 	require.NoError(t, err, response)
 	require.True(t, strings.HasPrefix(response, "OK"), response)
@@ -371,6 +373,8 @@ func TestConsumerEmptyISRProcessSteadyPerformance(t *testing.T) {
 		}
 		return true
 	}, time.Minute, 250*time.Millisecond)
+	publishClient, leaderID := processSteadyPublishRoute(t, client, addrs, name)
+	defer publishClient.Close()
 	result, err := client.SendCommand("admin", "LIST_CLUSTER", 5*time.Second)
 	require.NoError(t, err)
 	var brokers []*BrokerInfo
@@ -438,7 +442,7 @@ func TestConsumerEmptyISRProcessSteadyPerformance(t *testing.T) {
 	const warmup, measured = 10, 50
 	publish := func(i int) {
 		t.Helper()
-		require.NoError(t, client.PublishIdempotentToPartition(name, "steady-producer", 0, uint64(i+1), 1, strings.Repeat("x", 512), "all", true))
+		require.NoError(t, publishClient.PublishIdempotentToPartition(name, "steady-producer", 0, uint64(i+1), 1, strings.Repeat("x", 512), "all", true))
 	}
 	for i := 0; i < warmup; i++ {
 		publish(i)
@@ -448,7 +452,7 @@ func TestConsumerEmptyISRProcessSteadyPerformance(t *testing.T) {
 		publish(i)
 	}
 	publishTime := time.Since(started)
-	group := "group-" + name
+	const group = "steady-performance-group"
 	generation, member, err := client.JoinGroup(name, group)
 	require.NoError(t, err)
 	_, err = client.SyncGroup(name, group, generation, member)
@@ -489,6 +493,70 @@ func TestConsumerEmptyISRProcessSteadyPerformance(t *testing.T) {
 		label, measured, publishTime, float64(measured)/publishTime.Seconds(), measured, commitTime, float64(measured)/commitTime.Seconds(),
 		len(heartbeats.latencies), heartbeats.latencies[(len(heartbeats.latencies)-1)*95/100], heartbeats.latencies[len(heartbeats.latencies)-1])
 	require.Less(t, heartbeats.latencies[len(heartbeats.latencies)-1], time.Second)
+	// A hidden leadership change would turn the direct measurement into
+	// a forwarded request. Discard that comparison instead of mixing paths.
+	require.Equal(t, leaderID, processSteadyRaftLeader(t, addrs))
+	status, err := soakStatus(client)
+	require.NoError(t, err)
+	require.Equal(t, leaderID, status[name+"-0"].Leader)
+}
+
+// The quiet control uses a direct producer connection to an ordinary
+// partition led by the Raft leader. An extra broker-to-broker forwarding hop
+// and remote Raft apply otherwise dominate the short per-request sample.
+func processSteadyPublishRoute(t *testing.T, control *e2e.BrokerClient, addrs []string, name string) (*e2e.BrokerClient, string) {
+	t.Helper()
+	leader := processSteadyRaftLeader(t, addrs)
+	key := name + "-0"
+	var current soakPartition
+	require.Eventually(t, func() bool {
+		status, err := soakStatus(control)
+		current = status[key]
+		return err == nil && len(current.ISR) == len(addrs) && slices.Contains(current.ISR, leader)
+	}, time.Minute, 250*time.Millisecond)
+	if current.Leader != leader {
+		response, err := control.SendCommand("admin", fmt.Sprintf("ELECT_LEADER topic=%s partition=0 broker=%s", name, leader), 5*time.Second)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(response, "OK"), response)
+	}
+	require.Eventually(t, func() bool {
+		status, err := soakStatus(control)
+		p := status[key]
+		return err == nil && p.Leader == leader && len(p.ISR) == len(addrs)
+	}, time.Minute, 250*time.Millisecond)
+	for _, addr := range addrs {
+		if strings.ReplaceAll(addr, ":", "-") == leader {
+			t.Logf("PROCESS_STEADY_ROUTE raft_leader=%s partition_leader=%s client=%s", leader, leader, addr)
+			return e2e.NewBrokerClient([]string{addr}), leader
+		}
+	}
+	t.Fatalf("Raft leader %q has no fixture client address", leader)
+	return nil, ""
+}
+
+func processSteadyRaftLeader(t *testing.T, addrs []string) string {
+	t.Helper()
+	var leader string
+	require.Eventually(t, func() bool {
+		for _, addr := range addrs {
+			probe := e2e.NewBrokerClient([]string{addr})
+			response, err := probe.SendCommand("admin", "CLUSTER_STATUS", 5*time.Second)
+			probe.Close()
+			if err != nil {
+				continue
+			}
+			var status struct {
+				RaftState string `json:"raft_state"`
+			}
+			if json.Unmarshal([]byte(strings.TrimPrefix(response, "OK cluster=")), &status) == nil &&
+				strings.EqualFold(status.RaftState, "leader") {
+				leader = strings.ReplaceAll(addr, ":", "-")
+				return true
+			}
+		}
+		return false
+	}, time.Minute, 250*time.Millisecond)
+	return leader
 }
 
 type processCost struct {

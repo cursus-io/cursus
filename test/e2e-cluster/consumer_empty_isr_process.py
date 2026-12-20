@@ -114,7 +114,12 @@ def main():
     config_path = root / "test/cluster/config.yaml"
     if args.steady_label:
         config_path = artifacts / "steady-config.yaml"
-        config_path.write_text((root / "test/cluster/config.yaml").read_text() + "\nlog_compaction_check_interval_ms: 1000\n")
+        config = (root / "test/cluster/config.yaml").read_text() + "\nlog_compaction_check_interval_ms: 1000\n"
+        if not args.soak_seconds:
+            # Keep the quiet direct-route control stationary. Sustained mode
+            # exercises automatic preferred movement as well as clean elections.
+            config += "leader_rebalance_enabled: false\n"
+        config_path.write_text(config)
 
     completed = False
     try:

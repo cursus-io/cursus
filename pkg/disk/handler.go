@@ -55,6 +55,8 @@ type DiskHandler struct {
 	// Protected by mu and ioMu. A successful synchronous write or checkpoint sync supplies
 	// this proof for avoiding duplicate syncs of the same file and tail.
 	syncedBatch committedDataSync
+	// The index has an independent durability boundary; end is its written byte count.
+	syncedIndex committedDataSync
 
 	indexFile         *os.File
 	indexWriter       *bufio.Writer
@@ -131,12 +133,13 @@ type DiskHandler struct {
 	// appendMu serializes automatic offset allocation through its write.
 	appendMu sync.Mutex
 
-	writeFailureMu sync.RWMutex
-	writeFailure   error
-	transientMu    sync.RWMutex
-	transientWrite error
-	headroom       *diskHeadroomGuard
-	syncFileFn     func(*os.File) error
+	writeFailureMu  sync.RWMutex
+	writeFailure    error
+	transientMu     sync.RWMutex
+	transientWrite  error
+	headroom        *diskHeadroomGuard
+	syncFileFn      func(*os.File) error
+	syncIndexFileFn func(*os.File) error
 
 	file   *os.File
 	writer *bufio.Writer
@@ -188,6 +191,13 @@ func (d *DiskHandler) notifySync(offset uint64) {
 func (d *DiskHandler) syncFile(file *os.File) error {
 	if d.syncFileFn != nil {
 		return d.syncFileFn(file)
+	}
+	return file.Sync()
+}
+
+func (d *DiskHandler) syncIndexFile(file *os.File) error {
+	if d.syncIndexFileFn != nil {
+		return d.syncIndexFileFn(file)
 	}
 	return file.Sync()
 }

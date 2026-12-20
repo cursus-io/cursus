@@ -240,6 +240,28 @@ func (d *DiskHandler) refreshIndexMapper(path string) error {
 	return nil
 }
 
+// syncCurrentIndexLocked requires mu and ioMu. The data log's proof never
+// covers the index. Reuse only the precise index file, content generation and
+// byte count that already crossed an independent index sync boundary.
+func (d *DiskHandler) syncCurrentIndexLocked() error {
+	if d.indexFile == nil {
+		return nil
+	}
+	proof := d.syncedIndex
+	clean := d.indexWriter == nil || d.indexWriter.Buffered() == 0
+	if clean && proof.file == d.indexFile && proof.revision == d.contentRevision &&
+		proof.end == d.indexBytesWritten && d.writeAvailabilityError() == nil {
+		return nil
+	}
+	if err := d.syncIndexFile(d.indexFile); err != nil {
+		return err
+	}
+	if clean && d.writeAvailabilityError() == nil {
+		d.syncedIndex = committedDataSync{file: d.indexFile, revision: d.contentRevision, end: d.indexBytesWritten}
+	}
+	return nil
+}
+
 func (d *DiskHandler) closeIndexFiles() error {
 	var errs []error
 

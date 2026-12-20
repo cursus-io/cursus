@@ -79,14 +79,18 @@ func (d *DiskHandler) flushLoop() {
 			// Check the proof after draining queued writes. A newer dirty
 			// suffix still needs the ordinary flush.
 			alreadySynced := false
-			if request.committedOffset != 0 {
-				d.mu.Lock()
-				d.ioMu.Lock()
-				proof := d.syncedBatch
-				alreadySynced = proof.file != nil && proof.file == d.file &&
-					proof.revision == d.contentRevision && proof.end == d.writtenTail &&
-					proof.end >= request.committedOffset && d.writeAvailabilityError() == nil
+			// Proof reuse is an optimization. Never wait on an additional
+			// metadata lock for it; the ordinary data barrier remains safe
+			// when either proof lock is busy.
+			if request.committedOffset != 0 && d.mu.TryLock() {
+				ioLocked := d.ioMu.TryLock()
+				if ioLocked {
+					alreadySynced = d.currentDataSyncCoversTailLocked() && d.syncedBatch.end >= request.committedOffset
+				}
 				d.mu.Unlock()
+				if !ioLocked {
+					d.ioMu.Lock()
+				}
 			} else {
 				d.ioMu.Lock()
 			}
@@ -162,7 +166,7 @@ func (d *DiskHandler) syncLoop() {
 			}
 
 			if d.indexFile != nil {
-				if err := d.indexFile.Sync(); err != nil {
+				if err := d.syncCurrentIndexLocked(); err != nil {
 					util.Error("failed to sync index file: %v", err)
 					_ = d.markWriteUnavailable(fmt.Errorf("periodic index sync: %w", err))
 					syncSuccess = false
@@ -170,12 +174,17 @@ func (d *DiskHandler) syncLoop() {
 			}
 
 			currentOffset := atomic.LoadUint64(&d.AbsoluteOffset)
+			// Background lineage never initializes a missing or suppressed
+			// proof. Preserve notification and verification of existing ones.
+			updateLineage := d.lineage != nil && !d.lineageAutoSuppressed
 			d.ioMu.Unlock()
 			d.mu.Unlock()
 
 			if syncSuccess {
 				d.notifySync(currentOffset)
-				d.requestLineageUpdate()
+				if updateLineage {
+					d.requestLineageUpdate()
+				}
 			}
 		case <-d.done:
 			return

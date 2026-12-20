@@ -73,10 +73,23 @@ func (d *DiskHandler) lineageSnapshot(ctx context.Context, background bool) (raw
 	if d.file == nil {
 		return rawFrameCursor{}, 0, errors.New("lineage log is closed")
 	}
-	// FlushedOffset is a written tail. Capture its fsync witness under ioMu.
-	metrics.RecordRecoveryWork(metrics.RecoveryLineage, metrics.RecoverySyncCalls, 1)
-	if err := d.syncFile(d.file); err != nil {
-		return rawFrameCursor{}, 0, d.markWriteUnavailable(fmt.Errorf("sync lineage log: %w", err))
+	// FlushedOffset is a written tail. Background maintenance may reuse the
+	// exact successful periodic/append sync. An explicit recovery proof still
+	// performs its own fresh durability boundary and verifies the sidecar.
+	if !background || !d.currentDataSyncCoversTailLocked() {
+		metrics.RecordRecoveryWork(metrics.RecoveryLineage, metrics.RecoverySyncCalls, 1)
+		var syncErr error
+		if background {
+			syncErr = d.syncCurrentDataLocked()
+		} else {
+			syncErr = d.syncFile(d.file)
+		}
+		if syncErr != nil {
+			return rawFrameCursor{}, 0, d.markWriteUnavailable(fmt.Errorf("sync lineage log: %w", syncErr))
+		}
+		if !background {
+			d.recordCurrentDataSyncLocked()
+		}
 	}
 	start := d.segments[0]
 	return rawFrameCursor{Generation: d.contentGenerationLocked(), Anchor: start, End: start, Segment: start}, atomic.LoadUint64(&d.FlushedOffset), nil

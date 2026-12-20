@@ -523,6 +523,20 @@ that reuse. Index sync, dirty-data sync and explicit recovery flush behavior
 remain in the normal paths. This changes neither the durable format nor the
 recovery capability.
 
+The periodic index sync has a separate proof keyed by the exact index file,
+content generation and written byte count. A new index, changed bytes,
+buffered suffix or failed sync requires its own durability boundary. A
+background lineage check can reuse the exact data proof and still validates
+the lineage sidecar and generation. Explicit lineage proofs perform a fresh
+data sync. The periodic loop avoids scheduling lineage work for missing or
+suppressed builders, which cannot initialize in the background. ACK proof
+reuse is opportunistic: if the metadata or I/O mutex is busy, the flush
+processor takes the ordinary data sync path without waiting on the extra
+proof lock. Focused regressions reproduce unconditional idle index syncs,
+duplicate background lineage syncs and a blocked commit flush before these
+changes.
+
+
 A pre-append leader or recovery rejection now carries an explicit retryable
 routing or availability code and the nonacceptance outcome. For a post-append
 leader fence, only the ordinary idempotent request with a verifiably newer
@@ -540,6 +554,14 @@ python test/e2e-cluster/consumer_empty_isr_process.py --docker-context desktop-l
 python test/e2e-cluster/consumer_empty_isr_process.py --docker-context desktop-linux --steady-label after --soak-seconds 360 --broker-binary <current-linux-broker> --artifacts <after>
 go test ./pkg/controller ./pkg/disk ./pkg/topic -run 'TestConsumerHistory|TestCleanupCheckpoint|TestPeriodicSync|TestFlushCommittedData|TestPartition_FlushOnAck|TestRetryablePublishHandoff' -count=1
 ```
+
+The short steady mode holds the routing topology fixed. Both binaries use
+the same topic and group name, and the ordinary publisher connects directly
+to a fully in-sync partition led by the Raft leader. A clean election
+establishes that path if needed, and the driver checks that the same leader
+still owns the partition at the end. Automatic preferred leader movement
+is disabled for this stationary control only. Sustained mode continues to
+exercise both automatic movement and explicit clean elections.
 
 The optional `--profile` mode expects a separate diagnostic binary exposing
 Go pprof only on loopback. It is built with a Go overlay containing a test-only
