@@ -15,6 +15,39 @@ import (
 	"golang.org/x/exp/mmap"
 )
 
+// periodicIndexSync covers only the active index. Its lifetime is the periodic
+// worker's; reopening, rewriting, or appending index entries invalidates it.
+type periodicIndexSync struct {
+	file            *os.File
+	revision, bytes uint64
+}
+
+// syncCurrentIndexLocked requires both mu and ioMu. Buffered writes and
+// terminal write failures preclude reuse even when the byte position matches.
+func (d *DiskHandler) syncCurrentIndexLocked(proof *periodicIndexSync, syncFile func(*os.File) error) error {
+	if d.indexFile == nil {
+		*proof = periodicIndexSync{}
+		return nil
+	}
+	current := periodicIndexSync{
+		file:     d.indexFile,
+		revision: d.contentRevision,
+		bytes:    d.indexBytesWritten,
+	}
+	clean := d.indexWriter == nil || d.indexWriter.Buffered() == 0
+	if clean && *proof == current && d.writeAvailabilityError() == nil {
+		return nil
+	}
+	*proof = periodicIndexSync{}
+	if err := syncFile(d.indexFile); err != nil {
+		return err
+	}
+	if clean && d.writeAvailabilityError() == nil {
+		*proof = current
+	}
+	return nil
+}
+
 func (d *DiskHandler) openIndexFiles() error {
 	if d.indexFile != nil {
 		if err := d.indexFile.Close(); err != nil {
@@ -237,28 +270,6 @@ func (d *DiskHandler) refreshIndexMapper(path string) error {
 		return err
 	}
 	d.indexMapper = mapper
-	return nil
-}
-
-// syncCurrentIndexLocked requires mu and ioMu. The data log's proof never
-// covers the index. Reuse only the precise index file, content generation and
-// byte count that already crossed an independent index sync boundary.
-func (d *DiskHandler) syncCurrentIndexLocked() error {
-	if d.indexFile == nil {
-		return nil
-	}
-	proof := d.syncedIndex
-	clean := d.indexWriter == nil || d.indexWriter.Buffered() == 0
-	if clean && proof.file == d.indexFile && proof.revision == d.contentRevision &&
-		proof.end == d.indexBytesWritten && d.writeAvailabilityError() == nil {
-		return nil
-	}
-	if err := d.syncIndexFile(d.indexFile); err != nil {
-		return err
-	}
-	if clean && d.writeAvailabilityError() == nil {
-		d.syncedIndex = committedDataSync{file: d.indexFile, revision: d.contentRevision, end: d.indexBytesWritten}
-	}
 	return nil
 }
 
