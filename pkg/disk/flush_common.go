@@ -140,11 +140,13 @@ func (d *DiskHandler) syncLoop() {
 	ticker := time.NewTicker(time.Duration(d.syncIntervalMS) * time.Millisecond)
 	defer ticker.Stop()
 
+	var syncedIndex periodicIndexSync
 	for {
 		select {
 		case <-ticker.C:
 			d.mu.Lock()
 			if d.bootstrapPending.Load() {
+				syncedIndex = periodicIndexSync{}
 				d.mu.Unlock()
 				continue
 			}
@@ -161,12 +163,10 @@ func (d *DiskHandler) syncLoop() {
 				}
 			}
 
-			if d.indexFile != nil {
-				if err := d.indexFile.Sync(); err != nil {
-					util.Error("failed to sync index file: %v", err)
-					_ = d.markWriteUnavailable(fmt.Errorf("periodic index sync: %w", err))
-					syncSuccess = false
-				}
+			if err := d.syncCurrentIndexLocked(&syncedIndex, (*os.File).Sync); err != nil {
+				util.Error("failed to sync index file: %v", err)
+				_ = d.markWriteUnavailable(fmt.Errorf("periodic index sync: %w", err))
+				syncSuccess = false
 			}
 
 			currentOffset := atomic.LoadUint64(&d.AbsoluteOffset)
