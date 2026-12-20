@@ -368,3 +368,29 @@ func TestRetryableCommitTransportErrorClassification(t *testing.T) {
 	assert.True(t, isRetryableCommitTransportError(syscall.ECONNRESET))
 	assert.True(t, isRetryableCommitTransportError(fmt.Errorf("wrapped: %w", io.EOF)))
 }
+
+func TestBatchCommitRetriesDuringCoordinatorRecoveryWithSameIdentity(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	firstCommands, retryCommands := make(chan string, 1), make(chan string, 1)
+	firstConn, firstDone := newCommitPipe(t, firstCommands, "ERROR: consumer_metadata_recovering")
+	retryDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			retryDone <- err
+			return
+		}
+		retryDone <- serveCommitRequest(conn, retryCommands, "OK")
+	}()
+	c := newCommitTestConsumer(t, context.Background())
+	c.mu.Lock()
+	c.coordinatorAddr = listener.Addr().String()
+	c.mu.Unlock()
+	c.commitConn = firstConn
+	require.True(t, c.sendBatchCommit(map[int]uint64{0: 42}, commitTestAssignmentGeneration))
+	require.NoError(t, <-firstDone)
+	require.NoError(t, <-retryDone)
+	require.Equal(t, <-firstCommands, <-retryCommands)
+}

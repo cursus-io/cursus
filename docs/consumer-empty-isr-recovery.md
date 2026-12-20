@@ -302,3 +302,69 @@ A second controlled pair used identical cloned volumes and limits, with the pref
 | TCP heartbeat maximum | 5.65 ms | 5.16 ms | 3.69 ms |
 
 The final active CPU rate was 11% lower, peak aggregate RSS 5.6% lower and aggregate heap 5.2% lower in the controlled pair. With the exact final executable and otherwise identical stable-leader settings, enabling compaction observed 47% higher average active CPU use, 15.5% higher peak RSS, 5.6% higher peak Go heap and 0.89 ms higher heartbeat p95 than disabling it. The identical idle scan volume in the two enabled builds shows the cost of the first in-flight certificate still remains. The measurements are single-run observations, and no records were removed in any of the three windows. The two default-rebalancer errors and the earlier varying disk-backed trials mean that a production-like steady-state availability and throughput soak across preferred-leader changes remains a release gate. The measurement configuration change applies only to these synthetic comparisons.
+
+### Incremental compaction and coordinator handoff
+
+Kafka 4.2's [cleaner](https://github.com/apache/kafka/blob/4.2.0/storage/src/main/java/org/apache/kafka/storage/internals/log/Cleaner.java) builds the deduplication map from the dirty offset and bounds it by available slots. Its [broker configuration](https://kafka.apache.org/42/configuration/broker-configs/) specifies the dedupe buffer and cleaner I/O limits. Cursus adopts bounded incremental scanning. Its offset snapshots, registration epochs, transaction controls, original-history sidecars and cross-partition replay certificate require additional validation before metadata can be removed.
+
+The committed metadata pager limits physical records and decoded bytes per page. It crosses compacted logical holes directly, so a surviving record after a large hole is decoded once instead of being reread in each logical-offset window. The committed HWM and transaction visibility cut remain fixed. The compaction worker retains an estimated 8 MiB maximum of process-local raw-prefix summaries. Each summary is tied to the partition content generation, retained start, validated end and legacy checkpoint cut. A fresh committed replay must reproduce the ordinary raw digest, and the transaction suffix is always independently read through the current cut. The cache may be discarded at any time. A clean no-removal range also survives an append to a different local partition when all source identities, transaction visibility and authority remain identical. The appended partition is invalidated, and any destructive or authority change invalidates the full clean-range inventory. Remote sources and destructive source changes cannot reuse a local prefix, and a failed suffix scan discards its partially updated summary. Strict full and filtered state/provenance equality, the transaction retirement proof, and the checked installation fence still apply.
+
+For ordered complete offset snapshots, the strict compaction replay checks each adjacent revision, nondecreasing partition offsets and preserved keys while retaining only the first and latest snapshot in each group/topic/registration-epoch chain. Initial-offset registrations, legacy/checkpoint baselines, conflicting revisions, timestamp reversal, dropped keys and out-of-order revisions use the original sorted replay. This reduces the candidate memory overhead during certification without changing the ordinary recovery path.
+
+Kafka's [CoordinatorRuntime](https://github.com/apache/kafka/blob/4.2.0/coordinator-common/src/main/java/org/apache/kafka/coordinator/common/runtime/CoordinatorRuntime.java) and [GroupCoordinatorService](https://github.com/apache/kafka/blob/4.2.0/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorService.java) defer coordinator operations until ownership and loading permit them; ownership loss and loading have explicit protocol errors. [KIP-848](https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol) similarly distinguishes coordinator unavailability and loading. Cursus retains its own routed append and replicated consumer metadata admission. An internal partition-leader fence or stale coordinator origin is surfaced as coordinator availability, so an identity-fenced offset commit can retry the same value. SDK batch retries retain the assignment generation, member and offset vector; stale membership remains fenced. An ambiguous JOIN is distinct from an explicit pre-admission rejection.
+
+Regression checks compare warm suffix certification with a cold proof (including removal fingerprints), invalidate on content-generation changes and raw/committed disagreement, reread transactional intents and controls, and compare compact offset chains with the original sorted validation. The process handoff test elects only existing ISR members while issuing acknowledged commits, checks that membership is retained, the HWM advances, all three replicas rejoin ISR, and the incident-scale committed and transactional offsets remain readable.
+
+#### Further performance and clean-handoff verification
+
+The previous PR head (554a088f3a5ceed367b54b0a8dcbfa3926097dd0) is the baseline for this follow-up. The exact-scale trials use three separate Linux broker processes in disposable Docker volumes cloned from the same recovered synthetic cut, one vCPU and 1 GiB memory per broker, 64 KiB segments, 1 s segment roll and 1 s compaction checks, and identical topic/group names. No production storage or cluster is involved.
+
+With a 10,001-record transaction-free fixture, the controlled certification comparison (the same new page decoder and selector, toggling sorted versus compact offset chains and the raw cache) produced the following:
+
+| Mode | Elapsed | Cumulative allocations | Fresh committed records | Fresh raw records |
+| --- | ---: | ---: | ---: | ---: |
+| Sorted cold | 254.7 ms | 105.40 MB | 10,001 | 10,001 |
+| Compact cold | 251.0 ms | 94.83 MB | 10,001 | 10,001 |
+| Compact warm | 131.8 ms | 50.37 MB | 10,001 | 0 |
+
+The warm check preserves the independent raw digest by validating it against the fresh committed replay, with roughly 52% fewer allocation bytes than the sorted cold control. The allocation counter measures cumulative heap allocation. The process trials below measure sampled peak resident memory. A one-record append reads one new raw record and produces the same removal fingerprints as a cold run. In the sparse-page regression with a 100,000-offset committed cut, two surviving committed records and an uncommitted tail record, the old logical-window algorithm decoded 1,565 frames in 782 pages. The physical-record pager decoded three frames in one page and returned only the two committed records. The unrelated-append controller regression also observes zero certificate payload bytes when reusing an unchanged clean partition. Mixed physical sources may require an additional partial committed pass before sorted fallback, now included in the certificate work accounting.
+
+Actual clean handoff reproduced the previous binary's failure at offset 1 in the first round. The broker logged a fenced __consumer_offsets partition 2 append, and the client received coordinator_error. An updated executable using the same client harness acknowledged 24 consecutive commits across three clean leader elections to existing ISR members in 11.97 s. It observed retryable coordinator failures during movement, preserved the same member/generation, advanced the metadata HWM, checked ISR 3/3, and kept both incident groups and their transactional offsets readable. The automatically rebalanced steady trial also completed 50 publishes and 50 commits at 6.89 and 15.64 requests/s, with TCP heartbeat p95 3.81 ms (max 4.84 ms). Earlier baseline default-rebalancer trials failed during handoff.
+
+An exact-scale single trial with 60 s preheat and the automatic rebalancer disabled in both configurations compared identical fixed 50-publish/50-commit workloads. These measurements predate the final unrelated-append clean-cache refinement.
+
+| Metric | Previous head | Incremental certification |
+| --- | ---: | ---: |
+| Idle aggregate CPU cores (5 s) | 0.289 | 0.225 |
+| Workload aggregate CPU cores | 0.407 | 0.409 |
+| Workload CPU seconds | 6.75 | 9.72 |
+| Peak aggregate RSS | 765.5 MB | 783.0 MB |
+| Peak aggregate Go live heap | 1,140.3 MB | 1,086.8 MB |
+| Certificate records read | 96,128 | 140,160 |
+| Certificate decoded payload bytes | 25.82 MB | 37.66 MB |
+| Ordinary publishes/s | 6.56 | 4.83 |
+| Consumer commits/s | 14.12 | 8.25 |
+| TCP heartbeat p95 / max | 6.31 / 41.79 ms | 6.59 / 9.57 ms |
+| Process block I/O write bytes | 11,993,088 | 11,968,512 |
+| Process block I/O read bytes | 0 | 0 |
+
+Process I/O came from the three brokers' Linux /proc/1/io after preheat and through the workload and idle sample. Reads were served from cache in this trial. Physical-device read throughput remains unmeasured. The scan was still paced near its configured limit on all three brokers and did not publish a removal in this measurement window. The fixed workload lasted longer in the incremental trial; it also elected a different Raft/group coordinator owner from the control. The new scanner reduces allocation and idle CPU costs. Sustained throughput and peak-RSS improvement on the exact-scale workload remain unverified. Keep the longer soak and physical-device stress tests as rollout gates.
+
+Reproduce the bounded certification checks with:
+
+```sh
+go test ./pkg/coordinator -run 'TestConsumerHistory(RawCache|CompactOffsetChains|IncrementalCost)' -count=1 -v
+go test ./pkg/controller -run 'TestConsumerHistoryIdle|TestConsumerHistoryControllerPublishesAndRestores|TestCooperativeOffsetAppendFailureClassification' -count=1
+go test ./sdk -run 'TestBatchCommit' -count=1
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o broker ./cmd/broker
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c ./pkg/cluster/replication/fsm -o process.test
+```
+
+The existing isolated fixture runner stages the original offsets cuts and verifies the restart and offline store state. Against copies of its three recovered volumes, run both executable revisions with the same resource and scan limits and execute the Linux client binary in the private test network:
+
+```sh
+CURSUS_PROCESS_STEADY_LABEL=incremental CURSUS_PROCESS_COMPACTION_ENABLED=1 ./process.test -test.run '^TestConsumerEmptyISRProcessSteadyPerformance$' -test.v -test.timeout=4m
+CURSUS_PROCESS_LEADER_HANDOFF=1 RUN_CONSUMER_EMPTY_ISR_INCIDENT_SCALE=1 ./process.test -test.run '^TestConsumerEmptyISRProcessCoordinatorHandoff$' -test.v -test.timeout=4m
+```
+
+The local trial artifacts include the exact run scripts (incremental-perf.ps1, incremental-perf-warm.ps1, incremental-perf-small.ps1), process logs, per-broker logs, kernel I/O deltas and the incremental-work.log certification measurements. They use disposable clones of the fixture volumes.

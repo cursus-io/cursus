@@ -80,3 +80,22 @@ func TestSuccessfulResponseAcceptsWireTextAndStructuredPublishResults(t *testing
 		}
 	}
 }
+
+func TestCoordinatorHandoffRetryPreservesConsumerIdentity(t *testing.T) {
+	for _, command := range []string{
+		"COMMIT_OFFSET topic=orders group=workers partition=0 offset=7 generation=1 member=m",
+		"SYNC_GROUP topic=orders group=workers generation=1 member=m",
+	} {
+		for _, code := range []string{"consumer_metadata_recovering", "coordinator_not_available"} {
+			if !shouldRetryBrokerError(command, &wire.BrokerError{Code: code, Retryable: true}) {
+				t.Fatalf("coordinator handoff must retry %s: %s", command, code)
+			}
+		}
+		if shouldRetryBrokerError(command, &wire.BrokerError{Code: "GEN_MISMATCH", Retryable: false}) {
+			t.Fatalf("stale membership must remain fenced: %s", command)
+		}
+		if isIdempotent(command) {
+			t.Fatalf("ambiguous transport failures remain distinct: %s", command)
+		}
+	}
+}

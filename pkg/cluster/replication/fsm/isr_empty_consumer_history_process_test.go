@@ -509,3 +509,125 @@ func processSteadyHeartbeat(address string, source *BrokerInfo) error {
 	}
 	return nil
 }
+
+// The handoff uses ordinary, topology-fenced leader elections to ISR members.
+// No process is promoted with incomplete data and no membership is replaced.
+func TestConsumerEmptyISRProcessCoordinatorHandoff(t *testing.T) {
+	if os.Getenv("CURSUS_PROCESS_LEADER_HANDOFF") != "1" {
+		t.Skip("requires an isolated three-broker process cluster")
+	}
+	addrs := []string{"broker-1:9000", "broker-2:9000", "broker-3:9000"}
+	client := e2e.NewBrokerClient(addrs)
+	defer client.Close()
+	control := e2e.NewBrokerClient(addrs)
+	defer control.Close()
+	const eventTopic = "orders"
+	group := ""
+	for i := 0; ; i++ {
+		group = fmt.Sprintf("process-coordinator-handoff-%d", i)
+		p, err := consumerRoutePartition(group, 4)
+		require.NoError(t, err)
+		if p == 2 {
+			break
+		}
+	}
+	type owner struct {
+		Key    string   `json:"key"`
+		Leader string   `json:"leader"`
+		Epoch  int      `json:"leader_epoch"`
+		ISR    []string `json:"isr"`
+		HWM    uint64   `json:"committed_hwm"`
+	}
+	readOwner := func() (owner, error) {
+		response, err := control.SendCommand("admin", "CLUSTER_STATUS", 5*time.Second)
+		if err != nil {
+			return owner{}, err
+		}
+		var status struct {
+			Partitions []owner `json:"partitions"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(response, "OK cluster=")), &status); err != nil {
+			return owner{}, err
+		}
+		for _, p := range status.Partitions {
+			if p.Key == "__consumer_offsets-2" {
+				return p, nil
+			}
+		}
+		return owner{}, fmt.Errorf("consumer offsets partition missing")
+	}
+	var before owner
+	require.Eventually(t, func() bool {
+		p, err := readOwner()
+		before = p
+		return err == nil && len(p.ISR) == 3
+	}, time.Minute, 250*time.Millisecond)
+	generation, member, err := client.JoinGroup(eventTopic, group)
+	require.NoError(t, err)
+	_, err = client.SyncGroup(eventTopic, group, generation, member)
+	require.NoError(t, err)
+	const rounds, commitsPerRound = 3, 8
+	for i := 1; i <= rounds*commitsPerRound; i++ {
+		require.NoError(t, client.PublishIdempotentToPartition(eventTopic, "process-handoff-producer", 0, uint64(i), 1, "synthetic", "all", true))
+	}
+	offset := uint64(0)
+	for round := 0; round < rounds; round++ {
+		current, err := readOwner()
+		require.NoError(t, err)
+		require.Len(t, current.ISR, 3)
+		target := ""
+		for _, replica := range current.ISR {
+			if replica != current.Leader {
+				target = replica
+				break
+			}
+		}
+		require.NotEmpty(t, target)
+		started := time.Now()
+		election := make(chan error, 1)
+		go func() {
+			command := fmt.Sprintf("ELECT_LEADER topic=__consumer_offsets partition=2 broker=%s", target)
+			response, err := control.SendCommand("admin", command, 5*time.Second)
+			if err == nil && !strings.HasPrefix(response, "OK") {
+				err = fmt.Errorf("clean election rejected: %s", response)
+			}
+			election <- err
+		}()
+		for i := 0; i < commitsPerRound; i++ {
+			offset++
+			err := client.CommitOffset(eventTopic, 0, group, offset)
+			if err != nil {
+				t.Errorf("offset %d during round %d: %+v", offset, round, err)
+				break
+			}
+		}
+		require.NoError(t, <-election)
+		if t.Failed() {
+			t.FailNow()
+		}
+		require.Eventually(t, func() bool {
+			p, err := readOwner()
+			return err == nil && p.Leader == target && p.Epoch > current.Epoch && p.HWM >= current.HWM && len(p.ISR) == 3
+		}, 30*time.Second, 100*time.Millisecond)
+		_, err = client.SyncGroup(eventTopic, group, generation, member)
+		require.NoError(t, err)
+		got, err := client.FetchCommittedOffset(eventTopic, 0, group)
+		require.NoError(t, err)
+		require.Equal(t, offset, got)
+		t.Logf("PROCESS_HANDOFF round=%d from=%s to=%s acknowledged_offset=%d elapsed=%s", round+1, current.Leader, target, got, time.Since(started))
+	}
+	after, err := readOwner()
+	require.NoError(t, err)
+	require.Greater(t, after.HWM, before.HWM)
+	require.Len(t, after.ISR, 3)
+	for _, partition := range []int{2, 3} {
+		for group, expected := range map[string]uint64{
+			fmt.Sprintf("group-%d", partition):         processFixtureEnds()[partition] - 1,
+			fmt.Sprintf("transactional-%d", partition): 42,
+		} {
+			got, err := client.FetchCommittedOffset(eventTopic, 0, group)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		}
+	}
+}

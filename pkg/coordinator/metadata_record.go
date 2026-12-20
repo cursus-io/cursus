@@ -799,18 +799,22 @@ func (c *Coordinator) recoverConsumerMetadataWithOptions(reader OffsetLogReader,
 // recoverConsumerMetadataWithPolicy preserves ordinary replay semantics without
 // treating a live overlay as a certified legacy recovery seed.
 func (c *Coordinator) recoverConsumerMetadataWithPolicy(reader OffsetLogReader, strict, preserveSessionClocks bool) (ConsumerMetadataRecoveryStatus, error) {
-	return c.recoverConsumerMetadataWithValidation(reader, strict, preserveSessionClocks, false)
+	return c.recoverConsumerMetadataWithValidation(reader, strict, preserveSessionClocks, false, nil)
 }
 
 // recoverConsumerMetadataWithValidation materializes committed candidates before
 // publication. Legacy overlay validation is used only on detached strict replay.
-func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogReader, strict, preserveSessionClocks, validateLegacyOverlay bool) (ConsumerMetadataRecoveryStatus, error) {
+func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogReader, strict, preserveSessionClocks, validateLegacyOverlay bool, history *historyPlanReader) (ConsumerMetadataRecoveryStatus, error) {
 	const batchSize = 1024
 	status := ConsumerMetadataRecoveryStatus{Phase: "consumer_metadata_scan"}
 	c.mu.RLock()
 	importGeneration := c.stateImportGeneration
 	c.mu.RUnlock()
 	candidates := newConsumerMetadataCandidates()
+	var chains historyOffsetChains
+	if history != nil && history.compactOffsets && len(c.checkpointStartOffsets) == 0 && len(c.migrationRecords) == 0 {
+		chains = make(historyOffsetChains)
+	}
 	legacy := make(legacyRecoveryState)
 	legacyRecordCounts := make(map[string]int)
 
@@ -858,7 +862,7 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 					continue
 				}
 
-				record, versioned, decodeErr := decodeConsumerMetadataRecord(message.Payload)
+				record, versioned, decodeErr := history.decode(message)
 				if decodeErr != nil {
 					status.CorruptRecords++
 					if !strict && !c.standalone && !strings.HasPrefix(message.Key, "cursus.consumer.offset-reservations.") {
@@ -879,12 +883,26 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 						}
 						return status, fmt.Errorf("internal metadata key mismatch partition=%d offset=%d", partition, message.Offset)
 					}
+					if chains != nil {
+						if len(record.InitialOffsets) != 0 {
+							return status, errConsumerHistoryOffsetOrder
+						}
+						if record.Type == ConsumerMetadataRecordOffsetSnapshot {
+							if err := chains.observe(record, &status); err != nil {
+								return status, err
+							}
+							continue
+						}
+					}
 					if err := candidates.selectLogRecord(record, &status, partition, message.Offset); err != nil {
 						return status, fmt.Errorf("select internal metadata partition=%d offset=%d: %w", partition, message.Offset, err)
 					}
 					continue
 				}
 
+				if chains != nil {
+					return status, errConsumerHistoryOffsetOrder
+				}
 				groupName, topicName, offsets, parseErr := parseOffsetLogPayload(message.Payload)
 				if parseErr != nil {
 					status.CorruptRecords++
@@ -934,6 +952,7 @@ func (c *Coordinator) recoverConsumerMetadataWithValidation(reader OffsetLogRead
 		legacy = make(legacyRecoveryState)
 		legacyRecordCounts = make(map[string]int)
 	}
+	chains.materialize(&candidates)
 	for _, raw := range c.migrationRecords {
 		record := canonicalConsumerMetadataRecord(raw)
 		if err := validateConsumerMetadataRecord(record); err != nil {

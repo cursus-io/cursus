@@ -678,9 +678,22 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 			}
 			var brokerErr *BrokerError
 			if errors.As(err, &brokerErr) {
-				if c.handleNotCoordinatorResponse(conn, "BATCH_COMMIT", brokerErr) {
+				redirected := c.handleNotCoordinatorResponse(conn, "BATCH_COMMIT", brokerErr)
+				if redirected || retryableCoordinatorCommit(brokerErr) {
 					c.discardCommitConnLocked(conn)
-					LogWarn("Batch commit coordinator moved: %v", brokerErr)
+					if attempt == 0 && c.assignmentCanCommit(assignmentGeneration, allowClosing) {
+						if redirected {
+							continue
+						}
+						timer := time.NewTimer(100 * time.Millisecond)
+						select {
+						case <-requestCtx.Done():
+							timer.Stop()
+							return false
+						case <-timer.C:
+							continue
+						}
+					}
 					return false
 				}
 				switch strings.ToUpper(brokerErr.Code) {
@@ -764,6 +777,12 @@ func (c *Consumer) exchangeBatchCommit(ctx context.Context, conn net.Conn, reque
 		return nil, fmt.Errorf("read BATCH_COMMIT response: %w", err)
 	}
 	return resp, nil
+}
+
+// A retry sends the identical generation/member and offset vector. A later
+// registration, ownership fence or invalid request still requires handoff.
+func retryableCoordinatorCommit(err *BrokerError) bool {
+	return err != nil && err.Retryable && (err.Code == "consumer_metadata_recovering" || err.Code == "coordinator_not_available")
 }
 
 func isRetryableCommitTransportError(err error) bool {

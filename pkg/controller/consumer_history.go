@@ -22,6 +22,7 @@ type consumerHistoryCursor struct {
 	first     uint64
 	valid     bool
 	idle      consumerHistoryIdleCache
+	raw       coordinator.ConsumerHistoryRawCache
 }
 
 func (c *consumerHistoryCursor) advance(partition int, first uint64) {
@@ -151,20 +152,24 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	}
 	first, end := selected.Range()
 	cursor.advance(target, first)
-	prepare := work.Prepare
+	var raw *coordinator.ConsumerHistoryRawCache
+	if len(plan.missing) == 0 {
+		raw = &cursor.raw
+	} else {
+		cursor.raw = coordinator.ConsumerHistoryRawCache{}
+	}
 	if len(segments) > 1 {
 		_, end = segments[len(segments)-1].Range()
-		prepare = work.PrepareSweep
 	}
 	counted := &consumerHistoryCountingReader{ConsumerMetadataIndexReader: newConsumerHistoryPagedSource(ctx, ch, plan)}
-	certificate, err = prepare(counted, target, first, end)
+	certificate, err = work.PrepareCached(counted, target, first, end, len(segments) > 1, raw)
 	if err == nil && len(segments) > 1 {
 		var safe bool
 		sweep, safe = certificate.Sweep()
 		if !safe {
 			segments = segments[:1]
 			_, end = selected.Range()
-			certificate, err = work.Prepare(counted, target, first, end)
+			certificate, err = work.PrepareCached(counted, target, first, end, false, raw)
 		}
 	}
 	metrics.ConsumerHistoryPhaseSeconds.WithLabelValues("certify").Observe(time.Since(phaseStart).Seconds())

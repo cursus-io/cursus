@@ -202,6 +202,13 @@ func TestConsumerHistoryIdleCacheBindsAllSourcesAndRanges(t *testing.T) {
 	require.False(t, cache.contains(1, 0, 30))
 	cache.resetFor(makeSnapshot())
 	require.True(t, cache.contains(0, 0, 30))
+	appended := makeSnapshot()
+	appended.metadata[1].CommittedHWM++
+	appended.sources[1].end++
+	cache.remember(1, 0, 10)
+	cache.resetFor(appended)
+	require.True(t, cache.contains(0, 0, 30), "unrelated append does not supersede a target record")
+	require.False(t, cache.contains(1, 0, 10), "the appended source needs a new proof")
 	for name, change := range map[string]func(*consumerHistoryIdleSnapshot){
 		"other partition HWM":    func(s *consumerHistoryIdleSnapshot) { s.metadata[1].CommittedHWM++ },
 		"other prefix rewrite":   func(s *consumerHistoryIdleSnapshot) { s.sources[1].identity = "replaced" },
@@ -275,4 +282,31 @@ func TestConsumerHistoryIdleMeasurement(t *testing.T) {
 	peak := max(<-peakResult, finish.HeapAlloc)
 	stop = nil
 	t.Logf("idle_measurement passes=5 source_payload_bytes=%.0f allocation_bytes=%d start_heap_bytes=%d peak_heap_bytes=%d end_heap_bytes=%d elapsed=%s", idleHistoryReadBytes(t)-before, finish.TotalAlloc-start.TotalAlloc, start.HeapAlloc, peak, finish.HeapAlloc, elapsed)
+}
+
+// A new record in an unrelated source must not trigger a complete certification
+// of a previously clean partition. A target append still requires certification
+// and the existing test exercises actual reclamation and restart replay.
+func TestConsumerHistoryIdleCacheSkipsUnrelatedAppend(t *testing.T) {
+	h, state, _ := idleConsumerHistoryFixture(t, 64)
+	ctx := context.Background()
+	cursor := consumerHistoryCursor{}
+	result, err := h.compactConsumerHistory(ctx, &cursor)
+	require.NoError(t, err)
+	require.Equal(t, "no_superseded_records", result.SkippedReason)
+	p, err := h.TopicManager.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(1)
+	require.NoError(t, err)
+	record := coordinator.ConsumerMetadataRecord{Version: 1, Type: coordinator.ConsumerMetadataRecordRegistration,
+		Group: "unrelated-append", Topic: "orders", Epoch: 1, PartitionCount: 1}
+	require.NoError(t, p.ReplicaAppend([]types.Message{consumerMetadataMessage(t, record, 0)}))
+	p.FlushDisk()
+	require.NoError(t, p.ApplyReplicaHWM(1))
+	metadata := state.GetPartitionMetadata(config.ConsumerOffsetsTopicName + "-1")
+	metadata.CommittedHWM = 1
+	applyProjectionMetadata(t, state, 1, metadata)
+	before := idleHistoryReadBytes(t)
+	result, err = h.compactConsumerHistory(ctx, &cursor)
+	require.NoError(t, err)
+	require.Equal(t, "unchanged_history", result.SkippedReason)
+	require.Equal(t, before, idleHistoryReadBytes(t))
 }

@@ -206,7 +206,12 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 					bc.rotateAddrs()
 					lastErr = err
 					util.Debug("Retryable broker error on idempotent command, retrying (%d/%d): %v", i, maxRetries, err)
-					time.Sleep(100 * time.Millisecond)
+					delay := 100 * time.Millisecond
+					switch command {
+					case wire.CommandJoinGroup, wire.CommandSyncGroup, wire.CommandCommitOffset:
+						delay = min(delay<<i, 2*time.Second)
+					}
+					time.Sleep(delay)
 					continue
 				}
 				return "", err
@@ -238,7 +243,16 @@ func shouldRetryBrokerError(cmdPayload string, brokerErr *wire.BrokerError) bool
 	}
 
 	command, _, err := wire.ParseCommandText(cmdPayload)
-	if err != nil || command != wire.CommandJoinGroup {
+	if err != nil {
+		return false
+	}
+	switch command {
+	case wire.CommandCommitOffset, wire.CommandSyncGroup:
+		// Membership/generation fences and monotonic offset commits make
+		// repeating this exact request safe after a coordinator rejection.
+		return brokerErr.Code == "consumer_metadata_recovering" || brokerErr.Code == "coordinator_not_available"
+	case wire.CommandJoinGroup:
+	default:
 		return false
 	}
 	// JOIN_GROUP appends a random suffix before persisting the member, so an

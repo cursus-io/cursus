@@ -17,9 +17,9 @@ type consumerHistoryIdleSource struct {
 	visibility topic.ConsumerHistoryVisibility
 }
 
-// A no-removal result depends on all metadata sources, not only the target
-// partition. Only local sources have cheap complete visibility provenance.
-// This process-local snapshot is never a deletion certificate.
+// A no-removal result depends on the complete source and authority vector.
+// Only local sources have cheap complete visibility provenance. This
+// process-local snapshot is never a deletion certificate.
 type consumerHistoryIdleSnapshot struct {
 	authority          coordinator.ConsumerHistoryAuthority
 	metadata           []fsm.PartitionMetadata
@@ -72,19 +72,56 @@ func (ch *CommandHandler) captureConsumerHistoryIdle(ctx context.Context, plan *
 
 type consumerHistoryCleanRange struct{ first, end uint64 }
 
-// Adjacent certified no-op segments coalesce, so an idle partition retains
-// only one small range after a complete sweep. The map is discarded whenever
-// any certification input changes.
+// Adjacent certified no-op segments coalesce. An append in a different
+// partition cannot supersede a physical key, producer witness or transaction
+// record in a clean target range. Destructive changes, visibility changes
+// and topology/authority changes still discard all clean ranges.
 type consumerHistoryIdleCache struct {
 	snapshot *consumerHistoryIdleSnapshot
 	clean    map[int][]consumerHistoryCleanRange
 }
 
 func (c *consumerHistoryIdleCache) resetFor(snapshot *consumerHistoryIdleSnapshot) {
-	if !c.snapshot.matches(snapshot) {
-		c.snapshot = snapshot
+	if c.snapshot.matches(snapshot) {
+		return
+	}
+	if c.snapshot.appendOnly(snapshot) {
+		for partition := range c.clean {
+			if c.snapshot.sources[partition].end != snapshot.sources[partition].end {
+				delete(c.clean, partition)
+			}
+		}
+	} else {
 		c.clean = nil
 	}
+	c.snapshot = snapshot
+}
+
+// This relation only postpones a maintenance scan. A new record on another
+// partition can make a group span additional sources, restricting an ordered
+// sweep; it cannot create a superseded record in the unchanged target.
+// Transaction visibility must be identical even when the changed source is
+// unrelated. The strict matches check remains mandatory to remember new work.
+func (s *consumerHistoryIdleSnapshot) appendOnly(other *consumerHistoryIdleSnapshot) bool {
+	if s == nil || other == nil || s.authority != other.authority ||
+		s.transactionHistory != other.transactionHistory || len(s.metadata) != len(other.metadata) ||
+		len(s.sources) != len(s.metadata) || len(other.sources) != len(other.metadata) {
+		return false
+	}
+	for p, original := range s.sources {
+		next := other.sources[p]
+		beforeMeta, afterMeta := s.metadata[p], other.metadata[p]
+		if beforeMeta.CommittedHWM != original.end || afterMeta.CommittedHWM != next.end ||
+			next.end < original.end || original.identity != next.identity ||
+			original.first != next.first || original.visibility != next.visibility {
+			return false
+		}
+		beforeMeta.CommittedHWM = afterMeta.CommittedHWM
+		if !reflect.DeepEqual(beforeMeta, afterMeta) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *consumerHistoryIdleCache) contains(partition int, first, end uint64) bool {

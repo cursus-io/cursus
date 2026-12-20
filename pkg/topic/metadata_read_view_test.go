@@ -154,3 +154,60 @@ func TestCommittedMetadataPageBoundsInvisibleTransactionRun(t *testing.T) {
 	require.Equal(t, 258, totalScanned)
 	require.Equal(t, uint64(258), cursor)
 }
+
+type sparseMetadataPageStorage struct {
+	visibilityBenchmarkStorage
+	end uint64
+}
+
+func (s *sparseMetadataPageStorage) GetLatestOffset() uint64   { return s.end }
+func (s *sparseMetadataPageStorage) GetAbsoluteOffset() uint64 { return s.end }
+func (s *sparseMetadataPageStorage) GetFlushedOffset() uint64  { return s.end }
+func (s *sparseMetadataPageStorage) ReadMessages(offset uint64, max int) ([]types.Message, error) {
+	var result []types.Message
+	for _, message := range s.messages {
+		if message.Offset >= offset && len(result) < max {
+			result = append(result, message)
+		}
+	}
+	return result, nil
+}
+
+func TestCommittedMetadataPageScansRetainedRecordsAcrossLargeHoles(t *testing.T) {
+	const end = 100000
+	storage := &sparseMetadataPageStorage{visibilityBenchmarkStorage: visibilityBenchmarkStorage{messages: []types.Message{
+		{Offset: 0, Payload: "registration"},
+		{Offset: 99999, Payload: "latest"},
+		{Offset: 100000, Payload: "uncommitted"},
+	}}, end: end + 1}
+	p := NewPartition(0, "orders", storage, nil, config.DefaultConfig())
+	t.Cleanup(p.Close)
+	p.SetHWM(end)
+	require.NoError(t, p.WithReadView(func(v *PartitionReadView) error {
+		messages, next, scanned, _, _, err := v.ReadCommittedMetadataPageThrough(0, end, 128, 128, 1<<20)
+		require.NoError(t, err)
+		require.Equal(t, uint64(end), next)
+		require.LessOrEqual(t, scanned, 3)
+		require.Len(t, messages, 2)
+		require.Equal(t, uint64(99999), messages[1].Offset)
+
+		// Exercise the former logical-window paging algorithm on exactly the
+		// same storage and committed visibility boundary.
+		var legacyPages, legacyScanned int
+		for cursor := uint64(0); cursor < end; {
+			window := min(cursor+128, uint64(end))
+			_, _, count, _, advanced, err := v.readCommittedMetadataWindow(cursor, window, end, 128, 1<<20, 0)
+			require.NoError(t, err)
+			if advanced == cursor {
+				advanced = window
+			}
+			legacyScanned += count
+			legacyPages++
+			cursor = advanced
+		}
+		require.Greater(t, legacyScanned, 500)
+		t.Logf("sparse cut=%d former_pages=%d former_decoded=%d incremental_pages=1 incremental_decoded=%d",
+			end, legacyPages, legacyScanned, scanned)
+		return nil
+	}))
+}
