@@ -925,7 +925,7 @@ func (ch *CommandHandler) preparePartitionLeaderSnapshotContext(ctx context.Cont
 		return fail(fmt.Errorf("partition committed HWM is not initialized; clean bootstrap required"))
 	}
 	if len(metadata.RecoveryReplicas) > 0 {
-		return fail(fmt.Errorf("%w: replica recovery pending brokers=%s", errPartitionPreparationPending, strings.Join(metadata.RecoveryReplicas, ",")))
+		return fail(fmt.Errorf("%w: replica_recovery_pending brokers=%s", errPartitionPreparationPending, strings.Join(metadata.RecoveryReplicas, ",")))
 	}
 	// Only verified stream append outcomes can be resumed; storage failures
 	// and unknown recovery markers still fail the recovery check below.
