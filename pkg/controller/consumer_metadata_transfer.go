@@ -69,10 +69,6 @@ func retryConsumerMetadataRPC(ctx context.Context, call func() error) error {
 	}
 }
 
-func (c *consumerMetadataRecoveryCache) stagePartition(ctx context.Context, requester fsm.BootstrapProcessIdentity, p int, m fsm.PartitionMetadata) error {
-	return c.stageCertifiedPartition(ctx, requester, p, m, nil)
-}
-
 func (c *consumerMetadataRecoveryCache) stageCertifiedPartition(ctx context.Context, requester fsm.BootstrapProcessIdentity, p int, m fsm.PartitionMetadata, certificate *fsm.ConsumerPartitionCertificate) error {
 	if certificate == nil {
 		b, err := c.source(m, c.entries[p])
@@ -81,7 +77,7 @@ func (c *consumerMetadataRecoveryCache) stageCertifiedPartition(ctx context.Cont
 		}
 		return c.stagePartitionFrom(ctx, requester, p, m, b, "")
 	}
-	var last error = ErrConsumerRecoveryPending
+	last := ErrConsumerRecoveryPending
 	for _, proof := range certificate.Partitions[p] {
 		if proof.BrokerID == requester.BrokerID {
 			continue

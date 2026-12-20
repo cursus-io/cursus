@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -17,7 +18,7 @@ import (
 // Local copies participate only for their assigned partitions and only if they
 // match that partition's certificate. All other inputs are immutable detached
 // certified source leases; they never count as the requester's replica vote.
-func (f *BrokerFSM) buildDistributedConsumerReplay(ctx context.Context, brokerID string) (*consumerEmptyISRReplayResult, error) {
+func (f *BrokerFSM) buildDistributedConsumerReplay(ctx context.Context, brokerID string) (result *consumerEmptyISRReplayResult, resultErr error) {
 	f.mu.RLock()
 	authority, metadata, err := f.consumerEmptyISRAuthorityLocked()
 	certificate := f.consumerPartitionCertificateLocked(authority)
@@ -44,7 +45,7 @@ func (f *BrokerFSM) buildDistributedConsumerReplay(ctx context.Context, brokerID
 		return nil, errConsumerEmptyISRCoverage
 	}
 	reader := &consumerEmptyISRReplayReader{ctx: ctx, partitions: make([]consumerEmptyISRReplayPartition, len(metadata)), started: time.Now()}
-	result := &consumerEmptyISRReplayResult{reader: reader, work: work, history: make([]string, len(metadata)), retained: make(map[int]disk.RetainedPrefix), distributed: true, txn: txn, decision: decision}
+	result = &consumerEmptyISRReplayResult{reader: reader, work: work, history: make([]string, len(metadata)), retained: make(map[int]disk.RetainedPrefix), distributed: true, txn: txn, decision: decision}
 	var remote []int
 	previous := f.consumerEmptyISRCache
 	for p, m := range metadata {
@@ -104,7 +105,11 @@ func (f *BrokerFSM) buildDistributedConsumerReplay(ctx context.Context, brokerID
 		if staged == nil {
 			return nil, errConsumerEmptyISRCoverage
 		}
-		defer staged.Close()
+		defer func() {
+			if err := staged.Close(); err != nil {
+				result, resultErr = nil, errors.Join(resultErr, err)
+			}
+		}()
 		reader.remote = staged
 		for _, p := range remote {
 			identity, err := staged.ConsumerHistoryIdentity(p)

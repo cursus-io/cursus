@@ -12,12 +12,6 @@ type ConsumerDistributedRecoveryCommand struct {
 	Partitions []ISREmptyRecoveryCommand `json:"partitions"`
 }
 
-func (f *BrokerFSM) ConsumerDistributedHasEmptyISR() bool {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.consumerDistributedHasEmptyISRLocked()
-}
-
 func (f *BrokerFSM) consumerDistributedHasEmptyISRLocked() bool {
 	if !f.consumerDistributedRecoveryLocked() {
 		return false
