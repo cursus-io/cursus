@@ -202,15 +202,21 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 					continue
 				}
 				if shouldRetryBrokerError(cmdPayload, brokerErr) {
-					bc.closeInternal()
-					bc.rotateAddrs()
-					lastErr = err
-					util.Debug("Retryable broker error on idempotent command, retrying (%d/%d): %v", i, maxRetries, err)
 					delay := 100 * time.Millisecond
-					switch command {
-					case wire.CommandJoinGroup, wire.CommandSyncGroup, wire.CommandCommitOffset:
+					if isConsumerCoordinatorCommand(command) {
 						delay = min(delay<<i, 2*time.Second)
 					}
+					// A loading response is an explicit rejection on a live
+					// connection. Retrying the same coordinator avoids wasting
+					// the bounded attempts on needless redirect round trips.
+					if isConsumerCoordinatorCommand(command) && brokerErr.Code == "consumer_metadata_recovering" {
+						_ = conn.SetReadDeadline(time.Time{})
+					} else {
+						bc.closeInternal()
+						bc.rotateAddrs()
+					}
+					lastErr = err
+					util.Debug("Retryable broker error, retrying (%d/%d): %v", i, maxRetries, err)
 					time.Sleep(delay)
 					continue
 				}
@@ -232,6 +238,15 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 		return strings.TrimSpace(string(respBuf)), nil
 	}
 	return "", fmt.Errorf("command failed after retries: %w", lastErr)
+}
+
+func isConsumerCoordinatorCommand(command wire.Command) bool {
+	switch command {
+	case wire.CommandJoinGroup, wire.CommandSyncGroup, wire.CommandCommitOffset, wire.CommandFetchOffset, wire.CommandGroupStatus:
+		return true
+	default:
+		return false
+	}
 }
 
 func shouldRetryBrokerError(cmdPayload string, brokerErr *wire.BrokerError) bool {

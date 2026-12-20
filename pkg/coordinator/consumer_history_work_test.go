@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -56,4 +57,27 @@ func TestConsumerHistoryWorkRejectsChangedCompatibility(t *testing.T) {
 	require.NoError(t, c.RegisterGroupFromFSM("events", "unrelated", 1))
 	acquireReplay(t, c)
 	require.ErrorContains(t, c.ValidateConsumerHistoryCompaction(reader, plan), "authority changed")
+}
+
+func TestConsumerHistoryPublicationDefersWithoutClosingAdmission(t *testing.T) {
+	c := newAuthorityTestCoordinator(t)
+	foreground, err := c.admitConsumerOperation()
+	require.NoError(t, err)
+	defer foreground()
+
+	release, err := c.TryBeginConsumerHistoryPublication(context.Background())
+	require.ErrorIs(t, err, ErrConsumerSnapshotBusy)
+	require.Nil(t, release)
+	require.NoError(t, c.ConsumerOperationsReadinessError())
+	another, err := c.admitConsumerOperation()
+	require.NoError(t, err, "maintenance must not block a new consumer")
+	another()
+	foreground()
+
+	release, err = c.TryBeginConsumerHistoryPublication(context.Background())
+	require.NoError(t, err)
+	require.ErrorIs(t, c.ConsumerOperationsReadinessError(), ErrConsumerMetadataRecovering)
+	release()
+	release()
+	require.NoError(t, c.ConsumerOperationsReadinessError())
 }

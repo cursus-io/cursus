@@ -383,9 +383,10 @@ func (r *consumerHistoryCountingReader) ReadRawConsumerMetadataIndex(p int, offs
 }
 
 func (ch *CommandHandler) withConsumerHistoryFence(ctx context.Context, fn func([]fsm.PartitionMetadata) error) error {
-	attempt, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	defer cancel()
-	release, err := ch.Coordinator.BeginConsumerMetadataRecovery(attempt)
+	release, err := ch.Coordinator.TryBeginConsumerHistoryPublication(ctx)
+	if errors.Is(err, coordinator.ErrConsumerSnapshotBusy) {
+		return fsm.ErrConsumerMetadataFencePending
+	}
 	if err != nil {
 		return err
 	}
