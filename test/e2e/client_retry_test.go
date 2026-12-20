@@ -118,3 +118,18 @@ func TestOffsetRetryRequiresCompleteMembershipFence(t *testing.T) {
 		}
 	}
 }
+
+func TestTransactionalOffsetStagingRetriesOnlyPreAdmissionRejection(t *testing.T) {
+	command := "SEND_OFFSETS_TO_TXN transactional_id=tx producerId=p epoch=1 topic=orders group=workers member=m generation=1 offsets=P0:7"
+	for _, code := range []string{"consumer_metadata_recovering", "coordinator_not_available"} {
+		if !shouldRetryBrokerError(command, &wire.BrokerError{Code: code, Retryable: true}) {
+			t.Fatalf("pre-staging rejection must retry: %s", code)
+		}
+		if shouldRetryBrokerError(command, &wire.BrokerError{Code: code, Retryable: true, Fields: map[string]string{"reason": "mutation outcome unknown"}}) {
+			t.Fatalf("post-staging ambiguity must not retry: %s", code)
+		}
+	}
+	if isIdempotent(command) {
+		t.Fatal("an ambiguous offset staging transport failure must not be retried")
+	}
+}
