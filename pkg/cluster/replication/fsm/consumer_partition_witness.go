@@ -62,6 +62,7 @@ func (f *BrokerFSM) BuildConsumerPartitionWitnesses(ctx context.Context, brokerI
 		return nil, nil
 	}
 	authority, metadata, err := f.consumerEmptyISRAuthorityLocked()
+	certificate := f.consumerPartitionCertificateLocked(authority)
 	tm, cd := f.tm, f.cd
 	def := copyTopicDefinition(f.topicState[consumerOffsets])
 	broker := f.brokers[brokerID]
@@ -151,6 +152,19 @@ func (f *BrokerFSM) BuildConsumerPartitionWitnesses(ctx context.Context, brokerI
 			continue // The existing fenced speculative-tail repair runs below.
 		}
 		old := f.consumerPartitionWitnesses[p]
+		if certificate != nil && old != nil && old.pin != nil && !old.revoked &&
+			input.sameCut(old.input) && old.proof.ConsumerHistory.AuthorityDigest == authority &&
+			emptyISRProofIdentity(old.proof) == emptyISRProofIdentity(certificate.Partitions[p][0]) {
+			// Raft already holds this partition certificate. Reissuing the
+			// identical local vote wastes companion reads and contention.
+			// Keep the sealed source witness; each certified transfer and
+			// full replay vote independently checks the actual evidence.
+			// A changed local cut, visibility or contradictory identity still
+			// takes the checked witness-building path.
+			delete(f.consumerPartitionFailures, p)
+			metrics.ConsumerEmptyISRReplayCache.WithLabelValues("partition_certificate_reused").Inc()
+			continue
+		}
 		if old != nil && input.sameCut(old.input) && old.proof.ConsumerHistory.AuthorityDigest == authority {
 			// Recheck durable generation and proof evidence even on a warm scan.
 			digest, generation, err := input.partition.ReplicaConsumerHistoryDigestPaced(ctx, 0, input.end, 8<<20)

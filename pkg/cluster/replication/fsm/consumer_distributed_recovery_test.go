@@ -443,3 +443,81 @@ func TestConsumerRecoveryActivationRejectsChangedRegistration(t *testing.T) {
 	require.ErrorContains(t, state.Apply(&raft.Log{Index: 3, Data: append([]byte("CONSUMER_EMPTY_ISR_ACTIVATE:"), data...)}).(error), "stale or missing")
 	require.False(t, state.ConsumerEmptyISREnabled())
 }
+
+func TestCertifiedConsumerPartitionWitnessStopsRedundantEvidenceReads(t *testing.T) {
+	directory := t.TempDir()
+	fixture := consumerEmptyISRReplicaAt(t, directory, 0, []uint64{0, 0, 45, 155}, 0, consumerEmptyISRHealthy, []bool{true, false, true, false})
+	state := fixture.state
+	for _, id := range []string{"node-4", "node-5", "node-6"} {
+		state.brokers[id] = &BrokerInfo{ID: id, Status: "active", RecoveryProtocol: RecoveryProtocolVersionCurrent, ConsumerRecoveryDefaultMinISR: 2, IncarnationID: id + "-process", IncarnationEpoch: 1}
+	}
+	for _, partition := range []int{1, 3} {
+		meta := state.partitionMetadata[consumerOffsets+"-"+strconv.Itoa(partition)]
+		meta.Replicas, meta.Leader = []string{"node-4", "node-5", "node-6"}, "node-6"
+		if len(meta.ISR) != 0 {
+			meta.ISR = meta.Replicas
+		}
+	}
+	local, err := state.BuildConsumerPartitionWitnesses(t.Context(), "node-1")
+	require.NoError(t, err)
+	require.Len(t, local, 1)
+	require.True(t, state.ConsumerEmptyISRProofStillLocal(local[0]))
+	defer state.consumerPartitionWitnesses[2].pin.Release()
+	var proofs []ISRCatchupProof
+	for p := 0; p < 4; p++ {
+		m := state.partitionMetadata[consumerOffsets+"-"+strconv.Itoa(p)]
+		members := m.Replicas[:2]
+		if len(m.ISR) != 0 {
+			members = []string{m.Leader}
+		}
+		for _, id := range members {
+			b := state.brokers[id]
+			proof := local[0]
+			proof.Partition, proof.BrokerID, proof.IncarnationID, proof.IncarnationEpoch = p, id, b.IncarnationID, b.IncarnationEpoch
+			proof.CommittedHWM, proof.LocalHWM, proof.LocalLEO = m.CommittedHWM, m.CommittedHWM, m.CommittedHWM
+			proof.LeaderEpoch, proof.LifecycleEpoch = m.LeaderEpoch, m.LifecycleEpoch
+			prefix, witness := *proof.RetainedPrefix, *proof.ConsumerHistory
+			prefix.End = m.CommittedHWM
+			if p != 2 {
+				prefix.HistoryDigest = fmt.Sprintf("%064x", p+1)
+				witness.HistoryVectorDigest = prefix.HistoryDigest
+			}
+			proof.RetainedPrefix, proof.ConsumerHistory = &prefix, &witness
+			proofs = append(proofs, proof)
+		}
+	}
+	certificate, ready, err := state.BuildConsumerPartitionCertificate(proofs)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Nil(t, applyDistributedCertificate(t, state, certificate))
+	before := fixture.work()
+	for i := 0; i < 3; i++ {
+		refreshed, err := state.BuildConsumerPartitionWitnesses(t.Context(), "node-1")
+		require.NoError(t, err)
+		require.Empty(t, refreshed, "the certified local witness need not be republished")
+	}
+	require.Equal(t, before.HistoryEvidenceBytes, fixture.work().HistoryEvidenceBytes)
+	require.Equal(t, before.DecodedFrames, fixture.work().DecodedFrames)
+	// The saved source witness still authorizes a transfer, but an actual
+	// checked publication must reject damaged companion evidence.
+	request := BootstrapBeginRequest{RecoveryAuthority: certificate.Authority, Partition: 2, FixedEnd: local[0].CommittedHWM,
+		Source: BootstrapProcessIdentity{BrokerID: local[0].BrokerID, IncarnationID: local[0].IncarnationID, IncarnationEpoch: local[0].IncarnationEpoch}}
+	_, ok := state.consumerPartitionSourceGeneration(request)
+	require.True(t, ok)
+	var files []string
+	require.NoError(t, filepath.WalkDir(directory, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && strings.HasSuffix(path, ".history") {
+			files = append(files, path)
+		}
+		return nil
+	}))
+	require.NotEmpty(t, files)
+	require.NoError(t, os.Remove(files[0]))
+	require.False(t, state.ConsumerEmptyISRProofStillLocal(local[0]))
+	require.False(t, state.ConsumerEmptyISRProofStillLocalFast(local[0]))
+	_, ok = state.consumerPartitionSourceGeneration(request)
+	require.False(t, ok)
+}
