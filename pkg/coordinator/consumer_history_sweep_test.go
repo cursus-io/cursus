@@ -235,3 +235,21 @@ func TestConsumerHistorySweepDeclinesNonCompositionalHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestConsumerHistorySweepSkipsUnchangedRangeWithoutRebasing(t *testing.T) {
+	c, r := newIndexFixture(t, 10)
+	plan, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, 11)
+	require.NoError(t, err)
+	sweep, safe := plan.Sweep()
+	require.True(t, safe)
+	unchanged, err := sweep.Segment(0, 1)
+	require.NoError(t, err)
+	require.Zero(t, unchanged.RemovalCount())
+	require.NoError(t, sweep.SkipUnchanged(unchanged))
+	next, err := sweep.Segment(1, 2)
+	require.NoError(t, err)
+	require.Positive(t, next.RemovalCount())
+	require.Error(t, sweep.SkipUnchanged(next))
+	r.identity = "external-change"
+	require.ErrorContains(t, c.ValidateConsumerHistoryCompaction(r, next), "source changed")
+}

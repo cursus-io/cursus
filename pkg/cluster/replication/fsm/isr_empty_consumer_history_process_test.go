@@ -421,7 +421,7 @@ func TestConsumerEmptyISRProcessSteadyPerformance(t *testing.T) {
 	t.Logf("PROCESS_COST label=%s elapsed=%s total_cpu_seconds=%.3f peak_rss_bytes=%.0f peak_heap_bytes=%.0f source_records=%.0f source_payload_bytes=%.0f removed_records=%.0f",
 		label, time.Since(workStarted), endCost.cpu-idleEnd.cpu, peak.rss, peak.heap, endCost.records-idleEnd.records, endCost.payload-idleEnd.payload, endCost.removed-idleEnd.removed)
 	if os.Getenv("CURSUS_PROCESS_COMPACTION_ENABLED") == "1" {
-		require.Greater(t, endCost.records-idleStart.records, float64(0), "compaction-on trial must observe source record scans")
+		require.True(t, endCost.records > idleStart.records || endCost.removed > idleStart.removed, "compaction-on trial must observe source scans or checked publication")
 	}
 	if os.Getenv("CURSUS_PROCESS_COMPACTION_ENABLED") == "0" {
 		require.Zero(t, endCost.records-idleStart.records, "compaction-off control must not certify history")

@@ -105,7 +105,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 		chosen := -1
 		for i, candidate := range candidates {
 			first, end := candidate.segment.Range()
-			if !candidate.segment.Empty() && cursor.idle.contains(candidate.partition, first, end) {
+			if candidate.segment.Empty() && !candidate.segment.Prunable() || !candidate.segment.Empty() && cursor.idle.contains(candidate.partition, first, end) {
 				continue
 			}
 			if chosen < 0 {
@@ -181,7 +181,7 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	// complete proof with identical inputs before and after all source reads.
 	noWork := certificate.RemovalCount() == 0
 	for _, segment := range segments {
-		noWork = noWork && !segment.Empty()
+		noWork = noWork && !segment.Prunable()
 	}
 	if noWork {
 		if snapshot != nil && snapshot.authority == work.Authority() &&
@@ -199,15 +199,22 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	phaseStart = time.Now()
 	var previousPublication time.Duration
 	for _, segment := range segments {
-		if err = waitConsumerHistoryPublication(ctx, previousPublication); err != nil {
-			break
-		}
 		first, end := segment.Range()
 		if sweep != nil {
 			certificate, err = sweep.Segment(first, end)
 			if err != nil {
 				break
 			}
+			if certificate.RemovalCount() == 0 && !segment.Prunable() {
+				if err = sweep.SkipUnchanged(certificate); err != nil {
+					break
+				}
+				cursor.advance(target, first)
+				continue
+			}
+		}
+		if err = waitConsumerHistoryPublication(ctx, previousPublication); err != nil {
+			break
 		}
 		var part disk.CompactionResult
 		publicationStart := time.Now()
@@ -236,8 +243,8 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 }
 
 // An ordered sweep must not immediately reacquire exclusive admission for each
-// segment. Give requests and ownership recovery at least as much time as the
-// preceding publication used, with a floor above the ordinary retry interval.
+// segment. Give foreground requests and ownership recovery at least twice
+// the preceding publication time, with a floor that also covers short writes.
 // The certificate is still validated after the pause; no lock or lease is held.
 func (ch *CommandHandler) consumerHistoryActivationBlock(state *fsm.BrokerFSM) string {
 	if state == nil {
@@ -256,10 +263,8 @@ func waitConsumerHistoryPublication(ctx context.Context, previous time.Duration)
 	if previous == 0 {
 		return ctx.Err()
 	}
-	if previous < 25*time.Millisecond {
-		previous = 25 * time.Millisecond
-	}
-	timer := time.NewTimer(previous)
+	wait := max(100*time.Millisecond, 2*previous)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -294,7 +299,7 @@ func (ch *CommandHandler) publishConsumerHistorySegment(ctx context.Context, pla
 						return e
 					}
 					var e error
-					if certificate.RemovalCount() != 0 || selected.Empty() {
+					if certificate.RemovalCount() != 0 || selected.Prunable() {
 						selected, e = view.RefreshConsumerHistorySegment(ctx, selected)
 						if e != nil {
 							return e

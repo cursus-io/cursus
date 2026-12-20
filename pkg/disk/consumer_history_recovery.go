@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	historyDigestSuffix       = ".history"
-	historyDigestMagic        = "cursus-consumer-history-digests-v1\n"
-	historyDigestEntrySize    = 8 + sha256.Size
-	historyDigestFileOverhead = len(historyDigestMagic) + sha256.Size
-	maxHistoryDigestEntries   = 1 << 18
+	historyDigestSuffix         = ".history"
+	historyDigestMagic          = "cursus-consumer-history-digests-v1\n"
+	historyDigestEntrySize      = 8 + sha256.Size
+	historyDigestFileOverhead   = len(historyDigestMagic) + sha256.Size
+	maxHistoryDigestEntries     = 1 << 18
+	maxSmallHistoryMergeEntries = 1024
 )
 
 var ErrConsumerHistoryProofUnavailable = errors.New("consumer history proof unavailable")
@@ -118,27 +119,87 @@ func readHistoryDigests(path string) ([]historyDigest, error) {
 	return entries, nil
 }
 
-// mergePrunedHistoryDigests extends the predecessor before its successor is
-// removed. Entries beyond the predecessor's old logical end are ignored until
-// deletion commits. The suffix check permits retry after an interrupted merge.
-func mergePrunedHistoryDigests(previous string, previousSize int64, empty string, base uint64) (bool, error) {
-	suffix, err := readHistoryDigests(historyDigestPath(empty, 0))
+// Missing legacy evidence has a distinct maintenance path. A present but
+// damaged companion must never be replaced as though its prefix were empty.
+func readOptionalHistoryDigests(path string) ([]historyDigest, error) {
+	entries, err := readHistoryDigests(path)
 	if errors.Is(err, ErrConsumerHistoryProofUnavailable) {
+		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+	}
+	return entries, err
+}
+
+// historyEvidenceMergeCandidate is an advisory, read-only size check. Do
+// not repeatedly rewrite a large predecessor for a small adjacent gap. Keep
+// small merges bounded so normal small logs still reclaim empty segments.
+// A tail at or beyond base can be an interrupted merge and still requires
+// exact checksum/suffix validation before the old boundary is deleted.
+func historyEvidenceMergeCandidate(previous string, previousSize int64, empty string, base uint64) (bool, error) {
+	suffix, err := os.Stat(historyDigestPath(empty, 0))
+	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
 	path := historyDigestPath(previous, previousSize)
-	prefix, err := readHistoryDigests(path)
-	if err != nil && !errors.Is(err, ErrConsumerHistoryProofUnavailable) {
+	prefix, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	size := prefix.Size()
+	const overhead = int64(historyDigestFileOverhead)
+	const entrySize = int64(historyDigestEntrySize)
+	const minimum = overhead + entrySize
+	const maximum = overhead + maxHistoryDigestEntries*entrySize
+	suffixSize := suffix.Size()
+	if size <= overhead+maxSmallHistoryMergeEntries*entrySize || size <= suffixSize || size < minimum || size > maximum || (size-overhead)%entrySize != 0 ||
+		suffixSize < minimum || suffixSize > maximum || (suffixSize-overhead)%entrySize != 0 {
+		return true, nil
+	}
+	// #nosec G304 -- the companion evidence path is derived from a local log.
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = file.Close() }()
+	var tail [8]byte
+	if _, err := file.ReadAt(tail[:], size-sha256.Size-entrySize); err != nil {
+		return false, err
+	}
+	return binary.BigEndian.Uint64(tail[:]) >= base, nil
+}
+
+// mergePrunedHistoryDigests extends the predecessor before its successor is
+// removed. Entries beyond the predecessor's old logical end are ignored until
+// deletion commits. The suffix check permits retry after an interrupted merge.
+func mergePrunedHistoryDigests(previous string, previousSize int64, empty string, base uint64) (bool, error) {
+	candidate, err := historyEvidenceMergeCandidate(previous, previousSize, empty, base)
+	if err != nil || !candidate {
+		return false, err
+	}
+	suffix, err := readOptionalHistoryDigests(historyDigestPath(empty, 0))
+	if err != nil {
+		return false, err
+	}
+	if len(suffix) == 0 {
+		return true, nil // Legacy empty segment with no original evidence.
+	}
+	path := historyDigestPath(previous, previousSize)
+	prefix, err := readOptionalHistoryDigests(path)
+	if err != nil {
 		return false, err
 	}
 	at := sort.Search(len(prefix), func(i int) bool { return prefix[i].offset >= base })
 	if at != len(prefix) {
 		return slices.Equal(prefix[at:], suffix), nil
 	}
-	if len(suffix) > maxHistoryDigestEntries-len(prefix) || suffix[0].offset < base {
+	if len(prefix) > maxSmallHistoryMergeEntries && len(prefix) > len(suffix) || len(suffix) > maxHistoryDigestEntries-len(prefix) || suffix[0].offset < base {
 		return false, nil
 	}
 	temp := path + ".compacting"

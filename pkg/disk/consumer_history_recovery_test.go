@@ -200,3 +200,126 @@ func TestConsumerHistoryBootstrapInventoriesDigestEvidence(t *testing.T) {
 	require.True(t, bootstrapOwnedName(base, "__consumer_offsets_0_segment_00000000000000000000.log.compacted-8192.history"))
 	require.False(t, bootstrapOwnedName(base, "__consumer_offsets_0_segment_00000000000000000000.log.compacted-8192.history.other"))
 }
+
+func TestConsumerHistoryEvidenceMergeDefersUnbalancedPredecessor(t *testing.T) {
+	dir := t.TempDir()
+	previous, empty := filepath.Join(dir, "previous.log"), filepath.Join(dir, "empty.log")
+	prefix := make([]historyDigest, 10000)
+	for i := range prefix {
+		prefix[i] = historyDigest{offset: uint64(i), digest: [32]byte{1}}
+	}
+	suffix := []historyDigest{{offset: 10000, digest: [32]byte{2}}}
+	prefixPath, suffixPath := historyDigestPath(previous, 0), historyDigestPath(empty, 0)
+	require.NoError(t, writeHistoryDigests(prefixPath, prefix))
+	require.NoError(t, writeHistoryDigests(suffixPath, suffix))
+	before, err := os.ReadFile(prefixPath)
+	require.NoError(t, err)
+	for range 10 {
+		merged, err := mergePrunedHistoryDigests(previous, 0, empty, 10000)
+		require.NoError(t, err)
+		require.False(t, merged)
+	}
+	after, err := os.ReadFile(prefixPath)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.FileExists(t, suffixPath)
+
+	// An interrupted merge from the old unbalanced policy must still finish
+	// when both sidecars contain the exact same suffix.
+	require.NoError(t, os.Remove(prefixPath))
+	require.NoError(t, writeHistoryDigests(prefixPath, append(prefix, suffix...)))
+	merged, err := mergePrunedHistoryDigests(previous, 0, empty, 10000)
+	require.NoError(t, err)
+	require.True(t, merged)
+}
+
+func TestConsumerHistoryEvidenceMergeRejectsCorruptCompanion(t *testing.T) {
+	dir := t.TempDir()
+	previous, empty := filepath.Join(dir, "previous.log"), filepath.Join(dir, "empty.log")
+	prefix := historyDigestPath(previous, 0)
+	suffix := historyDigestPath(empty, 0)
+	require.NoError(t, writeHistoryDigests(prefix, []historyDigest{{offset: 1, digest: [32]byte{1}}}))
+	require.NoError(t, os.WriteFile(suffix, []byte("corrupt"), 0600))
+	merged, err := mergePrunedHistoryDigests(previous, 0, empty, 2)
+	require.ErrorIs(t, err, ErrConsumerHistoryProofUnavailable)
+	require.False(t, merged)
+	require.FileExists(t, suffix)
+	require.NoError(t, os.Remove(suffix))
+	require.NoError(t, writeHistoryDigests(suffix, []historyDigest{{offset: 2, digest: [32]byte{2}}}))
+	require.NoError(t, os.WriteFile(prefix, []byte("corrupt"), 0600))
+	merged, err = mergePrunedHistoryDigests(previous, 0, empty, 2)
+	require.ErrorIs(t, err, ErrConsumerHistoryProofUnavailable)
+	require.False(t, merged)
+	require.FileExists(t, suffix)
+}
+
+func TestConsumerHistoryBalancedPrunePreservesHistoryAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	cfg := consumerHistoryDiskConfig(t, t.TempDir())
+	d, err := NewDiskHandler(cfg, config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	defer func() { _ = d.Close() }()
+	lengths := []int{1, maxSmallHistoryMergeEntries + 8, 3, maxSmallHistoryMergeEntries + 8, 1}
+	var bases []uint64
+	var end uint64
+	for i, length := range lengths {
+		bases = append(bases, end)
+		batch := make([]types.DiskMessage, length)
+		for j := range batch {
+			batch[j] = types.DiskMessage{Topic: config.ConsumerOffsetsTopicName, Offset: end, Payload: "history"}
+			end++
+		}
+		require.NoError(t, d.WriteBatchSync(batch))
+		if i+1 < len(lengths) {
+			rollCompactionSegment(t, d)
+		}
+	}
+	before, _, err := d.ConsumerHistoryPrefixDigest(ctx, 0, end)
+	require.NoError(t, err)
+	for _, base := range bases[1 : len(bases)-1] {
+		var evidence []historyDigest
+		require.NoError(t, scanCompactionSegment(d.GetSegmentPath(base), base, false, false, func(frame compactionFrame) error {
+			digest, err := historyRecordDigest(frame.message)
+			if err == nil {
+				evidence = append(evidence, historyDigest{offset: frame.message.Offset, digest: digest})
+			}
+			return err
+		}))
+		d.maintenanceMu.Lock()
+		_, _, _, rewriteErr := d.rewriteClosedSegmentWithEvidence(base, false, func(types.DiskMessage) bool { return true }, nil, evidence)
+		if rewriteErr == nil {
+			rewriteErr = d.pruneEmptyConsumerHistorySegment(base, nil)
+		}
+		d.maintenanceMu.Unlock()
+		require.NoError(t, rewriteErr)
+	}
+	require.FileExists(t, d.GetSegmentPath(bases[2]), "unbalanced adjacent evidence keeps its original boundary")
+	after, _, err := d.ConsumerHistoryPrefixDigest(ctx, 0, end)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NoError(t, d.Close())
+	d, err = NewDiskHandler(cfg, config.ConsumerOffsetsTopicName, 0)
+	require.NoError(t, err)
+	after, _, err = d.ConsumerHistoryPrefixDigest(ctx, 0, end)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+
+	// Once neighbouring empty ranges grow to comparable sizes they can be
+	// reclaimed using the same checked merge protocol.
+	segments, err := d.ConsumerHistorySegments(ctx, end)
+	require.NoError(t, err)
+	for _, segment := range segments {
+		if !segment.Prunable() {
+			continue
+		}
+		first, _ := segment.Range()
+		d.maintenanceMu.Lock()
+		pruneErr := d.pruneEmptyConsumerHistorySegment(first, nil)
+		d.maintenanceMu.Unlock()
+		require.NoError(t, pruneErr)
+	}
+	require.NoFileExists(t, d.GetSegmentPath(bases[2]))
+	after, _, err = d.ConsumerHistoryPrefixDigest(ctx, 0, end)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}

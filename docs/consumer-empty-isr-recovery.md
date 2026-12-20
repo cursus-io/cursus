@@ -368,3 +368,13 @@ CURSUS_PROCESS_LEADER_HANDOFF=1 RUN_CONSUMER_EMPTY_ISR_INCIDENT_SCALE=1 ./proces
 ```
 
 The local trial artifacts include the exact run scripts (incremental-perf.ps1, incremental-perf-warm.ps1, incremental-perf-small.ps1), process logs, per-broker logs, kernel I/O deltas and the incremental-work.log certification measurements. They use disposable clones of the fixture volumes.
+
+#### Publication write amplification and foreground admission
+
+After sparse paging enabled actual reclamation on the exact-scale fixture, the 60-second-preheat trial observed 992,808,960 Linux block write bytes during the measured interval. The brokers were publishing removals while the fresh group JOIN exhausted its pre-admission retry budget. A long run of empty segments had been repeatedly merging each small history companion into an increasingly large predecessor, copying the already preserved proof and holding publication admission during each merge.
+
+Large history companions now merge only when the successor has at least as many entries as the predecessor. The existing small-merge path is capped at 1,024 entries (40 KiB of digest entries). An advisory size and tail-offset check can defer a highly unbalanced empty boundary without decoding its large predecessor. Deferred boundaries keep their original sidecars intact and are excluded from empty-segment maintenance until eligible. Exact checksum and suffix checks still govern every actual merge and interrupted merge retry, including interruptions from the earlier policy. A present but damaged companion blocks a rewrite or merge. The persisted evidence format and recovery protocol are unchanged.
+
+An ordered sweep advances across a physically unchanged range without acquiring publication admission or rebasing any source. Every actual rewrite and eligible empty-segment deletion still revalidates the original source identities and authority. The publication worker yields at least 100 ms and twice the preceding publication duration between actual publications. This trades faster backlog reclamation for foreground scheduling opportunities. Large empty ranges may retain segment boundaries for subsequent balanced merges.
+
+Regression checks verify that a 10,000-entry predecessor is not repeatedly rewritten for a one-entry suffix, the earlier interrupted unbalanced merge can complete when the suffix matches exactly, malformed companions prevent deletion, and original digests match before and after balanced pruning and process-local reopen. Existing crash-stage, strict replay, mixed-source, transaction, and small-log file reclamation checks pass.

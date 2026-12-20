@@ -111,3 +111,15 @@ func (s *ConsumerHistorySweep) Published(p *ConsumerHistoryCompactionPlan, ident
 	s.pending = nil
 	return nil
 }
+
+// SkipUnchanged advances an ordered sweep over an identity operation. A later
+// actual publication must still validate the original source identities and
+// authority; skipping cannot rebase any source or remove any record.
+func (s *ConsumerHistorySweep) SkipUnchanged(p *ConsumerHistoryCompactionPlan) error {
+	if s == nil || p == nil || s.pending != p || len(p.removed) != 0 {
+		return fmt.Errorf("invalid unchanged consumer history sweep range")
+	}
+	s.next = p.end
+	s.pending = nil
+	return nil
+}
