@@ -22,6 +22,35 @@ func TestOffsetBoundaryFenceDuringStorageRead(t *testing.T) {
 	r, err := p.ReadOffsetRange()
 	require.ErrorIs(t, err, cause)
 	require.Empty(t, r)
+
+	// A retry while still fenced must fail before consulting storage again.
+	r, err = p.ReadOffsetRange()
+	require.ErrorIs(t, err, cause)
+	require.Empty(t, r)
+}
+
+func TestOffsetBoundarySnapshotReplayDuringStorageRead(t *testing.T) {
+	storage := new(MockStorageHandler)
+	storage.On("GetLatestOffset").Return(uint64(3)).Once()
+	cfg := config.DefaultConfig()
+	cfg.EnabledDistribution = true
+	p := NewPartition(0, "orders", storage, nil, cfg)
+	t.Cleanup(p.Close)
+	require.NoError(t, p.ApplyReplicaHWM(3))
+	storage.On("GetFlushedOffset").Return(uint64(3)).Run(func(mock.Arguments) {
+		require.NoError(t, p.ReconcileSnapshotHWM(1))
+	}).Once()
+
+	r, err := p.ReadOffsetRange()
+	require.ErrorIs(t, err, types.ErrCommittedHWMUnavailable)
+	require.Empty(t, r)
+	require.Equal(t, uint64(3), p.RecoveryCommittedHWMFloor())
+
+	require.NoError(t, p.FinalizeSnapshotRecovery(3))
+	storage.On("GetFlushedOffset").Return(uint64(3)).Once()
+	r, err = p.ReadOffsetRange()
+	require.NoError(t, err)
+	require.Equal(t, PartitionOffsetRange{Latest: 3, LEO: 3, HWM: 3}, r)
 }
 
 func TestOffsetBoundaryRuntimeSkipsUnknownOrExclusivelyHeldReplica(t *testing.T) {

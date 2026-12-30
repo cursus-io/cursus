@@ -92,4 +92,16 @@ func TestIdleGroupMarkerRetentionBoundary(t *testing.T) {
 	require.ErrorAs(t, err, &outside)
 	require.Equal(t, types.OffsetOutOfRangeError{Requested: 1, Earliest: 2, Latest: 2}, *outside)
 	require.Equal(t, "OK offset=1 found=true", run(fetch))
+
+	// A requested reset selects a stream position without rewriting the commit.
+	p, err := tm.GetTopic("events").GetPartition(0)
+	require.NoError(t, err)
+	offset, err := ch.resolveOffset(p, "events", args)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), offset)
+	args.AutoOffsetReset = "earliest"
+	offset, err = ch.resolveOffset(p, "events", args)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), offset)
+	require.Equal(t, "OK offset=1 found=true", run(fetch))
 }

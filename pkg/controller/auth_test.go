@@ -95,7 +95,10 @@ func TestSASLACLGuardsPublishAndConsume(t *testing.T) {
 func TestListOffsetsRequiresReadACL(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.EnableSASL = true
-	cfg.SASLUsers = []config.SASLUser{{Principal: "alice", Token: "secret", Permissions: []string{PermissionAll}}}
+	cfg.SASLUsers = []config.SASLUser{
+		{Principal: "alice", Token: "secret", Permissions: []string{PermissionAll}},
+		{Principal: "bob", Token: "bob-secret", Permissions: []string{PermissionAll}},
+	}
 
 	storage := &authTestStorage{}
 	tm := topic.NewTopicManager(cfg, &authStorageProvider{storage: storage}, nil)
@@ -111,6 +114,12 @@ func TestListOffsetsRequiresReadACL(t *testing.T) {
 	unauth := ch.HandleCommand("LIST_OFFSETS topic=offset-acl-topic", NewClientContext("", 0))
 	if !strings.Contains(unauth, "authentication_required") {
 		t.Fatalf("expected unauthenticated LIST_OFFSETS to be denied, got %q", unauth)
+	}
+
+	// Exercise the handler's policy check independently of command dispatch.
+	denied := ch.handleListOffsets("LIST_OFFSETS topic=offset-acl-topic principal=bob auth_token=bob-secret", NewClientContext("", 0))
+	if denied != "ERROR: NOT_AUTHORIZED_FOR_TOPIC operation=read topic=offset-acl-topic" {
+		t.Fatalf("expected read ACL denial without offsets, got %q", denied)
 	}
 
 	auth := ch.HandleCommand("LIST_OFFSETS topic=offset-acl-topic principal=alice auth_token=secret", NewClientContext("", 0))
