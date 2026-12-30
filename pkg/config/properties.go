@@ -32,6 +32,13 @@ type SASLUser struct {
 	Permissions []string `yaml:"permissions,omitempty" json:"permissions,omitempty"`
 }
 
+// TransactionMarkerOffset opts one read-committed group and topic into
+// acknowledging a verified COMMIT marker with its preceding delivery.
+type TransactionMarkerOffset struct {
+	Group string `yaml:"group" json:"group"`
+	Topic string `yaml:"topic" json:"topic"`
+}
+
 type ConsumerGroupConfig struct {
 	Name            string         `yaml:"name" json:"name"`
 	ConsumerCount   int            `yaml:"consumer_count" json:"consumer_count"`
@@ -134,6 +141,8 @@ type Config struct {
 	ConsumerSessionTimeoutMS            int                   `yaml:"consumer_session_timeout_ms" json:"consumer.session.timeout.ms"`
 	ConsumerHeartbeatCheckMS            int                   `yaml:"consumer_heartbeat_check_ms" json:"consumer.heartbeat.check.ms"`
 	StaticConsumerGroups                []ConsumerGroupConfig `yaml:"static_consumer_groups" json:"static_consumer_groups"`
+
+	TransactionMarkerOffsets []TransactionMarkerOffset `yaml:"transaction_marker_offsets,omitempty" json:"transaction_marker_offsets,omitempty"`
 
 	// network
 	MaxClientConnections    int                  `yaml:"max_client_connections" json:"max.client.connections"`
