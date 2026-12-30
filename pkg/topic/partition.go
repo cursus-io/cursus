@@ -1716,14 +1716,10 @@ func (p *Partition) GetLatestOffset() uint64 {
 	return p.dh.GetLatestOffset()
 }
 
-func (p *Partition) offsetRange() PartitionOffsetRange {
+func (p *Partition) offsetRange(hwm uint64) PartitionOffsetRange {
 	if p.dh == nil {
 		return PartitionOffsetRange{}
 	}
-
-	p.mu.RLock()
-	hwm := p.HWM
-	p.mu.RUnlock()
 
 	latest := hwm
 	flushed := p.dh.GetFlushedOffset()

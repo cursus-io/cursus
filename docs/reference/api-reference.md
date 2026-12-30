@@ -435,6 +435,9 @@ LIST_OFFSETS topic=<name> [partition=<N>]
 ```
 
 Returns retained and readable offset bounds for all partitions or one partition.
+Bounds are local to the contacted broker. Query the partition leader to
+check a lagging replica. A recovery error on any requested partition fails
+the entire command. Retry without resetting the consumer position.
 
 ```text
 OK topic=<name> partitions=<N> offsets=P0:earliest=<N>:latest=<N>:leo=<N>:hwm=<N>,P1:earliest=<N>:latest=<N>:leo=<N>:hwm=<N>
@@ -449,6 +452,7 @@ ERROR: missing_topic command=LIST_OFFSETS
 ERROR: topic_not_found topic=<name>
 ERROR: invalid_partition command=LIST_OFFSETS
 ERROR: partition_not_found partition=<N>
+ERROR: partition_recovery_pending topic=<name> partition=<N>
 ```
 
 ### FETCH_OFFSET

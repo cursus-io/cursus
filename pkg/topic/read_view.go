@@ -282,14 +282,36 @@ func (v *PartitionReadView) OffsetRange() (PartitionOffsetRange, error) {
 	if v.offline {
 		return PartitionOffsetRange{Earliest: v.FirstOffset(), Latest: v.end, LEO: v.end, HWM: v.end}, nil
 	}
-	if err := v.p.RecoveryError(); err != nil {
-		return PartitionOffsetRange{}, err
-	}
-	if err := v.p.hwmReadinessError(); err != nil {
-		return PartitionOffsetRange{}, err
-	}
-	return v.p.offsetRange(), nil
+	return v.p.liveOffsetRange()
 }
+
+// The caller holds visibilityMu. Reconciliation can still fence the replica
+// while storage is supplying the flushed end or retention floor.
+func (p *Partition) liveOffsetRange() (PartitionOffsetRange, error) {
+	if err := p.RecoveryError(); err != nil {
+		return PartitionOffsetRange{}, err
+	}
+	// Snapshot replay stages an older HWM until Raft catches up. Capture
+	// readiness and HWM together so a staged value cannot become a reset point.
+	p.mu.RLock()
+	hwm, replaying, err := p.HWM, p.snapshotRecovery, p.hwmReadinessErrorLocked()
+	p.mu.RUnlock()
+	if err != nil {
+		return PartitionOffsetRange{}, err
+	}
+	if replaying {
+		return PartitionOffsetRange{}, types.ErrCommittedHWMUnavailable
+	}
+	r := p.offsetRange(hwm)
+	if p.SnapshotRecoveryPending() {
+		return PartitionOffsetRange{}, types.ErrCommittedHWMUnavailable
+	}
+	if err := p.RecoveryError(); err != nil {
+		return PartitionOffsetRange{}, err
+	}
+	return r, nil
+}
+
 func (p *Partition) ReadMessages(offset uint64, max int) (out []types.Message, err error) {
 	err = p.WithReadView(func(v *PartitionReadView) error { out, err = v.ReadMessages(offset, max); return err })
 	return

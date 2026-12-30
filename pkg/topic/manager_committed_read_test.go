@@ -50,6 +50,7 @@ func TestTopicManagerReadCommittedPartitionCapsAtHWM(t *testing.T) {
 	diskManager := disk.NewDiskManager(cfg)
 	t.Cleanup(diskManager.CloseAllHandlers)
 	manager := NewTopicManager(cfg, diskManager, nil)
+	t.Cleanup(manager.Stop)
 	require.NoError(t, manager.CreateTopic("orders", 1, false, false))
 	partition, err := manager.GetTopic("orders").GetPartition(0)
 	require.NoError(t, err)
