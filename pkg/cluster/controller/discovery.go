@@ -46,6 +46,7 @@ type serviceDiscovery struct {
 	livenessMu       sync.RWMutex
 	lastSeen         map[string]time.Time
 	leaderSince      time.Time
+	leaderTerm       uint64
 	bootstrapMu      sync.RWMutex
 	bootstrapSource  BootstrapTransferSource
 	recoveryProtocol int
@@ -404,10 +405,9 @@ func (sd *serviceDiscovery) StartReconciler(ctx context.Context) {
 		for {
 			select {
 			case <-ticker.C:
-				if !sd.rm.IsLeader() {
-					continue
+				if sd.rm.IsLeader() {
+					sd.ensureClientAddrs()
 				}
-				sd.ensureClientAddrs()
 				sd.Reconcile()
 			case <-ctx.Done():
 				util.Debug("reconciler stopping for broker %s due to context cancellation", sd.brokerID)
@@ -443,18 +443,28 @@ func (sd *serviceDiscovery) ensureClientAddrs() {
 	}
 }
 
+// Raft exposes the term even when a loss and regain of leadership occur
+// between ticks. Managers without term information rely on follower ticks.
+func (sd *serviceDiscovery) leadership() (uint64, bool) {
+	if source, ok := sd.rm.(interface{ LeaderTerm() (uint64, bool) }); ok {
+		return source.LeaderTerm()
+	}
+	return 0, sd.rm.IsLeader()
+}
+
 func (sd *serviceDiscovery) Reconcile() {
 	if sd.rm == nil || sd.fsm == nil {
 		return
 	}
-	if !sd.rm.IsLeader() {
-		sd.livenessMu.Lock()
+	sd.livenessMu.Lock()
+	term, leader := sd.leadership()
+	if !leader {
 		sd.leaderSince = time.Time{}
 		sd.livenessMu.Unlock()
 		return
 	}
-	sd.livenessMu.Lock()
-	if sd.leaderSince.IsZero() {
+	if sd.leaderSince.IsZero() || sd.leaderTerm != term {
+		sd.leaderTerm = term
 		sd.leaderSince = time.Now()
 		sd.lastSeen[sd.brokerID] = sd.leaderSince
 	}
@@ -477,9 +487,14 @@ func (sd *serviceDiscovery) Reconcile() {
 	for _, b := range fsmBrokers {
 		fsmMap[b.ID] = true
 		if b.Status == "active" && !sd.brokerAlive(b) {
-			util.Warn("Broker %s heartbeat expired; marking inactive", b.ID)
 			data, err := marshalBrokerDeregistration(&b)
 			if err == nil {
+				// Configuration reads can block across a re-election. Discard
+				// the old term's expiry decision before proposing it to Raft.
+				if current, leader := sd.leadership(); !leader || current != term {
+					return
+				}
+				util.Warn("Broker %s heartbeat expired; marking inactive", b.ID)
 				if err := sd.rm.ApplyCommand("DEREGISTER", data); err != nil {
 					util.Error("Failed to mark broker %s inactive: %v", b.ID, err)
 				}

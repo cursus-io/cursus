@@ -33,6 +33,7 @@ type RaftInterface interface {
 	RemoveServer(raft.ServerID, uint64, time.Duration) raft.IndexFuture
 	Leader() raft.ServerAddress
 	State() raft.RaftState
+	CurrentTerm() uint64
 	GetConfiguration() raft.ConfigurationFuture
 	BootstrapCluster(raft.Configuration) raft.Future
 	LeadershipTransfer() raft.Future
@@ -602,6 +603,16 @@ func (rm *RaftReplicationManager) GetISRManager() ISRManagerInterface {
 
 func (rm *RaftReplicationManager) IsLeader() bool {
 	return rm.isLeader.Load()
+}
+
+// LeaderTerm rejects stale leadership notifications and elections that overlap
+// the state read. A broker can regain leadership between two discovery ticks.
+func (rm *RaftReplicationManager) LeaderTerm() (uint64, bool) {
+	if !rm.IsLeader() {
+		return 0, false
+	}
+	term := rm.raft.CurrentTerm()
+	return term, rm.raft.State() == raft.Leader && rm.raft.CurrentTerm() == term
 }
 
 func (rm *RaftReplicationManager) LeaderCh() <-chan bool {

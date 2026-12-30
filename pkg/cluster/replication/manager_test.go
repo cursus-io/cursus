@@ -148,6 +148,32 @@ func (m *MockRaft) Leader() raft.ServerAddress {
 	return raft.ServerAddress(m.Called().String(0))
 }
 
+func (m *MockRaft) CurrentTerm() uint64 {
+	return m.Called().Get(0).(uint64)
+}
+
+func TestLeaderTermRequiresStableRaftLeadership(t *testing.T) {
+	r := new(MockRaft)
+	rm := &RaftReplicationManager{raft: r}
+	_, ok := rm.LeaderTerm()
+	require.False(t, ok)
+	rm.isLeader.Store(true)
+
+	r.On("CurrentTerm").Return(uint64(7)).Times(2)
+	r.On("State").Return(raft.Follower).Once()
+	_, ok = rm.LeaderTerm()
+	require.False(t, ok, "cached leadership can lag behind Raft")
+
+	r.On("State").Return(raft.Leader).Twice()
+	r.On("CurrentTerm").Return(uint64(8)).Times(3)
+	_, ok = rm.LeaderTerm()
+	require.False(t, ok, "term changed during the state read")
+	term, ok := rm.LeaderTerm()
+	require.True(t, ok)
+	require.Equal(t, uint64(8), term)
+	r.AssertExpectations(t)
+}
+
 func (m *MockRaft) State() raft.RaftState {
 	return m.Called().Get(0).(raft.RaftState)
 }
