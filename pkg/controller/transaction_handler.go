@@ -543,7 +543,7 @@ func (ch *CommandHandler) handleSendOffsetsToTxn(cmd string, contexts ...*Client
 	previousSnap, hadPrevious := ch.snapshotTransaction(txnID)
 	if hadPrevious && previousSnap.Mode == transaction.ModeProcessingV1 && previousSnap.State == transaction.StateOpen &&
 		!previousSnap.OffsetReservationsPending && previousSnap.Producer == producerID && previousSnap.Epoch == epoch {
-		ch.includeCommitMarker(ops)
+		ch.includeCommitMarker(ops, previousSnap.Offsets)
 	}
 	if err := ch.TxnManager.AddOffsets(txnID, producerID, epoch, ops); err != nil {
 		return fmt.Sprintf("ERROR: transaction_offsets_failed reason=%q", err.Error())

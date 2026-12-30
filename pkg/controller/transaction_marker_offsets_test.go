@@ -81,7 +81,7 @@ func TestTransactionalMarkerOffsetExpiry(t *testing.T) {
 		require.Equal(t, base+2, p.OffsetRange().Earliest)
 		require.Equal(t, fmt.Sprintf("OK offset=%d found=true", base+2), run(fetch))
 		stale := []transaction.OffsetOperation{{Topic: "input", Group: "workers", Offset: base + 1}}
-		ch.includeCommitMarker(stale)
+		ch.includeCommitMarker(stale, nil)
 		require.Equal(t, base+1, stale[0].Offset)
 	}
 }
@@ -103,7 +103,7 @@ func TestTransactionalMarkerRequiresProof(t *testing.T) {
 	check := func(offset, want uint64) {
 		t.Helper()
 		ops := []transaction.OffsetOperation{{Group: "workers", Topic: "input", Offset: offset}}
-		ch.includeCommitMarker(ops)
+		ch.includeCommitMarker(ops, nil)
 		require.Equal(t, want, ops[0].Offset)
 	}
 	check(2, 2) // Default policy preserves the exact request.
@@ -118,7 +118,7 @@ func TestTransactionalMarkerRequiresProof(t *testing.T) {
 	check(6, 6) // ABORT
 	check(7, 7) // HWM
 	ops := []transaction.OffsetOperation{{Group: "workers", Topic: "input", Offset: 2}, {Group: "workers", Topic: "input", Partition: 1}}
-	ch.includeCommitMarker(ops)
+	ch.includeCommitMarker(ops, nil)
 	require.Equal(t, uint64(2), ops[0].Offset)
 	dest := begin("dest")
 	resp := ch.HandleCommand(fmt.Sprintf("SEND_OFFSETS_TO_TXN %s topic=input group=workers member=worker generation=%d offsets=P0:2", dest, generation+1), NewClientContext("", 0))
@@ -128,6 +128,48 @@ func TestTransactionalMarkerRequiresProof(t *testing.T) {
 	require.Empty(t, tx.Offsets)
 	begin("source") // The current producer epoch no longer proves the old decision.
 	check(2, 2)
+}
+
+func TestTransactionalMarkerRetryAfterEpochChange(t *testing.T) {
+	ch, tm, cd, _ := newDiskBackedTransactionHandler(t)
+	require.NoError(t, tm.CreateTopic("input", 2, false, false))
+	require.NoError(t, cd.RegisterGroup("input", "workers", 2))
+	_, err := cd.AddConsumer("workers", "worker")
+	require.NoError(t, err)
+	journal := filepath.Join(ch.Config.LogDir, "retry.log")
+	require.NoError(t, ch.ConfigureTransactionJournal(journal))
+	ch.Config.TransactionMarkerOffsets = []config.TransactionMarkerOffset{{Group: "workers", Topic: "input"}}
+	run, begin := markerCommands(t, ch)
+	source := begin("source")
+	run("TXN_PUBLISH " + source + " topic=input partition=0 seqNum=1 message=first")
+	run("END_TXN " + source + " result=commit")
+	dest := begin("dest")
+	send := fmt.Sprintf("SEND_OFFSETS_TO_TXN %s topic=input group=workers member=worker generation=%d offsets=", dest, cd.GetGeneration("workers"))
+	run(send + "P0:1")
+	begin("source")
+	run(send + "P0:1")
+
+	// Recover the open transaction without either the old proof or the policy.
+	ch.Config.TransactionMarkerOffsets = nil
+	restarted := NewCommandHandler(tm, ch.Config, cd, nil, nil)
+	t.Cleanup(func() { require.NoError(t, restarted.Close()) })
+	require.NoError(t, restarted.ConfigureTransactionJournal(journal))
+	retry, _ := markerCommands(t, restarted)
+	retry(send + "P0:1,P1:0")
+	retry(send + "P0:1")
+	tx, err := restarted.TxnManager.Status("dest")
+	require.NoError(t, err)
+	require.Len(t, tx.Offsets, 2)
+	require.Equal(t, uint64(2), tx.Offsets[0].Offset)
+	require.Equal(t, uint64(0), tx.Offsets[1].Offset)
+	require.Contains(t, restarted.HandleCommand(send+"P0:0", NewClientContext("", 0)), "transaction offset regression")
+
+	// An explicit 2 replaces the original request for 1, even at the same
+	// effective position. A later request for 1 is now a real regression.
+	retry(send + "P0:2")
+	require.Contains(t, restarted.HandleCommand(send+"P0:1", NewClientContext("", 0)), "transaction offset regression")
+	retry("END_TXN " + dest + " result=commit")
+	require.Equal(t, "OK offset=2", retry("FETCH_OFFSET topic=input partition=0 group=workers"))
 }
 
 func TestTransactionalMarkerReplicaAuthority(t *testing.T) {

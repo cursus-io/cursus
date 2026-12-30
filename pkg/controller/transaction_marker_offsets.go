@@ -13,7 +13,7 @@ import (
 // includeCommitMarker runs after ownership validation, before AddOffsets freezes
 // the position for replication, reservations and replay. Never issue a separate
 // group commit. Limit speculative reads to one source partition per request.
-func (ch *CommandHandler) includeCommitMarker(ops []transaction.OffsetOperation) {
+func (ch *CommandHandler) includeCommitMarker(ops, staged []transaction.OffsetOperation) {
 	if len(ops) != 1 || ch.Config == nil || len(ch.Config.TransactionMarkerOffsets) == 0 {
 		return
 	}
@@ -21,6 +21,13 @@ func (ch *CommandHandler) includeCommitMarker(ops []transaction.OffsetOperation)
 	if op.Offset == 0 || op.Topic == config.ConsumerOffsetsTopicName ||
 		!slices.Contains(ch.Config.TransactionMarkerOffsets, config.TransactionMarkerOffset{Group: op.Group, Topic: op.Topic}) {
 		return
+	}
+	// Only prove new positions. AddOffsets checks retries and regressions
+	// against the durable choice, including multi-partition retries.
+	for _, prev := range staged {
+		if prev.Topic == op.Topic && prev.Group == op.Group && prev.Partition == op.Partition && op.Offset <= prev.Offset {
+			return
+		}
 	}
 	t, p, err := ch.getTopicAndPartition(op.Topic, op.Partition)
 	if err != nil {
@@ -68,6 +75,7 @@ func (ch *CommandHandler) includeCommitMarker(ops []transaction.OffsetOperation)
 		return
 	}
 	op.Offset++
+	op.MarkerIncluded = true
 }
 
 func markerOffsetRecord(view *topic.PartitionReadView, offset uint64) (types.Message, bool) {

@@ -25,7 +25,7 @@ Regression checks must cover a split segment, repeat delivery cycles, abort,
 ownership fencing, expired and unavailable evidence, non-marker records,
 unknown decisions and a lost reply. Compare recovered positions with the
 original transaction decision. Keep proof work on the live staging path,
-with no additional recovery scans, snapshot fields or metadata records.
+with no additional recovery scans or separate metadata records.
 
 ## Configuration and limits
 
@@ -50,9 +50,14 @@ and a known Raft committed watermark above the marker.
 
 Only then does the broker stage `C+1`. It never scans ahead. A later
 delivery remains pending. No group offset becomes visible on abort.
-Retries and recovery of a prepared transaction use the stored position even
-if the policy is disabled. An explicit group commit, a multi-partition
-request, an ABORT or an unproven marker retains the usual offset semantics.
+An open transaction remembers whether its stored position includes a marker.
+Repeating the original request reuses that position even after a producer
+epoch change, coordinator recovery, policy removal or inclusion in a larger
+batch. Explicitly staging the higher position replaces the original request.
+Submitting the old lower position after that is a regression. Prepared
+transactions recover the stored position without re-evaluating the proof.
+An explicit group commit, a new multi-partition request, an ABORT or an
+unproven marker retains the usual offset semantics.
 In particular a missing local replica, a reused producer epoch, unavailable
 storage or expired evidence may leave the position at the requested offset.
 An attempt to lower an already staged offset remains subject to regression
@@ -61,9 +66,12 @@ checks.
 Opted-in requests perform at most two single-record reads with a 64 KiB
 decoded budget each, plus local transaction status, participant and stability
 index checks. Oversized records may prevent advancement. No remote proof
-request, new journal field, extra offset record or recovery read is required.
-The existing transaction snapshot carries the chosen integer in its usual
-encoding. The default path performs no extra storage reads.
+request, extra offset record or recovery read is required. The optional
+`,"marker_included":true` adds 23 bytes per adjusted operation when serialized
+in compact JSON, in addition to any change in the offset's decimal length.
+Older snapshots without the flag represent exact requests. Upgrade all
+coordinators before enabling the policy because older binaries cannot
+preserve the retry flag. The default path performs no extra storage reads.
 
 After rollout, verify the committed position after a normal transaction
 against the marker and partition boundaries. Removing the pair disables
@@ -72,4 +80,5 @@ existing offsets. Investigate already expired positions separately.
 
 Run `go test ./pkg/controller -run '^TestTransactionalMarker' -count=1`
 for retention across two cycles, scope and ownership checks, replica
-authority and a lost prepare response followed by journal replay.
+authority, open transaction retries after replay and a lost prepare response
+followed by journal replay.

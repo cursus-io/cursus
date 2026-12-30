@@ -81,6 +81,9 @@ type OffsetOperation struct {
 	Partition         int
 	Offset            uint64
 	RegistrationEpoch uint64 `json:"registration_epoch,omitempty"`
+	// MarkerIncluded means the client requested Offset-1. Preserve this
+	// distinction across journal and Raft recovery for staging retries.
+	MarkerIncluded bool `json:"marker_included,omitempty"`
 }
 
 type Participant struct {
@@ -751,6 +754,12 @@ func (m *Manager) AddOffsets(id, producer string, epoch int64, offsets []OffsetO
 			current := &candidateOffsets[i]
 			if current.Topic != op.Topic || current.Group != op.Group || current.Partition != op.Partition {
 				continue
+			}
+			// Reuse only the original request's proven position. A new explicit
+			// request for current.Offset replaces the flag below as usual.
+			if current.MarkerIncluded && current.Offset > 0 && !op.MarkerIncluded && op.Offset == current.Offset-1 {
+				op.Offset = current.Offset
+				op.MarkerIncluded = true
 			}
 			if op.Offset < current.Offset {
 				return fmt.Errorf(
