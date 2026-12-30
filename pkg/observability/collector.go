@@ -307,6 +307,9 @@ func (c *Collector) sample(ctx context.Context) ([]prometheus.Metric, error) {
 		key := partitionKey(partition.Topic, partition.Partition)
 		partitionState[key] = partition
 		partitionKeysByTopic[partition.Topic] = append(partitionKeysByTopic[partition.Topic], key)
+		if partition.RangeUnavailable {
+			continue
+		}
 		ch(gauge(c.logStart, float64(partition.LogStart), partition.Topic, partitionLabel))
 		ch(gauge(c.logEnd, float64(partition.LogEnd), partition.Topic, partitionLabel))
 		ch(gauge(c.highWatermark, float64(partition.HighWatermark), partition.Topic, partitionLabel))
@@ -417,13 +420,16 @@ func (c *Collector) collectGroups(
 				continue
 			}
 			committed := positions[key]
+			partitionLabel := strconv.Itoa(partition.Partition)
+			ch(gauge(c.groupCommittedOffset, float64(committed), name, partition.Topic, partitionLabel))
+			if partition.RangeUnavailable {
+				continue
+			}
 			lag := uint64(0)
 			if partition.HighWatermark > committed {
 				lag = partition.HighWatermark - committed
 			}
 			outOfRange := committed < partition.LogStart || committed > partition.HighWatermark
-			partitionLabel := strconv.Itoa(partition.Partition)
-			ch(gauge(c.groupCommittedOffset, float64(committed), name, partition.Topic, partitionLabel))
 			ch(gauge(c.groupLag, float64(lag), name, partition.Topic, partitionLabel))
 			ch(gauge(c.groupOffsetOutOfRange, boolValue(outOfRange), name, partition.Topic, partitionLabel))
 		}

@@ -8,11 +8,27 @@ import (
 
 // PartitionRuntimeSnapshot is a point-in-time view used by broker observability.
 type PartitionRuntimeSnapshot struct {
-	Topic         string
-	Partition     int
-	LogStart      uint64
-	LogEnd        uint64
-	HighWatermark uint64
+	Topic            string
+	Partition        int
+	LogStart         uint64
+	LogEnd           uint64
+	HighWatermark    uint64
+	RangeUnavailable bool
+}
+
+// Sampling must not queue behind an exclusive repair and stall unrelated
+// partitions. Keep the partition identity even when the range is unknown.
+func (p *Partition) runtimeSnapshot(name string) PartitionRuntimeSnapshot {
+	s := PartitionRuntimeSnapshot{Topic: name, Partition: p.ID(), RangeUnavailable: true}
+	if !p.visibilityMu.TryRLock() {
+		return s
+	}
+	defer p.visibilityMu.RUnlock()
+	if r, err := p.liveOffsetRange(); err == nil {
+		s.LogStart, s.LogEnd, s.HighWatermark = r.Earliest, r.LEO, r.HWM
+		s.RangeUnavailable = false
+	}
+	return s
 }
 
 // RuntimeSnapshot is a point-in-time view of topics and partitions.
@@ -99,13 +115,7 @@ func (tm *TopicManager) RuntimeSnapshot() RuntimeSnapshot {
 			if partition == nil {
 				continue
 			}
-			snapshot.Partitions = append(snapshot.Partitions, PartitionRuntimeSnapshot{
-				Topic:         current.Name,
-				Partition:     partition.ID(),
-				LogStart:      partition.GetFirstOffset(),
-				LogEnd:        partition.NextOffset(),
-				HighWatermark: partition.GetHWM(),
-			})
+			snapshot.Partitions = append(snapshot.Partitions, partition.runtimeSnapshot(current.Name))
 		}
 	}
 

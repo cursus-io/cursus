@@ -80,6 +80,9 @@ func TestReplicaRollbackRejectsRetentionDuringRawRebuild(t *testing.T) {
 
 func TestReplicaRollbackPartialDiskFailureRemainsUnavailable(t *testing.T) {
 	p, d, _ := rollbackPartition(t)
+	// Close the target index before fault injection. Windows cannot unlink an
+	// open index, which would fail the hook before truncation even starts.
+	require.NoError(t, d.RollSegmentAt(p.NextOffset()))
 	err := p.ApplyReplicaRollbackChecked(context.Background(), 1, 3, nil, 3, func() error {
 		// Truncation closes writers and advances generation before removing this
 		// target index. A nonempty directory makes that destructive phase fail.
@@ -94,6 +97,8 @@ func TestReplicaRollbackPartialDiskFailureRemainsUnavailable(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "remove target index")
 	require.Error(t, p.RecoveryError())
+	_, err = p.ReadOffsetRange()
+	require.Error(t, err)
 	_, err = d.CaptureContentGeneration()
 	require.ErrorContains(t, err, "unavailable")
 	require.Equal(t, p.NextOffset(), p.GetHWM())
