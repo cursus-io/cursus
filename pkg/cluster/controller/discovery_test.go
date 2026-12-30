@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication"
@@ -405,6 +406,74 @@ func TestServiceDiscoveryLeaderGraceDefersMembershipTransition(t *testing.T) {
 	assert.Equal(t, "active", rm.mockFSM.GetBroker("node2").Status)
 	rm.AssertNotCalled(t, "ApplyCommand", "DEREGISTER", mock.Anything)
 	rm.AssertExpectations(t)
+}
+
+type termDiscoveryRaft struct {
+	*ComprehensiveMockRaftManager
+	term uint64
+}
+
+func (r *termDiscoveryRaft) LeaderTerm() (uint64, bool) {
+	return r.term, r.IsLeader()
+}
+
+func TestServiceDiscoveryReelectionGrace(t *testing.T) {
+	for _, duringRead := range []bool{false, true} {
+		name := "between reconciliations"
+		if duringRead {
+			name = "during configuration read"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rm := &termDiscoveryRaft{&ComprehensiveMockRaftManager{isLeader: true, mockFSM: fsm.NewBrokerFSM(nil, nil)}, 7}
+				require.Nil(t, rm.mockFSM.Apply(&raft.Log{Data: []byte(`REGISTER:{"id":"peer","addr":"localhost:9002","status":"active"}`)}))
+				config := staticConfigurationFuture{configuration: raft.Configuration{Servers: []raft.Server{
+					{ID: "peer", Address: "localhost:9002"},
+				}}}
+				rm.On("GetConfiguration").Return(config).Once()
+				rm.On("ApplyCommand", "DEREGISTER", mock.Anything).Return(nil).Once()
+				sd := NewServiceDiscoveryImpl(rm, "local", "localhost:9001", "")
+				sd.Reconcile()
+				time.Sleep(sd.heartbeatTimeout + time.Second)
+
+				// A short follower interval can pass without any follower reconciliation.
+				if duringRead {
+					rm.On("GetConfiguration").Run(func(mock.Arguments) { rm.term++ }).Return(config).Once()
+					sd.Reconcile()
+					require.Equal(t, "active", rm.mockFSM.GetBroker("peer").Status)
+				} else {
+					rm.term++
+				}
+				rm.On("GetConfiguration").Return(config).Times(3)
+				sd.Reconcile()
+				require.Equal(t, "active", rm.mockFSM.GetBroker("peer").Status)
+				time.Sleep(sd.heartbeatTimeout)
+				sd.Reconcile()
+				require.Equal(t, "active", rm.mockFSM.GetBroker("peer").Status)
+				rm.AssertNotCalled(t, "ApplyCommand", "DEREGISTER", mock.Anything)
+
+				// Same-term ticks must not prolong grace beyond the timeout.
+				time.Sleep(time.Nanosecond)
+				sd.Reconcile()
+				require.Equal(t, "inactive", rm.mockFSM.GetBroker("peer").Status)
+				rm.AssertExpectations(t)
+			})
+		})
+	}
+}
+
+func TestServiceDiscoveryFollowerTickClearsGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rm := &ComprehensiveMockRaftManager{mockFSM: fsm.NewBrokerFSM(nil, nil)}
+		sd := NewServiceDiscoveryImpl(rm, "local", "localhost:9001", "")
+		sd.leaderSince = time.Now()
+		sd.StartReconciler(t.Context())
+		defer sd.StopReconciler()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.True(t, sd.leaderSince.IsZero())
+		rm.AssertNotCalled(t, "GetConfiguration")
+	})
 }
 
 func TestServiceDiscoveryRegistrationGraceDefersInactiveTransitionUntilHeartbeat(t *testing.T) {
