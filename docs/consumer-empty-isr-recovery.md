@@ -47,6 +47,33 @@ A remote metadata store can reuse its existing raw prefix across a clean forward
 
 The process regression issues a read during each clean leader election and retains the existing committed-state comparisons. Explicit loading/redirect responses in the integration client have a bounded 30-second recovery retry budget; ambiguous transport retries and durable membership fences retain their prior rules.
 
+### Activity clocks in legacy checkpoints
+
+A version-2 recovery checkpoint can include the last heartbeat observed by the
+broker that took it. Two brokers may cover different checkpoint cuts and still
+reconstruct the same committed state. If a group has no committed source in
+the replayed suffix, its checkpoint-only `LastActivity` can differ even with
+an identical original history, membership and offsets.
+
+For the empty-ISR replay proof only, the coordinator clears that field in a
+detached export of each such live group after strict replay. Checkpoint
+validation still requires a valid timestamp. The durable checkpoint, live
+activity metrics, session timers and recovery state retain the original value.
+Groups observed in the replayed suffix and compatibility baselines without
+checkpoint cuts keep the existing comparison. The proof still covers
+`LastRebalance`, generations, assignments, registration epochs, committed
+offsets and revisions, reservations, transaction results and source partitions.
+Original-history checks, producer fences, minimum ISR and conflict quarantine
+are unchanged.
+
+This changes the digest for checkpoint-only groups. Coordinate the upgrade
+across all replicas before attempting empty-ISR recovery. Mixing old and
+updated proof producers can still trigger a conflict. An existing quarantine
+continues to fence its recorded authority. Require fresh proofs under the
+normal replicated authority transition and verify the full ISR and committed
+offsets on an isolated copy before resuming producers. Never reset offsets or
+clear a quarantine to make proofs agree.
+
 ## Work scheduling and telemetry
 
 Local proof generation runs independently of heartbeats. A separate consumer recovery worker handles quorum attempts and Raft application. Ordinary replica proof scheduling has its own bounded worker. Local evidence is cached against the authority and storage generations, with per-authority jittered backoff on failure. Candidate scanning uses detached metadata and does not hold the FSM gates during storage generation capture. Verified history scanning limits logical bytes to 8 MiB/s and pages; semantic replay limits decoded data to 8 MiB/s and 4,000 records/s, with a bounded raw transaction/producer witness inventory. These limits measure logical proof work, not physical block-device I/O.

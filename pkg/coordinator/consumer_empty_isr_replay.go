@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/cursus-io/cursus/pkg/types"
 )
@@ -55,7 +56,20 @@ func (w *ConsumerHistoryWork) EmptyISRReplayDigest(reader ConsumerMetadataCommit
 	if err := encoder.Encode("cursus-consumer-empty-isr-replay-v1"); err != nil {
 		return "", err
 	}
-	if err := encoder.Encode(prepared.scratch.ExportState()); err != nil {
+	// Independently captured legacy checkpoints can include heartbeats
+	// received at different times. For a group supplied entirely by that
+	// checkpoint, LastActivity is an observation, not a log transition.
+	// Normalize only the detached proof. Keep the validated checkpoint,
+	// live clocks, rebalance time and all post-cut evidence intact.
+	state := prepared.scratch.ExportState()
+	if len(w.proof.checkpointStartOffsets) != 0 {
+		for name, group := range state {
+			if !group.Deleted && len(prepared.scratch.metadataSources[name]) == 0 {
+				group.LastActivity = time.Time{}
+			}
+		}
+	}
+	if err := encoder.Encode(state); err != nil {
 		return "", err
 	}
 	if err := encoder.Encode(prepared.scratch.metadataSources); err != nil {
