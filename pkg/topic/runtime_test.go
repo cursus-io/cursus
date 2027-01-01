@@ -10,6 +10,7 @@ import (
 func TestTopicManagerRuntimeSnapshot(t *testing.T) {
 	handler := new(MockStorageHandler)
 	handler.On("GetLatestOffset").Return(uint64(4)).Once()
+	handler.On("GetFlushedOffset").Return(uint64(3)).Once()
 	handler.On("GetFirstOffset").Return(uint64(2)).Once()
 	provider := new(MockHandlerProvider)
 	provider.On("GetHandler", "orders", 0).Return(handler, nil).Once()

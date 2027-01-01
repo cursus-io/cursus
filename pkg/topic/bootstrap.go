@@ -353,12 +353,24 @@ func (s *BootstrapSession) ClosedOutcome() BootstrapOutcome {
 // StageBootstrap prepares immutable bytes without acquiring a visibility view.
 // Network transfer belongs outside the exclusive install session.
 func (p *Partition) StageBootstrap(m disk.BootstrapMetadata) (*disk.BootstrapReceiver, error) {
+	return p.stageBootstrap(m, false)
+}
+
+// StageBootstrapOwned prepares a stage the recovery attempt must close with Abort.
+func (p *Partition) StageBootstrapOwned(m disk.BootstrapMetadata) (*disk.BootstrapReceiver, error) {
+	return p.stageBootstrap(m, true)
+}
+
+func (p *Partition) stageBootstrap(m disk.BootstrapMetadata, owned bool) (*disk.BootstrapReceiver, error) {
 	d, ok := p.dh.(*disk.DiskHandler)
 	if !ok {
 		return nil, fmt.Errorf("bootstrap requires disk storage")
 	}
 	if m.Fence.Topic != p.topic || m.Fence.Partition != p.id {
 		return nil, fmt.Errorf("bootstrap partition identity mismatch")
+	}
+	if owned {
+		return d.StageBootstrapOwned(m)
 	}
 	return d.StageBootstrap(m)
 }
@@ -387,15 +399,20 @@ func (s *BootstrapSource) SnapshotReadCut() (*SnapshotReadCut, error) {
 }
 
 func (s *BootstrapSource) Export(ctx context.Context, fence disk.BootstrapFence, catalog []byte) (*disk.BootstrapExport, error) {
-	return s.export(ctx, fence, catalog, false)
+	return s.export(ctx, fence, catalog, s.disk.ExportBootstrapContext)
 }
 
 // ExportOwnedContext leaves cleanup and expiration entirely with the caller.
 func (s *BootstrapSource) ExportOwnedContext(ctx context.Context, fence disk.BootstrapFence, catalog []byte) (*disk.BootstrapExport, error) {
-	return s.export(ctx, fence, catalog, true)
+	return s.export(ctx, fence, catalog, s.disk.ExportBootstrapOwnedContext)
 }
 
-func (s *BootstrapSource) export(ctx context.Context, fence disk.BootstrapFence, catalog []byte, owned bool) (*disk.BootstrapExport, error) {
+// ExportWithHistoryOwnedContext leaves cleanup to the caller and carries certified gap hashes.
+func (s *BootstrapSource) ExportWithHistoryOwnedContext(ctx context.Context, fence disk.BootstrapFence) (*disk.BootstrapExport, error) {
+	return s.export(ctx, fence, nil, s.disk.ExportBootstrapWithHistoryOwnedContext)
+}
+
+func (s *BootstrapSource) export(ctx context.Context, fence disk.BootstrapFence, catalog []byte, exportFn func(context.Context, uint64, uint64, disk.BootstrapFence, []byte) (*disk.BootstrapExport, error)) (*disk.BootstrapExport, error) {
 	if err := s.view.check(); err != nil {
 		return nil, err
 	}
@@ -404,10 +421,6 @@ func (s *BootstrapSource) export(ctx context.Context, fence disk.BootstrapFence,
 	}
 	if err := s.cut.ValidateRaw(ctx); err != nil {
 		return nil, err
-	}
-	exportFn := s.disk.ExportBootstrapContext
-	if owned {
-		exportFn = s.disk.ExportBootstrapOwnedContext
 	}
 	export, err := exportFn(ctx, s.cut.anchor, s.cut.end, fence, catalog)
 	if err != nil {

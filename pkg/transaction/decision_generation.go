@@ -17,6 +17,28 @@ func (m *Manager) CaptureTransactionDecisionGeneration() (uint64, bool) {
 	return generation, generation != math.MaxUint64
 }
 
+// TryCaptureTransactionDecisionGeneration provides the same witness without
+// waiting behind a transaction mutation on latency-sensitive proof publication.
+func (m *Manager) TryCaptureTransactionDecisionGeneration() (uint64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	locked := 0
+	defer func() {
+		for i := locked - 1; i >= 0; i-- {
+			m.shards[i].mu.Unlock()
+		}
+	}()
+	for i := range m.shards {
+		if !m.shards[i].mu.TryLock() {
+			return 0, false
+		}
+		locked++
+	}
+	generation := m.decisionGeneration.Load()
+	return generation, generation != math.MaxUint64
+}
+
 // CheckTransactionDecisionGeneration reports whether a captured token still
 // describes this manager's decision state. It waits for in-flight shard mutations
 // to finish, but does not prevent mutations after it returns. Do not call while

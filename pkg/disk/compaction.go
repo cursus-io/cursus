@@ -307,7 +307,11 @@ func (d *DiskHandler) compactClosedSegment(segment uint64, allowOffsetGaps bool,
 // Callers are the policy/gate-checked ordinary compactor and the separately
 // activated certified consumer-history installer. afterStage is a per-call
 // fault-injection seam, never a package-global hook shared by concurrent tests.
-func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool, remove func(types.DiskMessage) bool, afterStage func(string) error) (_ int, _ int64, _ int64, resultErr error) {
+func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool, remove func(types.DiskMessage) bool, afterStage func(string) error) (int, int64, int64, error) {
+	return d.rewriteClosedSegmentWithEvidence(segment, allowOffsetGaps, remove, afterStage, nil)
+}
+
+func (d *DiskHandler) rewriteClosedSegmentWithEvidence(segment uint64, allowOffsetGaps bool, remove func(types.DiskMessage) bool, afterStage func(string) error, evidence []historyDigest) (_ int, _ int64, _ int64, resultErr error) {
 	stage := func(name string) error {
 		if afterStage != nil {
 			return afterStage(name)
@@ -318,7 +322,7 @@ func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool,
 	indexPath := d.GetIndexPath(segment)
 	logTemp := logPath + ".compacting"
 	indexTemp := indexPath + ".compacting"
-	markerTemp := ""
+	markerTemp, evidenceTemp := "", ""
 	_ = os.Remove(logTemp)
 	_ = os.Remove(indexTemp)
 
@@ -348,6 +352,9 @@ func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool,
 			_ = os.Remove(indexTemp)
 			if markerTemp != "" {
 				_ = os.Remove(markerTemp)
+			}
+			if evidenceTemp != "" {
+				_ = os.Remove(evidenceTemp)
 			}
 		}
 	}()
@@ -431,6 +438,14 @@ func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool,
 	if err := markerFile.Close(); err != nil {
 		return 0, before, after, err
 	}
+	evidencePath := historyDigestPath(logPath, after)
+	if len(evidence) != 0 {
+		evidenceTemp = evidencePath + ".compacting"
+		_ = os.Remove(evidenceTemp)
+		if err := writeHistoryDigests(evidenceTemp, evidence); err != nil {
+			return 0, before, after, err
+		}
+	}
 	if err := stage("marker_synced"); err != nil {
 		return 0, before, after, err
 	}
@@ -461,6 +476,13 @@ func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool,
 	if err := stage("generation_invalidated"); err != nil {
 		return 0, before, after, err
 	}
+	if evidenceTemp != "" {
+		if err := replaceCompactedFile(evidenceTemp, evidencePath); err != nil {
+			return 0, before, after, err
+		}
+	} else if err := os.Remove(evidencePath); err != nil && !os.IsNotExist(err) {
+		return 0, before, after, err
+	}
 	if err := replaceCompactedFile(markerTemp, markerPath); err != nil {
 		return 0, before, after, err
 	}
@@ -481,6 +503,7 @@ func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool,
 	if err := replaceCompactedFile(logTemp, logPath); err != nil {
 		_ = os.Chmod(logPath, originalMode)
 		_ = os.Remove(markerPath)
+		_ = os.Remove(evidencePath)
 		_ = syncDirectory(directory)
 		return 0, before, after, err
 	}
@@ -509,6 +532,8 @@ func (d *DiskHandler) rewriteClosedSegment(segment uint64, allowOffsetGaps bool,
 	if err := stage("directory_synced"); err != nil {
 		return 0, before, after, err
 	}
+	// Only the current size-bound witness is needed after publication.
+	_ = os.Remove(historyDigestPath(logPath, before))
 	return removed, before, after, nil
 }
 
@@ -554,6 +579,9 @@ func loadCompactionMarkers(base string) (map[uint64]int64, error) {
 	prefix := base + "_segment_"
 	const delimiter = ".log.compacted-"
 	for _, path := range paths {
+		if strings.HasSuffix(path, historyDigestSuffix) {
+			continue
+		}
 		remainder := strings.TrimPrefix(path, prefix)
 		separator := strings.Index(remainder, delimiter)
 		if remainder == path || separator <= 0 {
@@ -591,6 +619,23 @@ func loadCompactionMarkers(base string) (map[uint64]int64, error) {
 		}
 		compacted[segment] = expectedSize
 	}
+	currentEvidence := make(map[string]struct{}, len(compacted))
+	for segment, size := range compacted {
+		logPath := fmt.Sprintf("%s_segment_%020d.log", base, segment)
+		currentEvidence[historyDigestPath(logPath, size)] = struct{}{}
+	}
+	for _, path := range paths {
+		if !strings.HasSuffix(path, historyDigestSuffix) {
+			continue
+		}
+		if _, ok := currentEvidence[path]; ok {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		removed = true
+	}
 	if removed {
 		if err := syncDirectory(filepath.Dir(base)); err != nil {
 			return nil, err
@@ -609,7 +654,7 @@ func cleanupCompactionMarkersForLog(logPath string, keepSize int64) error {
 		keepPath = compactionMarkerPath(logPath, keepSize)
 	}
 	for _, path := range paths {
-		if path == keepPath {
+		if path == keepPath || keepPath != "" && path == keepPath+historyDigestSuffix {
 			continue
 		}
 		_ = os.Chmod(path, 0o600)

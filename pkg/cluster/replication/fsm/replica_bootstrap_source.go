@@ -28,6 +28,11 @@ type ReplicaBootstrapSourceTicket struct {
 // EventSourcing uses the definition captured and revalidated by this ticket.
 func (t *ReplicaBootstrapSourceTicket) EventSourcing() bool { return t.definition.EventSourcing }
 
+// IncludesConsumerHistory reports whether the receiver requested a history evidence file.
+func (t *ReplicaBootstrapSourceTicket) IncludesConsumerHistory() bool {
+	return t.request.IncludesConsumerHistory()
+}
+
 // ReplicaBootstrapCapture binds the actual cut and export to their source ticket.
 // Callers cannot supply a different end or manufacture publication authority.
 type ReplicaBootstrapCapture struct {

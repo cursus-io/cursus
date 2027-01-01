@@ -113,3 +113,101 @@ func TestPreparedBootstrapReadViewUsesRetainedMetadata(t *testing.T) {
 	require.NoError(t, s.WithPreparedReadView(func(v *PartitionReadView) error { _, err := v.ReadCommittedMetadata(0, 1); return err }))
 	require.NoError(t, s.Complete(nil))
 }
+
+func TestCommittedMetadataPageBoundsInvisibleTransactionRun(t *testing.T) {
+	messages := make([]types.Message, 0, 258)
+	for offset := uint64(0); offset < 256; offset++ {
+		messages = append(messages, types.Message{Offset: offset, Payload: "aborted", TransactionalID: "tx", Epoch: 1, TransactionState: types.TransactionStateOpen})
+	}
+	messages = append(messages, types.Message{Offset: 256, TransactionalID: "tx", Epoch: 1, TransactionMarker: types.TransactionMarkerAbort})
+	messages = append(messages, types.Message{Offset: 257, Payload: "visible"})
+	storage := &visibilityBenchmarkStorage{messages: messages}
+	p := NewPartition(0, "orders", storage, nil, config.DefaultConfig())
+	t.Cleanup(p.Close)
+	for _, message := range messages {
+		p.indexTransactionMessage(message)
+	}
+	p.SetHWM(258)
+
+	cursor := uint64(0)
+	totalScanned := 0
+	for page := 0; page < 3; page++ {
+		require.NoError(t, p.WithReadView(func(v *PartitionReadView) error {
+			visible, next, scanned, payloadBytes, decodedBytes, err := v.ReadCommittedMetadataPageThrough(cursor, 258, 128, 128, 1<<20)
+			require.NoError(t, err)
+			require.Positive(t, scanned)
+			require.LessOrEqual(t, scanned, 128)
+			require.Greater(t, next, cursor)
+			require.Positive(t, decodedBytes)
+			if page < 2 {
+				require.Empty(t, visible)
+				require.Equal(t, 128*len("aborted"), payloadBytes)
+			} else {
+				require.Len(t, visible, 1)
+				require.Equal(t, "visible", visible[0].Payload)
+			}
+			totalScanned += scanned
+			cursor = next
+			return nil
+		}))
+	}
+	require.Equal(t, 258, totalScanned)
+	require.Equal(t, uint64(258), cursor)
+}
+
+type sparseMetadataPageStorage struct {
+	visibilityBenchmarkStorage
+	end uint64
+}
+
+func (s *sparseMetadataPageStorage) GetLatestOffset() uint64   { return s.end }
+func (s *sparseMetadataPageStorage) GetAbsoluteOffset() uint64 { return s.end }
+func (s *sparseMetadataPageStorage) GetFlushedOffset() uint64  { return s.end }
+func (s *sparseMetadataPageStorage) ReadMessages(offset uint64, max int) ([]types.Message, error) {
+	var result []types.Message
+	for _, message := range s.messages {
+		if message.Offset >= offset && len(result) < max {
+			result = append(result, message)
+		}
+	}
+	return result, nil
+}
+
+func TestCommittedMetadataPageScansRetainedRecordsAcrossLargeHoles(t *testing.T) {
+	const end = 100000
+	storage := &sparseMetadataPageStorage{visibilityBenchmarkStorage: visibilityBenchmarkStorage{messages: []types.Message{
+		{Offset: 0, Payload: "registration"},
+		{Offset: 99999, Payload: "latest"},
+		{Offset: 100000, Payload: "uncommitted"},
+	}}, end: end + 1}
+	p := NewPartition(0, "orders", storage, nil, config.DefaultConfig())
+	t.Cleanup(p.Close)
+	p.SetHWM(end)
+	require.NoError(t, p.WithReadView(func(v *PartitionReadView) error {
+		messages, next, scanned, _, _, err := v.ReadCommittedMetadataPageThrough(0, end, 128, 128, 1<<20)
+		require.NoError(t, err)
+		require.Equal(t, uint64(end), next)
+		require.LessOrEqual(t, scanned, 3)
+		require.Len(t, messages, 2)
+		require.Equal(t, uint64(99999), messages[1].Offset)
+
+		// Exercise the former logical-window paging algorithm on exactly the
+		// same storage and committed visibility boundary.
+		var legacyPages, legacyScanned int
+		for cursor := uint64(0); cursor < end; {
+			window := min(cursor+128, uint64(end))
+			_, _, count, _, advanced, err := v.readCommittedMetadataWindow(cursor, window, end, 128, 1<<20, 0)
+			require.NoError(t, err)
+			if advanced == cursor {
+				advanced = window
+			}
+			legacyScanned += count
+			legacyPages++
+			cursor = advanced
+		}
+		require.Greater(t, legacyScanned, 500)
+		t.Logf("sparse cut=%d former_pages=%d former_decoded=%d incremental_pages=1 incremental_decoded=%d",
+			end, legacyPages, legacyScanned, scanned)
+		return nil
+	}))
+}

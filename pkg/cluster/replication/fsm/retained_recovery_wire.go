@@ -13,8 +13,14 @@ func validRetainedPrefix(p *disk.RetainedPrefix) bool {
 	if p == nil || p.Version != 1 || p.Start > p.End || len(p.Digest) != 64 {
 		return false
 	}
-	_, err := hex.DecodeString(p.Digest)
-	return err == nil
+	if _, err := hex.DecodeString(p.Digest); err != nil {
+		return false
+	}
+	if p.HistoryDigest == "" {
+		return true
+	}
+	_, err := hex.DecodeString(p.HistoryDigest)
+	return len(p.HistoryDigest) == 64 && err == nil
 }
 
 // Zero is a meaningful bound; omitted and null fields must not manufacture an

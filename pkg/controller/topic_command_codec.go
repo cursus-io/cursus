@@ -68,6 +68,14 @@ func parseTopicDefinitionPatch(args map[string]string) (topic.DefinitionPatch, s
 		}
 		patch.AggregateReplay = &parsed
 	}
+	if value, ok := args["snapshot_retention"]; ok {
+		switch value {
+		case "off", "state":
+			patch.SnapshotRetention = &value
+		default:
+			return patch, fmt.Sprintf("ERROR: invalid_snapshot_retention value=%q", value)
+		}
+	}
 	if value, ok := args["min_in_sync_replicas"]; ok {
 		parsed, err := strconv.Atoi(value)
 		if err != nil || parsed < 1 {

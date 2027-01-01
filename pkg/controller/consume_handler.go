@@ -185,7 +185,10 @@ func (ch *CommandHandler) readFromTopicBounded(topicName string, cArgs CommonArg
 			currentOffset = cached
 		}
 	} else if !found {
-		currentOffset = resetConsumerOffset(p, cArgs)
+		currentOffset, err = resetConsumerOffset(p, topicName, cArgs)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	// A cooperative worker retains its fetch position across connections.
 	// The committed offset can lag while its previous batch is being persisted;

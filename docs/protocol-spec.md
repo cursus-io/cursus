@@ -593,6 +593,11 @@ OK topic=<name> partitions=<N> offsets=P0:earliest=<N>:latest=<N>:leo=<N>:hwm=<N
 
 `LIST_OFFSETS` returns the broker-side offset range for retained records. `earliest` is the first retained offset. `latest` is the next readable committed offset and is the value clients should use for `autoOffsetReset=latest`. `leo` is the partition log end offset, and `hwm` is the high-water mark before the broker caps reads to the flushed durable tail. A single `partition=` returns only that partition.
 
+The response describes the contacted broker's local replica. For a leader
+observation, query the current partition leader. If any requested range is
+unavailable, the whole command fails without returning partial offsets.
+Retry after recovery and preserve the previous position.
+
 Errors:
 
 ```text
@@ -600,6 +605,7 @@ ERROR: missing_topic command=LIST_OFFSETS
 ERROR: topic_not_found topic=<name>
 ERROR: invalid_partition command=LIST_OFFSETS
 ERROR: partition_not_found partition=<N>
+ERROR: partition_recovery_pending topic=<name> partition=<N>
 ```
 
 **FETCH_OFFSET**

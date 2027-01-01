@@ -47,7 +47,7 @@ func TestConsumerHistoryPublicationYieldsAndCancels(t *testing.T) {
 }
 
 func TestConsumerHistoryControllerPublishesAndRestores(t *testing.T) {
-	for _, mode := range []string{"local", "nonreplica", "transactions"} {
+	for _, mode := range []string{"local", "nonreplica", "transactions", "multi_source"} {
 		t.Run(mode, func(t *testing.T) { testConsumerHistoryController(t, mode) })
 	}
 }
@@ -136,6 +136,19 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 	metadata := state.GetPartitionMetadata(config.ConsumerOffsetsTopicName + "-0")
 	metadata.CommittedHWM = end
 	applyProjectionMetadata(t, state, 0, metadata)
+	if mode == "multi_source" {
+		// An ordinary registration on the second partition puts the group
+		// on both sources while the offsets history is on the first.
+		registration := coordinator.ConsumerMetadataRecord{Version: 1, Type: coordinator.ConsumerMetadataRecordRegistration, Group: "g", Topic: "orders", Epoch: 1, PartitionCount: 1, Timestamp: time.Unix(1, 0)}
+		other, err := tm.GetTopic(config.ConsumerOffsetsTopicName).GetPartition(1)
+		require.NoError(t, err)
+		require.NoError(t, other.ReplicaAppend([]types.Message{consumerMetadataMessage(t, registration, 0)}))
+		other.FlushDisk()
+		require.NoError(t, other.ApplyReplicaHWM(1))
+		m := state.GetPartitionMetadata(config.ConsumerOffsetsTopicName + "-1")
+		m.CommittedHWM = 1
+		applyProjectionMetadata(t, state, 1, m)
+	}
 	var stages int
 	if remote {
 		require.Nil(t, state.Apply(&raft.Log{Data: []byte(`REGISTER:{"id":"remote","addr":"127.0.0.1:7001","status":"active","incarnation_id":"remote-process","lifecycle_protocol":10,"recovery_protocol":2}`)}))
@@ -163,14 +176,34 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 	require.Equal(t, "activation_pending", result.SkippedReason)
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_ROUTING_ACTIVATE:{"voters":["local"]}`)}))
 	require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_HISTORY_ACTIVATE:{"voters":["local"]}`)}))
+	require.NoError(t, h.refreshLocalGroupRecovery())
 	if mode == "transactions" {
 		_, err := h.compactConsumerHistory(context.Background(), &cursor)
 		require.ErrorContains(t, err, "consumer transaction history activation pending")
 		require.Nil(t, state.Apply(&raft.Log{Data: []byte(`CONSUMER_TRANSACTION_HISTORY_ACTIVATE:{"voters":["local"]}`)}))
 	}
+	if mode == "transactions" {
+		metadata, err := state.ConsumerMetadataRecoverySnapshot()
+		require.NoError(t, err)
+		scanPlan, err := h.prepareConsumerRecoveryPlan(context.Background(), metadata, -1, false)
+		require.NoError(t, err)
+		source := newConsumerHistoryPagedSource(context.Background(), h, scanPlan)
+		source.budget.recordsPerSecond, source.budget.bytesPerSecond = 1<<30, 1<<30
+		page, err := source.ReadRawConsumerMetadataIndex(0, 0, 1024)
+		require.NoError(t, err)
+		require.Len(t, page, consumerHistoryScanPageRecords, "one read must be a bounded page")
+		require.NoError(t, p.WithConsumerHistoryInstallation(context.Background(), func(*topic.PartitionReadView, func(disk.ConsumerHistorySegment, disk.ConsumerHistoryRemovalCertificate) (disk.CompactionResult, error)) error {
+			return nil
+		}), "the scan must release all read views before the next page")
+		scanPlan.close()
+	}
 	before := c.ExportState()
 	var removed int
-	for i := 0; i < 40; i++ {
+	passes := 40
+	if mode == "multi_source" {
+		passes = 1
+	}
+	for i := 0; i < passes; i++ {
 		result, err = h.compactConsumerHistory(context.Background(), &cursor)
 		require.NoError(t, err)
 		removed += result.RecordsRemoved
@@ -197,6 +230,10 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 	}
 	require.NoError(t, h.recoverDistributedConsumerMetadata(context.Background(), true))
 	require.False(t, c.RecoverySnapshot().IndexHit)
+	epoch := c.GetRegistrationEpoch("g")
+	require.EqualValues(t, 1, epoch)
+	cold := c.RecoverySnapshot()
+	t.Logf("cold recovery: replayed=%d source_records=%d source_payload_bytes=%d index_read_bytes=%d index_write_bytes=%d", cold.ReplayedRecords, cold.IndexSourceRecords, cold.IndexSourcePayloadBytes, cold.IndexReadBytes, cold.IndexWriteBytes)
 	value, ok := c.GetOffset("g", "orders", 0)
 	require.True(t, ok)
 	require.Equal(t, uint64(100), value)
@@ -208,6 +245,8 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 		require.True(t, status.IndexHit)
 		require.Positive(t, status.IndexTransactionChecks)
 		require.Zero(t, status.IndexSourceRecords)
+		require.Zero(t, status.IndexSourcePayloadBytes)
+		t.Logf("index hit: transaction_checks=%d read_bytes=%d write_bytes=%d", status.IndexTransactionChecks, status.IndexReadBytes, status.IndexWriteBytes)
 		value, ok = c.GetOffset("g", "orders", 0)
 		require.True(t, ok)
 		require.Equal(t, uint64(100), value)
@@ -222,7 +261,9 @@ func testConsumerHistoryController(t *testing.T, mode string) {
 	require.NoError(t, state.ReconcileTopicMaterializations())
 	require.NoError(t, state.FinalizeRecoveredPartitions())
 	require.NoError(t, h.RecoverDistributedConsumerMetadata(context.Background()))
-	value, ok = c.GetOffset("g", "orders", 0)
+	require.Equal(t, epoch, c.GetRegistrationEpoch("g"))
+	value, ok, err = c.GetStableOffset("g", "orders", 0)
+	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, uint64(100), value)
 }

@@ -122,14 +122,14 @@ the lifetime or payload transfer time of a stream.
 | `cursus_broker_partitions` | Partitions loaded on this broker |
 | `cursus_partition_log_start_offset{topic,partition}` | Earliest retained offset |
 | `cursus_partition_log_end_offset{topic,partition}` | Next allocated offset |
-| `cursus_partition_high_watermark{topic,partition}` | Next offset visible to committed readers |
+| `cursus_partition_high_watermark{topic,partition}` | Local committed high watermark before flush and transaction visibility limits |
 | `cursus_streams_active` | Registered streaming consumers |
 | `cursus_storage_handlers` | Open partition storage handlers |
 | `cursus_storage_segments` | Segment files represented by open handlers |
 | `cursus_storage_bytes` | Segment and offset-index bytes represented by open handlers |
 | `cursus_storage_pending_writes` | Messages queued for disk writes |
 | `cursus_storage_active_readers` | Current segment readers |
-| `cursus_storage_stat_failures` | `0` in a valid runtime observation; failed measurements invalidate the snapshot and omit this series |
+| `cursus_storage_stat_failures` | `0` in a valid storage observation; failed measurements invalidate the storage snapshot and omit this series |
 | `cursus_storage_segment_cache_entries` | Memory-mapped segment readers retained by open handlers |
 | `cursus_storage_segment_cache_hits` | Cache hits accumulated by open handlers |
 | `cursus_storage_segment_cache_misses` | Cache misses accumulated by open handlers |
@@ -141,9 +141,11 @@ the lifetime or payload transfer time of a stream.
 or free-space telemetry; collect those values with the node or container
 runtime exporter.
 
-Runtime metrics use background snapshots. Initial, failed, expired or over-budget
-observations omit their values; missing series must not be interpreted as zero.
-Use `cursus_observation_valid{component=~"readiness|runtime|process"}`,
+Runtime metrics, including coordinator and consumer lag metrics, and storage
+file and capacity metrics have independent background snapshots. Initial, failed,
+expired or over-budget observations omit their values; missing series must not
+be interpreted as zero.
+Use `cursus_observation_valid{component=~"readiness|runtime|storage|process"}`,
 `cursus_observation_stale`, `cursus_observation_timed_out`,
 `cursus_observation_in_progress` and `cursus_observation_last_failed` to distinguish
 observation health from broker health. Completion timestamp, age and last-failure
@@ -181,7 +183,7 @@ In diagnostics-only mode, `/ready` includes the retained `consumer_metadata` fai
 | `cursus_consumer_group_generation{group,topic}` | Gauge / generation | Authoritative coordinator's current group generation |
 | `cursus_consumer_group_assigned_partitions{group,topic}` | Gauge / partitions | Authoritative coordinator's assignments held by active members |
 | `cursus_consumer_group_committed_offset{group,topic,partition}` | Gauge / offsets | Known durable next offset on the authoritative coordinator, with an observed local partition |
-| `cursus_consumer_group_lag{group,topic,partition}` | Gauge / messages | Authoritative `max(HWM - committedNextOffset, 0)`; absent when an input is unknown |
+| `cursus_consumer_group_lag{group,topic,partition}` | Gauge / offsets | `max(local HWM - committedNextOffset, 0)` on the coordinator, absent when an input is unknown |
 | `cursus_consumer_group_offset_out_of_range{group,topic,partition}` | Gauge / boolean | Authoritative commit is below local log start or above local HWM; absent when an input is unknown |
 | `cursus_storage_filesystem_free_bytes` | Gauge / bytes | Space currently available on the filesystem containing `log_dir` |
 | `cursus_storage_filesystem_total_bytes` | Gauge / bytes | Total capacity of the filesystem containing `log_dir` |
@@ -190,6 +192,14 @@ In diagnostics-only mode, `/ready` includes the retained `consumer_metadata` fai
 | `cursus_broker_request_bytes_inflight` | Gauge / bytes | Reserved encoded and decoded request payload memory |
 | `cursus_broker_request_admission_waiters` | Gauge / connections | Connections blocked before payload allocation by their listener's request budget |
 | `cursus_broker_request_admission_rejections_total{reason}` | Counter / requests | Admission failures caused by `bytes` or connection `context` cancellation |
+
+When recovery fences a local partition, its HWM is unknown, or the sampler
+cannot acquire the partition read lock immediately, the broker omits that
+partition's log start, log end, HWM, lag and out-of-range gauges for the sample.
+The known committed offset remains available on the coordinator. Treat missing
+series as unknown. A readable but lagging replica can still report an offset
+above its local HWM. Compare it with the current leader and Raft committed
+HWM before inferring a lost prefix. See [offset boundaries](../consumer-offset-boundaries.md).
 
 In standalone mode the local coordinator is authoritative. In distributed
 mode, replicated membership can remain present on a broker that no longer owns

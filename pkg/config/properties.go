@@ -32,6 +32,13 @@ type SASLUser struct {
 	Permissions []string `yaml:"permissions,omitempty" json:"permissions,omitempty"`
 }
 
+// TransactionMarkerOffset opts one read-committed group and topic into
+// acknowledging a verified COMMIT marker with its preceding delivery.
+type TransactionMarkerOffset struct {
+	Group string `yaml:"group" json:"group"`
+	Topic string `yaml:"topic" json:"topic"`
+}
+
 type ConsumerGroupConfig struct {
 	Name            string         `yaml:"name" json:"name"`
 	ConsumerCount   int            `yaml:"consumer_count" json:"consumer_count"`
@@ -125,12 +132,17 @@ type Config struct {
 	MaxTransactionOffsets        int   `yaml:"max_transaction_offsets" json:"max.transaction.offsets"`
 
 	// consumer
-	ConsumerCooperativeEnabled       bool                  `yaml:"consumer_cooperative_enabled" json:"consumer.cooperative.enabled"`
-	ConsumerHistoryCompactionEnabled bool                  `yaml:"consumer_history_compaction_enabled" json:"consumer.history.compaction.enabled"`
-	ConsumerRecoveryIndexEnabled     bool                  `yaml:"consumer_recovery_index_enabled" json:"consumer.recovery.index.enabled"`
-	ConsumerSessionTimeoutMS         int                   `yaml:"consumer_session_timeout_ms" json:"consumer.session.timeout.ms"`
-	ConsumerHeartbeatCheckMS         int                   `yaml:"consumer_heartbeat_check_ms" json:"consumer.heartbeat.check.ms"`
-	StaticConsumerGroups             []ConsumerGroupConfig `yaml:"static_consumer_groups" json:"static_consumer_groups"`
+	ConsumerCooperativeEnabled          bool                  `yaml:"consumer_cooperative_enabled" json:"consumer.cooperative.enabled"`
+	ConsumerHistoryCompactionEnabled    bool                  `yaml:"consumer_history_compaction_enabled" json:"consumer.history.compaction.enabled"`
+	ConsumerEmptyISRRecoveryEnabled     bool                  `yaml:"consumer_empty_isr_recovery_enabled" json:"consumer.empty.isr.recovery.enabled"`
+	ConsumerHistoryScanRecordsPerSecond int                   `yaml:"consumer_history_scan_records_per_second" json:"consumer.history.scan.records.per.second"`
+	ConsumerHistoryScanBytesPerSecond   int                   `yaml:"consumer_history_scan_bytes_per_second" json:"consumer.history.scan.bytes.per.second"`
+	ConsumerRecoveryIndexEnabled        bool                  `yaml:"consumer_recovery_index_enabled" json:"consumer.recovery.index.enabled"`
+	ConsumerSessionTimeoutMS            int                   `yaml:"consumer_session_timeout_ms" json:"consumer.session.timeout.ms"`
+	ConsumerHeartbeatCheckMS            int                   `yaml:"consumer_heartbeat_check_ms" json:"consumer.heartbeat.check.ms"`
+	StaticConsumerGroups                []ConsumerGroupConfig `yaml:"static_consumer_groups" json:"static_consumer_groups"`
+
+	TransactionMarkerOffsets []TransactionMarkerOffset `yaml:"transaction_marker_offsets,omitempty" json:"transaction_marker_offsets,omitempty"`
 
 	// network
 	MaxClientConnections    int                  `yaml:"max_client_connections" json:"max.client.connections"`
@@ -250,8 +262,10 @@ func DefaultConfig() *Config {
 			MaxTransactionOffsets:        10000,
 
 			// consumer
-			ConsumerSessionTimeoutMS: 10000,
-			ConsumerHeartbeatCheckMS: 5000,
+			ConsumerSessionTimeoutMS:            10000,
+			ConsumerHeartbeatCheckMS:            5000,
+			ConsumerHistoryScanRecordsPerSecond: 2000,
+			ConsumerHistoryScanBytesPerSecond:   4 << 20,
 
 			// network
 			MaxClientConnections:    1000,
@@ -383,6 +397,9 @@ func LoadConfig() (*Config, error) {
 	flag.BoolVar(&cfg.ConsumerCooperativeEnabled, "consumer-cooperative-enabled", cfg.ConsumerCooperativeEnabled, "Enable cooperative consumer groups after cluster capability activation")
 	flag.IntVar(&cfg.ConsumerSessionTimeoutMS, "consumer-session-timeout", cfg.ConsumerSessionTimeoutMS, "Session timeout")
 	flag.BoolVar(&cfg.ConsumerHistoryCompactionEnabled, "consumer-history-compaction", cfg.ConsumerHistoryCompactionEnabled, "Activate certified consumer history compaction after all brokers support it")
+	flag.BoolVar(&cfg.ConsumerEmptyISRRecoveryEnabled, "consumer-empty-isr-recovery", cfg.ConsumerEmptyISRRecoveryEnabled, "Activate certified consumer empty ISR recovery and issue empty ISR proofs; certified readmission remains required after activation")
+	flag.IntVar(&cfg.ConsumerHistoryScanRecordsPerSecond, "consumer-history-scan-records-per-second", cfg.ConsumerHistoryScanRecordsPerSecond, "Maximum consumer history certification source records read per second")
+	flag.IntVar(&cfg.ConsumerHistoryScanBytesPerSecond, "consumer-history-scan-bytes-per-second", cfg.ConsumerHistoryScanBytesPerSecond, "Maximum consumer history certification key and payload bytes read per second")
 	flag.BoolVar(&cfg.ConsumerRecoveryIndexEnabled, "consumer-recovery-index", cfg.ConsumerRecoveryIndexEnabled, "Enable the disposable local consumer replay index")
 	flag.IntVar(&cfg.ConsumerHeartbeatCheckMS, "consumer-heartbeat-check", cfg.ConsumerHeartbeatCheckMS, "Heartbeat check")
 	flag.IntVar(&cfg.MaxClientConnections, "max-client-connections", cfg.MaxClientConnections, "Maximum concurrently serviced client connections")
@@ -576,6 +593,9 @@ func LoadConfig() (*Config, error) {
 	overrideEnvBool(&cfg.ConsumerCooperativeEnabled, "CONSUMER_COOPERATIVE_ENABLED")
 	overrideEnvInt(&cfg.ConsumerSessionTimeoutMS, "CONSUMER_SESSION_TIMEOUT")
 	overrideEnvBool(&cfg.ConsumerHistoryCompactionEnabled, "CONSUMER_HISTORY_COMPACTION_ENABLED")
+	overrideEnvBool(&cfg.ConsumerEmptyISRRecoveryEnabled, "CONSUMER_EMPTY_ISR_RECOVERY_ENABLED")
+	overrideEnvInt(&cfg.ConsumerHistoryScanRecordsPerSecond, "CONSUMER_HISTORY_SCAN_RECORDS_PER_SECOND")
+	overrideEnvInt(&cfg.ConsumerHistoryScanBytesPerSecond, "CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND")
 	overrideEnvBool(&cfg.ConsumerRecoveryIndexEnabled, "CONSUMER_RECOVERY_INDEX_ENABLED")
 	overrideEnvInt(&cfg.ConsumerHeartbeatCheckMS, "CONSUMER_HEARTBEAT_CHECK")
 	overrideEnvBool(&cfg.UseTLS, "USE_TLS")

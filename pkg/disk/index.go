@@ -15,6 +15,39 @@ import (
 	"golang.org/x/exp/mmap"
 )
 
+// periodicIndexSync covers only the active index. Its lifetime is the periodic
+// worker's; reopening, rewriting, or appending index entries invalidates it.
+type periodicIndexSync struct {
+	file            *os.File
+	revision, bytes uint64
+}
+
+// syncCurrentIndexLocked requires both mu and ioMu. Buffered writes and
+// terminal write failures preclude reuse even when the byte position matches.
+func (d *DiskHandler) syncCurrentIndexLocked(proof *periodicIndexSync, syncFile func(*os.File) error) error {
+	if d.indexFile == nil {
+		*proof = periodicIndexSync{}
+		return nil
+	}
+	current := periodicIndexSync{
+		file:     d.indexFile,
+		revision: d.contentRevision,
+		bytes:    d.indexBytesWritten,
+	}
+	clean := d.indexWriter == nil || d.indexWriter.Buffered() == 0
+	if clean && *proof == current && d.writeAvailabilityError() == nil {
+		return nil
+	}
+	*proof = periodicIndexSync{}
+	if err := syncFile(d.indexFile); err != nil {
+		return err
+	}
+	if clean && d.writeAvailabilityError() == nil {
+		*proof = current
+	}
+	return nil
+}
+
 func (d *DiskHandler) openIndexFiles() error {
 	if d.indexFile != nil {
 		if err := d.indexFile.Close(); err != nil {

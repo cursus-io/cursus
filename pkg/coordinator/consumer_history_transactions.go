@@ -24,11 +24,44 @@ type historyTransactionKey struct {
 }
 
 type historyTransaction struct {
-	intents []types.Message
-	markers []types.Message
+	intents []historyTransactionIntent
+	markers []historyTransactionControl
 }
 
-// PermitsTransactionRemoval is consumed only together with RemovedRecords by
+type historyTransactionIntent struct {
+	removal          types.ConsumerHistoryRemoval
+	producer         string
+	coordinatorEpoch int64
+	valid            bool
+}
+
+type historyTransactionControl struct {
+	removal          types.ConsumerHistoryRemoval
+	producer         string
+	marker           string
+	coordinatorEpoch int64
+}
+
+func newHistoryTransactionIntent(m types.Message) (historyTransactionIntent, error) {
+	removal, err := types.NewConsumerHistoryRemoval(m)
+	if err != nil {
+		return historyTransactionIntent{}, err
+	}
+	record, versioned, decodeErr := decodeConsumerMetadataRecord(m.Payload)
+	valid := decodeErr == nil && versioned && record.Version == ConsumerMetadataRecordVersionTransactionHistory &&
+		record.CoordinatorEpoch > 0 && m.TransactionState == types.TransactionStateOpen && m.Key == consumerMetadataRecordKey(record)
+	return historyTransactionIntent{removal, m.ProducerID, record.CoordinatorEpoch, valid}, nil
+}
+
+func newHistoryTransactionControl(m types.Message) (historyTransactionControl, error) {
+	removal, err := types.NewConsumerHistoryRemoval(m)
+	if err != nil {
+		return historyTransactionControl{}, err
+	}
+	return historyTransactionControl{removal, m.ProducerID, m.TransactionMarker, m.ControlBatchCoordinatorEpoch}, nil
+}
+
+// PermitsTransactionRemoval is consumed only together with Removals by
 // the checked storage installer. It never grants permission for a generic key
 // compactor or a new removal list.
 func (p *ConsumerHistoryCompactionPlan) PermitsTransactionRemoval(m types.Message) bool {
@@ -51,15 +84,13 @@ func historyTransactionOf(m types.Message) historyTransactionKey {
 func (p *ConsumerHistoryCompactionPlan) selectRetiredTransactions(transactions map[historyTransactionKey]*historyTransaction, keep map[uint64]bool) {
 	anchors := make(map[string]consumerHistoryTransactionFence)
 	for key, tx := range transactions {
-		for _, m := range tx.intents {
-			r, versioned, err := decodeConsumerMetadataRecord(m.Payload)
-			if err != nil || !versioned || r.Version != ConsumerMetadataRecordVersionTransactionHistory || r.CoordinatorEpoch <= 0 ||
-				m.TransactionState != types.TransactionStateOpen || m.Key != consumerMetadataRecordKey(r) {
+		for _, intent := range tx.intents {
+			if !intent.valid {
 				continue
 			}
 			old, exists := anchors[key.id]
-			if !exists || m.Epoch > old.epoch || m.Epoch == old.epoch && m.Offset > old.offset {
-				anchors[key.id] = consumerHistoryTransactionFence{m.ProducerID, m.Epoch, m.Offset}
+			if !exists || key.epoch > old.epoch || key.epoch == old.epoch && intent.removal.Offset > old.offset {
+				anchors[key.id] = consumerHistoryTransactionFence{intent.producer, key.epoch, intent.removal.Offset}
 			}
 		}
 	}
@@ -76,19 +107,17 @@ func (p *ConsumerHistoryCompactionPlan) selectRetiredTransactions(transactions m
 		valid := true
 		seen := make(map[int64]bool)
 		for _, control := range tx.markers {
-			if control.Offset >= fence.offset || control.ControlBatchCoordinatorEpoch <= 0 ||
-				control.ProducerID != fmt.Sprintf("txn-history:%s:%s", key.id, control.TransactionMarker) ||
-				control.TransactionMarker != marker.TransactionMarker || seen[control.ControlBatchCoordinatorEpoch] {
+			if control.removal.Offset >= fence.offset || control.coordinatorEpoch <= 0 ||
+				control.producer != fmt.Sprintf("txn-history:%s:%s", key.id, control.marker) ||
+				control.marker != marker.marker || seen[control.coordinatorEpoch] {
 				valid = false
 				break
 			}
-			seen[control.ControlBatchCoordinatorEpoch] = true
+			seen[control.coordinatorEpoch] = true
 		}
 		for _, intent := range tx.intents {
-			r, versioned, err := decodeConsumerMetadataRecord(intent.Payload)
-			if err != nil || !versioned || r.Version != ConsumerMetadataRecordVersionTransactionHistory || r.CoordinatorEpoch <= 0 ||
-				r.CoordinatorEpoch > marker.ControlBatchCoordinatorEpoch || intent.ProducerID != fence.producer ||
-				intent.TransactionState != types.TransactionStateOpen || intent.Offset >= marker.Offset || intent.Key != consumerMetadataRecordKey(r) {
+			if !intent.valid || intent.coordinatorEpoch > marker.coordinatorEpoch || intent.producer != fence.producer ||
+				intent.removal.Offset >= marker.removal.Offset {
 				valid = false
 				break
 			}
@@ -99,17 +128,17 @@ func (p *ConsumerHistoryCompactionPlan) selectRetiredTransactions(transactions m
 		allRemoved := true
 		used := false
 		for _, intent := range tx.intents {
-			if intent.Offset < p.first || intent.Offset >= p.end || keep[intent.Offset] {
+			if intent.removal.Offset < p.first || intent.removal.Offset >= p.end || keep[intent.removal.Offset] {
 				allRemoved = false
 				continue
 			}
-			p.removed = append(p.removed, intent)
+			p.removed = append(p.removed, intent.removal)
 			used = true
 		}
 		if allRemoved {
 			for _, control := range tx.markers {
-				if control.Offset >= p.first && control.Offset < p.end && !keep[control.Offset] {
-					p.removed = append(p.removed, control)
+				if control.removal.Offset >= p.first && control.removal.Offset < p.end && !keep[control.removal.Offset] {
+					p.removed = append(p.removed, control.removal)
 					used = true
 				}
 			}

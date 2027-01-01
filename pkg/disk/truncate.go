@@ -125,6 +125,9 @@ func (d *DiskHandler) truncateTo(ctx context.Context, nextOffset uint64, token *
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if d.contentPins != 0 {
+		return ErrContentGenerationPinned
+	}
 	started = true
 	if err := d.advanceContentGenerationLocked(); err != nil {
 		return err

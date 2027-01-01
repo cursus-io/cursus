@@ -181,6 +181,52 @@ func (p *Partition) ValidateReplicaCatchupEligibility(leader int, lifecycle, hwm
 	return p.CheckReplicaContentGeneration(context.Background(), p.replicaWitness.request.generation)
 }
 
+// TryCheckReplicaCatchupWitness validates scalar receiver eligibility without
+// waiting on storage. The caller separately pins the same disk generation.
+func (p *Partition) TryCheckReplicaCatchupWitness(leader int, lifecycle, hwm uint64, generation disk.ContentGeneration) bool {
+	if !p.mu.TryRLock() {
+		return false
+	}
+	defer p.mu.RUnlock()
+	if !p.recoveryMu.TryRLock() {
+		return false
+	}
+	defer p.recoveryMu.RUnlock()
+	return p.replicaVerified && p.reconciliationErr == nil && p.replicaWitness != nil &&
+		p.replicaWitness.request.generation == generation && p.validateWitnessLocked(p.replicaWitness, leader, lifecycle, hwm, 0) == nil
+}
+
+// TryReplicaCatchupVerified keeps ordinary proof enumeration from waiting on
+// storage while the caller owns FSM lifecycle/materialization gates.
+func (p *Partition) TryReplicaCatchupVerified(leader int, lifecycle, hwm uint64) bool {
+	if !p.mu.TryRLock() {
+		return false
+	}
+	defer p.mu.RUnlock()
+	if !p.recoveryMu.TryRLock() {
+		return false
+	}
+	defer p.recoveryMu.RUnlock()
+	if !p.replicaVerified || p.reconciliationErr != nil || p.replicaWitness == nil || p.validateWitnessLocked(p.replicaWitness, leader, lifecycle, hwm, 0) != nil {
+		return false
+	}
+	return disk.TryPublishIfContentGenerations([]disk.ContentGeneration{p.replicaWitness.request.generation}, func() {}) == nil
+}
+
+// TryReplicaProofBoundary checks only local scalar state; a separate disk
+// generation check is required for prefix publication.
+func (p *Partition) TryReplicaProofBoundary(leo, hwm uint64) bool {
+	if !p.mu.TryRLock() {
+		return false
+	}
+	defer p.mu.RUnlock()
+	if !p.recoveryMu.TryRLock() {
+		return false
+	}
+	defer p.recoveryMu.RUnlock()
+	return !p.closed && !p.snapshotRecovery && p.LEO.Load() == leo && p.HWM == hwm && p.reconciliationErr == nil && p.replicaRecoveryErrorLocked() == nil
+}
+
 // ReplicaRepairGeneration returns the verified disk identity under the existing
 // read-view/FSM scope. It does not itself make a later replay publication atomic.
 func (v *PartitionReadView) ReplicaRepairGeneration(leader int, lifecycle, hwm, repair uint64) (disk.ContentGeneration, error) {

@@ -341,7 +341,7 @@ func TestEmptyISRRecoveryKeepsTailWithoutCurrentAuthority(t *testing.T) {
 	t.Run("leadership changed during proof", func(t *testing.T) {
 		state, partition := emptyISRReplicaWithTail(t, "uncommitted")
 		ctx := context.Background()
-		candidates, err := state.emptyISRProofCandidates(ctx, "node-1")
+		candidates, err := state.emptyISRProofCandidates(ctx, "node-1", false)
 		require.NoError(t, err)
 		require.Len(t, candidates, 1)
 		state.partitionMetadata["orders-0"].LeaderEpoch++
@@ -353,7 +353,7 @@ func TestEmptyISRRecoveryKeepsTailWithoutCurrentAuthority(t *testing.T) {
 	t.Run("local generation changed at the same offsets", func(t *testing.T) {
 		state, partition := emptyISRReplicaWithTail(t, "old tail")
 		ctx := context.Background()
-		candidates, err := state.emptyISRProofCandidates(ctx, "node-1")
+		candidates, err := state.emptyISRProofCandidates(ctx, "node-1", false)
 		require.NoError(t, err)
 		require.Len(t, candidates, 1)
 		require.NoError(t, partition.TruncateReplicaTail(1))

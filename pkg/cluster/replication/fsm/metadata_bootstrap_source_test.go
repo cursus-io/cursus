@@ -436,3 +436,30 @@ func TestMetadataBootstrapExportDoesNotHoldFSMGates(t *testing.T) {
 	close(release)
 	require.NoError(t, <-done)
 }
+
+func TestMetadataBootstrapCleanLeaderHandoffRevalidatesPrefix(t *testing.T) {
+	f, _, _, r := metadataSourceFSM(t)
+	ticket, err := f.PrepareMetadataBootstrapSource(context.Background(), r.Source, r, nil)
+	require.NoError(t, err)
+	prior := publishMetadataTicket(t, f, ticket)
+	meta := f.partitionMetadata[r.Topic+"-0"]
+	meta.Replicas = append(meta.Replicas, r.Requester.BrokerID)
+	meta.ISR = append(meta.ISR, r.Requester.BrokerID)
+	meta.Leader, meta.LeaderEpoch = r.Requester.BrokerID, meta.LeaderEpoch+1
+	r.Leader, r.LeaderEpoch = meta.Leader, meta.LeaderEpoch
+	r.PriorCertificateID, r.SuffixStart = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", prior.end
+	// The old ticket no longer has authority. A fresh request from the
+	// same still-in-ISR storage generation can reuse its immutable bytes.
+	require.ErrorIs(t, f.WithMetadataBootstrapSourceFence(t.Context(), ticket, func(*MetadataBootstrapPublication) error {
+		t.Fatal("old leader lease must not publish")
+		return nil
+	}), ErrBootstrapTransferStaleFence)
+	current, err := f.PrepareMetadataBootstrapSource(t.Context(), r.Source, r, prior)
+	require.NoError(t, err)
+	require.Equal(t, r.SuffixStart, current.start)
+	require.Equal(t, ticket.generation, current.generation)
+	publishMetadataTicket(t, f, current)
+	meta.setISR([]string{r.Requester.BrokerID})
+	_, err = f.PrepareMetadataBootstrapSource(t.Context(), r.Source, r, prior)
+	require.ErrorIs(t, err, ErrBootstrapTransferStaleFence)
+}

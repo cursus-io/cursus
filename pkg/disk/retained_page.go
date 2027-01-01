@@ -2,12 +2,17 @@ package disk
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/metrics"
 	"github.com/cursus-io/cursus/pkg/types"
 )
+
+// MaxConsumerHistoryPageOffsets bounds the extra evidence on a recovery page.
+const MaxConsumerHistoryPageOffsets = 1024
 
 var ErrRetainedPageLimit = errors.New("first retained record exceeds page byte limit")
 
@@ -22,6 +27,7 @@ type RetainedPage struct {
 	EndOffset         uint64
 	Exhausted         bool
 	Compacted         bool
+	HistoryGaps       []ConsumerHistoryGap
 	DecodedBytes      int
 	ContentGeneration ContentGeneration
 }
@@ -31,6 +37,19 @@ type RetainedPage struct {
 // The first omitted frame is validated and retained for the next page. Callers
 // must not hold partition locks; use ContentGeneration to fence publication.
 func (d *DiskHandler) ReadRetainedPage(ctx context.Context, start, end uint64, maxRecords, maxBytes int) (RetainedPage, error) {
+	return d.readRetainedPage(ctx, start, end, maxRecords, maxBytes, false)
+}
+
+// ReadConsumerHistoryRetainedPage includes gap evidence when every omitted
+// offset in the returned page is covered by certified history.
+func (d *DiskHandler) ReadConsumerHistoryRetainedPage(ctx context.Context, start, end uint64, maxRecords, maxBytes int) (RetainedPage, error) {
+	if d.topicName != config.ConsumerOffsetsTopicName || end < start || end-start > MaxConsumerHistoryPageOffsets {
+		return RetainedPage{}, fmt.Errorf("invalid consumer history recovery page")
+	}
+	return d.readRetainedPage(ctx, start, end, maxRecords, maxBytes, true)
+}
+
+func (d *DiskHandler) readRetainedPage(ctx context.Context, start, end uint64, maxRecords, maxBytes int, includeHistory bool) (RetainedPage, error) {
 	if ctx == nil || maxRecords <= 0 || maxBytes <= 0 {
 		return RetainedPage{}, fmt.Errorf("retained page requires context and positive limits")
 	}
@@ -45,6 +64,7 @@ func (d *DiskHandler) ReadRetainedPage(ctx context.Context, start, end uint64, m
 	}
 	page := RetainedPage{EndOffset: start, ContentGeneration: cursor.Generation}
 	lastBefore := cursor
+	var evidence historyGapReader
 	finish := func(exhausted bool, boundary uint64) (RetainedPage, error) {
 		if err := d.certifyRetainedCursors(ctx, lastBefore, cursor); err != nil {
 			return RetainedPage{}, err
@@ -84,6 +104,23 @@ func (d *DiskHandler) ReadRetainedPage(ctx context.Context, start, end uint64, m
 				return RetainedPage{}, err
 			}
 			page.Compacted = page.Compacted || frame.Marked
+			if includeHistory {
+				gapStart, gapEnd := max(cursor.End, start), next.End
+				if included {
+					gapEnd = message.Offset
+				}
+				if gapStart < gapEnd {
+					entries, err := evidence.read(d.GetSegmentPath(frame.Base), frame, gapStart, gapEnd)
+					if err == nil {
+						for _, entry := range entries {
+							page.HistoryGaps = append(page.HistoryGaps, ConsumerHistoryGap{Offset: entry.offset, Digest: hex.EncodeToString(entry.digest[:])})
+						}
+					} else {
+						// Old compacted segments can still furnish a physical page.
+						page.HistoryGaps, includeHistory = nil, false
+					}
+				}
+			}
 			if included && message.Offset >= start {
 				if len(page.Messages) == maxRecords || len(frame.Payload) > maxBytes-page.DecodedBytes {
 					if len(page.Messages) == 0 {

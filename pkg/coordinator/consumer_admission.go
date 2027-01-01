@@ -115,16 +115,7 @@ func (c *Coordinator) BeginConsumerMetadataRecovery(ctx context.Context) (func()
 			g.lease++
 			g.owned = true
 			g.mu.Unlock()
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					g.mu.Lock()
-					defer g.mu.Unlock()
-					g.owned = false
-					g.recoveries--
-					g.notifyLocked()
-				})
-			}, nil
+			return g.releaseRecoveryLease(), nil
 		}
 		changed := g.changed
 		g.mu.Unlock()
@@ -133,5 +124,50 @@ func (c *Coordinator) BeginConsumerMetadataRecovery(ctx context.Context) (func()
 		case <-changed:
 		}
 		g.mu.Lock()
+	}
+}
+
+// TryBeginConsumerHistoryPublication obtains the same exclusive lease without
+// queueing a recovery behind active foreground requests. Maintenance may
+// retry a certificate later; actual recovery continues to use the draining
+// admission path above.
+func (c *Coordinator) TryBeginConsumerHistoryPublication(ctx context.Context) (func(), error) {
+	if c == nil || c.standalone {
+		return nil, ErrConsumerMetadataRecoveryStandalone
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g := &c.consumerAdmission
+	if !g.mu.TryLock() {
+		return nil, ErrConsumerSnapshotBusy
+	}
+	defer g.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if g.unavailableLocked() {
+		return nil, ErrConsumerMetadataRecovering
+	}
+	if g.active != 0 || g.owned {
+		return nil, ErrConsumerSnapshotBusy
+	}
+	g.recoveries++
+	g.lease++
+	g.owned = true
+	g.notifyLocked()
+	return g.releaseRecoveryLease(), nil
+}
+
+func (g *consumerAdmission) releaseRecoveryLease() func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.owned = false
+			g.recoveries--
+			g.notifyLocked()
+		})
 	}
 }

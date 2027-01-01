@@ -40,6 +40,33 @@ func retryReplicaBootstrapRPC(ctx context.Context, call func() error) error {
 	}
 }
 
+// Try the evidence-capable Begin only for consumer offsets. An unsupported
+// version is rejected before the source takes ownership; other errors retain
+// the original version and attempt identity.
+func beginReplicaBootstrap(ctx context.Context, request fsm.BootstrapBeginRequest, call func(fsm.BootstrapBeginRequest) (fsm.BootstrapBeginResponse, error)) (fsm.BootstrapBeginResponse, error) {
+	legacy := request
+	if request.Topic == config.ConsumerOffsetsTopicName {
+		request.Version = fsm.BootstrapHistoryBeginVersion
+	}
+	var response fsm.BootstrapBeginResponse
+	begin := func() error {
+		return retryReplicaBootstrapRPC(ctx, func() error {
+			var err error
+			response, err = call(request)
+			return err
+		})
+	}
+	err := begin()
+	if request.IncludesConsumerHistory() && errors.Is(err, fsm.ErrBootstrapTransferUnsupported) {
+		request = legacy
+		err = begin()
+	}
+	if err == nil {
+		err = response.ValidateFor(request)
+	}
+	return response, err
+}
+
 func (r *replicaBootstrapRecovery) sourceAddress(a *replicaBootstrapAttempt) (string, error) {
 	b := r.state.GetBroker(a.request.Source.BrokerID)
 	if !consumerRecoveryProcess(b) || b.IncarnationID != a.request.Source.IncarnationID || b.IncarnationEpoch != a.request.Source.IncarnationEpoch {
@@ -72,24 +99,18 @@ func (r *replicaBootstrapRecovery) receive(ctx context.Context, a *replicaBootst
 		_, _ = r.client.ReleaseBootstrapTransfer(releaseCtx, address, r.port, fsm.BootstrapReleaseRequest{Version: a.request.Version, Requester: a.request.Requester, AttemptID: a.request.AttemptID, TransferID: transferID})
 	}
 	defer release() // An uncertain Begin delivery may already own source storage.
-	var response fsm.BootstrapBeginResponse
-	err = retryReplicaBootstrapRPC(ctx, func() error {
+	response, err := beginReplicaBootstrap(ctx, a.request, func(request fsm.BootstrapBeginRequest) (fsm.BootstrapBeginResponse, error) {
 		address, err := r.sourceAddress(a)
 		if err != nil {
-			return err
+			return fsm.BootstrapBeginResponse{}, err
 		}
-		var e error
-		response, e = r.client.BeginBootstrapTransfer(ctx, address, r.port, a.request)
-		return e
+		return r.client.BeginBootstrapTransfer(ctx, address, r.port, request)
 	})
 	if err != nil {
 		return err
 	}
-	if err = response.ValidateFor(a.request); err != nil {
-		return err
-	}
 	transferID = response.Manifest.TransferID
-	stage, err := ticket.Partition().StageBootstrap(response.Manifest)
+	stage, err := ticket.Partition().StageBootstrapOwned(response.Manifest)
 	if err != nil {
 		return err
 	}
@@ -244,6 +265,13 @@ func (r *replicaBootstrapRecovery) install(ctx context.Context, p *topic.Partiti
 		return err
 	}
 	defer releaseWork()
+	defer func() {
+		if result == nil && eventSourcing {
+			if err := ch.ESHandler.RefreshSnapshotRetentionPartition(manifest.Fence.Topic, manifest.Fence.Partition); err != nil {
+				util.Warn("Snapshot retention disabled after replica bootstrap: %v", err)
+			}
+		}
+	}()
 	releaseLifecycle, err := ch.topicLifecycleGates.acquire(ctx, manifest.Fence.Topic, false)
 	if err != nil {
 		return err
@@ -256,6 +284,9 @@ func (r *replicaBootstrapRecovery) install(ctx context.Context, p *topic.Partiti
 	defer writeLock.Unlock()
 	return r.state.WithReplicaBootstrapInstallFence(ctx, func() error {
 		if err := validate(p.BootstrapPending()); err != nil {
+			return err
+		}
+		if err := p.PublishSnapshotVersions(nil, disk.ContentGeneration{}, nil); err != nil {
 			return err
 		}
 		session, err := p.BeginBootstrapSession()

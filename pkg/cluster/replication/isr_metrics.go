@@ -13,6 +13,7 @@ const (
 	ISRProofReasonValidation       = "validation"
 	ISRProofReasonEncoding         = "encoding"
 	ISRProofReasonApply            = "apply"
+	ISRProofReasonBuild            = "build"
 )
 
 type isrProofMetricDefinition struct {
@@ -28,6 +29,7 @@ var isrProofMetricDefinitions = [...]isrProofMetricDefinition{
 	{outcome: ISRProofOutcomeRejected, reason: ISRProofReasonValidation},
 	{outcome: ISRProofOutcomeRejected, reason: ISRProofReasonEncoding},
 	{outcome: ISRProofOutcomeRejected, reason: ISRProofReasonApply},
+	{outcome: ISRProofOutcomeRejected, reason: ISRProofReasonBuild},
 }
 
 var isrProofMetricCounters [len(isrProofMetricDefinitions)]atomic.Uint64

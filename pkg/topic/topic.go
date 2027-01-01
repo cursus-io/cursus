@@ -78,7 +78,14 @@ type partitionHandlerCloser interface {
 
 func getHandlerWithStoragePolicy(provider HandlerProvider, topic string, partitionID int, policy Policy) (types.StorageHandler, error) {
 	if policyProvider, ok := provider.(policyHandlerProvider); ok {
-		return policyProvider.GetHandlerWithPolicy(topic, partitionID, policy.CleanupPolicy, policy.RetentionHours, policy.RetentionBytes)
+		handler, err := policyProvider.GetHandlerWithPolicy(topic, partitionID, policy.CleanupPolicy, policy.RetentionHours, policy.RetentionBytes)
+		if err != nil {
+			return nil, err
+		}
+		if setter, ok := handler.(interface{ SetSnapshotRetentionMode(string) }); ok {
+			setter.SetSnapshotRetentionMode(policy.EffectiveSnapshotRetention())
+		}
+		return handler, nil
 	}
 	handler, err := provider.GetHandler(topic, partitionID)
 	if err != nil {
@@ -89,6 +96,9 @@ func getHandlerWithStoragePolicy(provider HandlerProvider, topic string, partiti
 }
 
 func applyStoragePolicy(handler types.StorageHandler, policy Policy) {
+	if setter, ok := handler.(interface{ SetSnapshotRetentionMode(string) }); ok {
+		setter.SetSnapshotRetentionMode(policy.EffectiveSnapshotRetention())
+	}
 	if setter, ok := handler.(storagePolicySetter); ok {
 		setter.SetStoragePolicy(policy.CleanupPolicy, policy.RetentionHours, policy.RetentionBytes)
 		return

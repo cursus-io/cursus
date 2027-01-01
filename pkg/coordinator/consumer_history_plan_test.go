@@ -26,6 +26,24 @@ func (r historyDivergentReader) ReadCommittedConsumerMetadata(topic string, p in
 	return out, err
 }
 
+func TestConsumerEmptyISRRawWitnessOnlyLimitsNewEntries(t *testing.T) {
+	_, reader := newIndexFixture(t, 1)
+	message := reader.messages[0][0]
+	message.ProducerID = ""
+	witness := NewConsumerEmptyISRRawWitness()
+	for offset := range uint64(1 << 18) {
+		witness.records[offset] = consumerEmptyISRTransactionRecord{Offset: offset}
+	}
+	require.NoError(t, witness.Observe(message, false), "ordinary records do not grow the transaction inventory")
+	for offset := range 1 << 18 {
+		witness.producerLast[fmt.Sprint(offset)] = uint64(offset)
+	}
+	message.ProducerID = "0"
+	require.NoError(t, witness.Observe(message, false), "existing producer records do not grow the producer inventory")
+	message.ProducerID = "new-producer"
+	require.ErrorContains(t, witness.Observe(message, false), "exceeds bounded inventory")
+}
+
 func TestConsumerHistoryPlanRejectsDivergentVisibility(t *testing.T) {
 	c, r := newIndexFixture(t, 10)
 	_, err := c.PrepareConsumerHistoryCompaction(historyDivergentReader{r}, 0, 0, 11)
@@ -38,7 +56,7 @@ func TestConsumerHistoryPlanRejectsDivergentVisibility(t *testing.T) {
 
 func applyHistoryPlanToFixture(r *replayIndexTestReader, plan *ConsumerHistoryCompactionPlan) {
 	removed := make(map[uint64]bool)
-	for _, m := range plan.RemovedRecords() {
+	for _, m := range plan.Removals() {
 		removed[m.Offset] = true
 	}
 	var retained []types.Message
@@ -94,6 +112,17 @@ func TestConsumerHistoryPlanReadsEachRecordOncePerPass(t *testing.T) {
 			require.Equal(t, uint64(history), recovered.scratch.groups["g"].Offsets["events"][0])
 		})
 	}
+}
+
+func TestConsumerHistoryPlanNoRemovalAvoidsIdenticalReplay(t *testing.T) {
+	c, r := newIndexFixture(t, 100)
+	plan, err := c.PrepareConsumerHistoryCompaction(r, 0, 100, 101)
+	require.NoError(t, err)
+	require.Zero(t, plan.RemovalCount())
+	records, _ := plan.ReadWork()
+	require.Equal(t, int64(202), records, "empty removal set needs only full and raw replay")
+	require.Equal(t, 101, r.reads)
+	require.Equal(t, 101, r.rawReads)
 }
 
 func TestConsumerHistoryFilteredPagesPreserveSparseWitnesses(t *testing.T) {
@@ -168,7 +197,7 @@ func TestConsumerHistoryFilteredCursorDoesNotSurviveFailedAttempt(t *testing.T) 
 	plan, err = c.PrepareConsumerHistoryCompaction(r, 0, 0, 2201)
 	require.NoError(t, err)
 	require.Equal(t, 3, pass, "retry must start all passes from the original committed start")
-	require.Len(t, plan.RemovedRecords(), 2199)
+	require.Len(t, plan.Removals(), 2199)
 	records, _ := plan.ReadWork()
 	require.Equal(t, int64(3*2201), records)
 }
@@ -239,7 +268,7 @@ func TestConsumerHistoryPlanSegmentRangeAndCacheIndependence(t *testing.T) {
 			require.Len(t, plan.removed, 20)
 			require.Equal(t, uint64(20), plan.removed[0].Offset)
 			require.Equal(t, uint64(39), plan.removed[19].Offset)
-			copy := plan.RemovedRecords()
+			copy := plan.Removals()
 			copy[0].Offset = 999
 			require.Equal(t, uint64(20), plan.removed[0].Offset)
 		})

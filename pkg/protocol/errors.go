@@ -120,7 +120,7 @@ func buildErrorRegistry() map[string]ErrorClassification {
 		"invalid_transaction_marker", "invalid_transaction_marker_producer", "invalid_transaction_result",
 		"invalid_transaction_state", "invalid_txn_offsets", "invalid_expected_last_sequence", "invalid_from_sequence", "invalid_to_sequence", "invalid_max_records", "invalid_producer_epoch", "invalid_producer_sequence",
 		"invalid_retention_bytes", "invalid_retention_hours", "invalid_schema_version", "invalid_seq_num",
-		"invalid_snapshot_catalog_revision", "invalid_snapshot_catchup_response", "invalid_snapshot_page_cursor", "invalid_snapshot_page_limit", "invalid_snapshot_payload", "invalid_stream_syntax",
+		"invalid_snapshot_catalog_revision", "invalid_snapshot_catchup_response", "invalid_snapshot_page_cursor", "invalid_snapshot_page_limit", "invalid_snapshot_payload", "invalid_snapshot_retention", "invalid_stream_syntax",
 		"invalid_expected_revision", "invalid_topic_name", "invalid_topic_policy", "invalid_version", "invalid_from_version", "malformed_input", "missing_expected_revision", "missing_generation", "missing_group", "missing_key",
 		"unsupported_topic_policy",
 		"missing_broker", "missing_event_id", "missing_leader_fence", "missing_match_id", "missing_member", "missing_message", "missing_offset", "missing_partition", "missing_payload", "missing_replicas",

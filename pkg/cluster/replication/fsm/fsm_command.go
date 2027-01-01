@@ -615,6 +615,13 @@ func (f *BrokerFSM) applyPartitionCommand(jsonData string) interface{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if current := f.partitionMetadata[key]; current != nil {
+		if f.consumerEmptyISRActivated && strings.HasPrefix(key, config.ConsumerOffsetsTopicName+"-") {
+			if metadata.ISRRevision != current.ISRRevision || !sameStringSet(current.Replicas, metadata.Replicas) ||
+				!containsAllStrings(current.ISR, metadata.ISR) {
+				return fmt.Errorf("%w for %s: stale or expanding certified consumer ISR refresh", ErrPartitionCommitFenced, key)
+			}
+			metadata.RecoveryReplicas = append([]string(nil), current.RecoveryReplicas...)
+		}
 		if current.LocalCommit {
 			if !sameStringSet(current.Replicas, metadata.Replicas) || !containsAllStrings(current.ISR, metadata.ISR) ||
 				(metadata.Leader != current.Leader && !containsString(current.ISR, metadata.Leader)) {
@@ -856,6 +863,10 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	info.TransactionCoordinatorShards = 0
 
 	f.mu.Lock()
+	if f.consumerEmptyISRActivated && (info.RecoveryProtocol < ConsumerEmptyISRRecoveryProtocolVersion || info.IncarnationID == "" || info.ConsumerRecoveryDefaultMinISR < 1) {
+		f.mu.Unlock()
+		return fmt.Errorf("broker_registration_fenced reason=consumer_empty_isr_recovery_protocol")
+	}
 	if (!info.PartitionCommitEvidence || !info.PartitionLocalCommit || !info.PartitionLocalReadmission) && f.hasPartitionLocalCommitAuthorityLocked("") {
 		f.mu.Unlock()
 		return fmt.Errorf("broker_registration_fenced broker=%s reason=partition_local_commit_authority", info.ID)
@@ -968,13 +979,30 @@ func (f *BrokerFSM) applyRegisterCommand(jsonData string) interface{} {
 	}
 	if previous := f.brokers[info.ID]; previous != nil &&
 		(previous.IncarnationID != info.IncarnationID || previous.IncarnationEpoch != info.IncarnationEpoch) {
-		for _, metadata := range f.partitionMetadata {
+		for key, metadata := range f.partitionMetadata {
 			if metadata != nil && containsString(metadata.ISR, info.ID) {
-				metadata.bumpISRRevision()
+				name, _, _ := splitPartitionMetadataKey(key)
+				definition := f.topicState[name]
+				if f.consumerEmptyISRActivated && name == config.ConsumerOffsetsTopicName && !metadata.LocalCommit && definition != nil &&
+					config.HasCleanupPolicy(definition.Policy.CleanupPolicy, config.CleanupPolicyCompact) {
+					// A proof pin belonged to the previous process. The new process
+					// must recover its membership from committed evidence again.
+					metadata.setISR(removeString(metadata.ISR, info.ID))
+					if !containsString(metadata.RecoveryReplicas, info.ID) {
+						metadata.RecoveryReplicas = append(metadata.RecoveryReplicas, info.ID)
+					}
+				} else {
+					metadata.bumpISRRevision()
+				}
 			}
 		}
 	}
 	f.brokers[info.ID] = &info
+	if f.consumerEmptyISRActivated {
+		// A higher broker default can strengthen recovery authority. A local
+		// configuration change must never lower the replicated minimum.
+		f.consumerEmptyISRMinISR = max(f.consumerEmptyISRMinISR, info.ConsumerRecoveryDefaultMinISR)
+	}
 	changed := f.reconcileTransactionCoordinatorShardsLocked()
 	f.mu.Unlock()
 	if len(changed) > 0 {

@@ -107,6 +107,16 @@ func formatCoordinatorRouteError(err error) string {
 	return coordinatorUnavailableResponse
 }
 
+// Keep storage diagnostics private and never apply a reset policy to an
+// unavailable range. A real empty partition still returns a valid zero range.
+func consumerOffsetRange(p *topic.Partition, topicName string) (topic.PartitionOffsetRange, error) {
+	r, err := p.ReadOffsetRange()
+	if err != nil {
+		return topic.PartitionOffsetRange{}, fmt.Errorf("ERROR: partition_recovery_pending topic=%s partition=%d", topicName, p.ID())
+	}
+	return r, nil
+}
+
 // resolveOffset determines the starting offset for a consumer.
 func (ch *CommandHandler) resolveOffset(p *topic.Partition, topicName string, cArgs CommonArgs) (uint64, error) {
 	savedOffset, found, err := ch.stableGroupOffset(cArgs.GroupName, topicName, cArgs.PartitionID)
@@ -119,30 +129,37 @@ func (ch *CommandHandler) resolveOffset(p *topic.Partition, topicName string, cA
 		if cArgs.Ownership != nil && cArgs.HasOffset && cArgs.Offset > savedOffset {
 			return cArgs.Offset, nil
 		}
-		if resetOffset, reset := resetRetainedOffset(savedOffset, p.OffsetRange(), cArgs.AutoOffsetReset); reset {
+		r, err := consumerOffsetRange(p, topicName)
+		if err != nil {
+			return 0, err
+		}
+		if resetOffset, reset := resetRetainedOffset(savedOffset, r, cArgs.AutoOffsetReset); reset {
 			util.Warn("Committed offset %d for group %s topic %s partition %d is outside the readable range; resetting to %d (%s)",
 				savedOffset, cArgs.GroupName, topicName, cArgs.PartitionID, resetOffset, cArgs.AutoOffsetReset)
 			return resetOffset, nil
 		}
 		return savedOffset, nil
 	}
-	return resetConsumerOffset(p, cArgs), nil
+	return resetConsumerOffset(p, topicName, cArgs)
 }
 
-func resetConsumerOffset(p *topic.Partition, cArgs CommonArgs) uint64 {
+func resetConsumerOffset(p *topic.Partition, topicName string, cArgs CommonArgs) (uint64, error) {
 	if cArgs.HasOffset {
 		util.Debug("Using explicitly requested offset %d", cArgs.Offset)
-		return cArgs.Offset
+		return cArgs.Offset, nil
 	}
 
 	if cArgs.AutoOffsetReset == "latest" {
-		latest := p.OffsetRange().Latest
-		util.Debug("Reset policy 'latest': starting at %d", latest)
-		return latest
+		r, err := consumerOffsetRange(p, topicName)
+		if err != nil {
+			return 0, err
+		}
+		util.Debug("Reset policy 'latest': starting at %d", r.Latest)
+		return r.Latest, nil
 	}
 
 	util.Debug("Reset policy 'earliest': starting at 0")
-	return 0
+	return 0, nil
 }
 
 // stableGroupOffset consults the owner of the group's metadata, which need not

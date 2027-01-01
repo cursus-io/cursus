@@ -66,7 +66,7 @@ func TestConsumerHistoryRetiredTransactionHistoryBound(t *testing.T) {
 				end := uint64(len(r.messages[0]))
 				p, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, end)
 				require.NoError(t, err)
-				require.Len(t, p.RemovedRecords(), 2*(epochs-1), "keep the latest raw producer and control witnesses")
+				require.Len(t, p.Removals(), 2*(epochs-1), "keep the latest raw producer and control witnesses")
 				require.NoError(t, c.ValidateConsumerHistoryCompaction(r, p))
 				applyHistoryPlanToFixture(r.replayIndexTestReader, p)
 				r.end = map[int]uint64{0: end}
@@ -86,16 +86,16 @@ func TestConsumerHistoryTransactionMarkerWaitsForOtherSegments(t *testing.T) {
 	// Marker-only segment cannot drop the decision while its intent survives.
 	p, err := c.PrepareConsumerHistoryCompaction(r, 0, 3, 4)
 	require.NoError(t, err)
-	require.Empty(t, p.RemovedRecords())
+	require.Empty(t, p.Removals())
 	// Removing the intent first is safe; the control still resolves raw replay.
 	p, err = c.PrepareConsumerHistoryCompaction(r, 0, 2, 3)
 	require.NoError(t, err)
-	require.Len(t, p.RemovedRecords(), 1)
+	require.Len(t, p.Removals(), 1)
 	applyHistoryPlanToFixture(r.replayIndexTestReader, p)
 	p, err = c.PrepareConsumerHistoryCompaction(r, 0, 3, 4)
 	require.NoError(t, err)
-	require.Len(t, p.RemovedRecords(), 1)
-	require.Equal(t, types.TransactionMarkerCommit, p.RemovedRecords()[0].TransactionMarker)
+	require.Len(t, p.Removals(), 1)
+	require.Equal(t, types.TransactionMarkerCommit, p.Removals()[0].TransactionMarker)
 }
 
 func TestConsumerHistoryTransactionFenceAndMarkerFailures(t *testing.T) {
@@ -135,7 +135,7 @@ func TestConsumerHistoryTransactionFenceAndMarkerFailures(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			for _, m := range p.RemovedRecords() {
+			for _, m := range p.Removals() {
 				require.NotEqual(t, uint64(2), m.Offset, "unsafe old intent must survive")
 				require.NotEqual(t, uint64(3), m.Offset, "unsafe control must survive")
 			}
@@ -149,11 +149,11 @@ func TestConsumerHistoryRetiredTransactionCertificateRevalidates(t *testing.T) {
 	r.end = map[int]uint64{0: 4}
 	p, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, 4)
 	require.NoError(t, err)
-	require.Empty(t, p.RemovedRecords(), "uncommitted epochs cannot authorize retirement")
+	require.Empty(t, p.Removals(), "uncommitted epochs cannot authorize retirement")
 	r.end[0] = 8
 	p, err = c.PrepareConsumerHistoryCompaction(r, 0, 0, 8)
 	require.NoError(t, err)
-	require.Len(t, p.RemovedRecords(), 4)
+	require.Len(t, p.Removals(), 4)
 	r.identity = "bootstrap-replacement"
 	require.ErrorContains(t, c.ValidateConsumerHistoryCompaction(r, p), "source changed")
 }
@@ -168,7 +168,7 @@ func TestConsumerHistoryLegacyTransactionsAreNeverRetirementAuthority(t *testing
 			r.messages[0][legacy].Payload = encodedMetadataMessage(t, record, uint64(legacy)).Payload
 			p, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, 8)
 			require.NoError(t, err)
-			for _, m := range p.RemovedRecords() {
+			for _, m := range p.Removals() {
 				if legacy == 2 {
 					require.NotEqual(t, uint64(2), m.Offset)
 					require.NotEqual(t, uint64(3), m.Offset)
@@ -196,7 +196,7 @@ func TestConsumerHistoryCoordinatorMovesKeepBoundedControlProducers(t *testing.T
 	}
 	p, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, uint64(len(r.messages[0])))
 	require.NoError(t, err)
-	require.Len(t, p.RemovedRecords(), 198, "coordinator epochs do not create new producer witnesses")
+	require.Len(t, p.Removals(), 198, "coordinator epochs do not create new producer witnesses")
 }
 
 func TestConsumerHistoryCurrentOpenEpochRemainsProtected(t *testing.T) {
@@ -205,7 +205,7 @@ func TestConsumerHistoryCurrentOpenEpochRemainsProtected(t *testing.T) {
 	r.hidePending = true
 	p, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, 7)
 	require.NoError(t, err)
-	for _, m := range p.RemovedRecords() {
+	for _, m := range p.Removals() {
 		require.NotEqual(t, uint64(6), m.Offset)
 	}
 	applyHistoryPlanToFixture(r.replayIndexTestReader, p)

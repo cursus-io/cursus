@@ -91,6 +91,51 @@ Legacy availability and new strict activation are separate conditions. A
 successfully recovered unknown-authority cluster serves its existing route
 without claiming eligibility for stronger bootstrap operations.
 
+## Stage verified recovery evidence from an identical Raft snapshot
+
+An existing cluster can have complete local offset logs and still lack proof of
+historical Raft-only state or source partitions. Those logs alone cannot
+authorize compaction. A trusted, independently verified snapshot from the same
+cluster and exact Raft cut can supply the missing envelope. For example, an
+immutable backup may contain a complete snapshot from before a damaged or
+incomplete snapshot export.
+
+Run the following on offline snapshot copies. Each input is a Raft snapshot
+directory containing `meta.json` and `state.bin`. The output directory must be
+new and outside both input Raft directories.
+
+```sh
+cursus-storage consumer-metadata stage-proof \
+  --legacy-snapshot /backup/legacy/raft/snapshots/TERM-INDEX-TIME \
+  --proof-snapshot /backup/proven/raft/snapshots/TERM-INDEX-TIME \
+  --output-dir /staging/recovered-proof
+```
+
+The tool verifies both Raft checksums, snapshot index and term, voting
+configuration and FSM state. The donor must contain a valid complete recovery
+envelope. Every top-level FSM field other than the envelope must match
+byte-for-byte after JSON compaction. Matching offsets, HWMs, or snapshot versions
+alone is insufficient. The tool writes a separate snapshot artifact with the
+legacy snapshot ID and an updated checksum. It leaves the input directories
+untouched. A backup with unknown authority cannot serve as a donor.
+
+To validate the staged result, restore complete broker-volume copies from the
+same cluster in an isolated network. Stop all brokers in that environment
+before substituting the staged snapshot directory for the matching snapshot on
+each applicable copy. Keep the corresponding Raft log suffix, offset segment
+files, and peer identities together. Use the broker's normal startup and
+recovery path. Verify all committed group offsets, full ISR, and successful
+routing registration before enabling compaction. Then verify offset and group
+state again after compaction, failover and restart. The staging command itself
+does not change the current cluster or enable compaction.
+
+Use `cursus_consumer_history_skips_total{reason="unknown_recovery_authority"}` to
+identify runs blocked on legacy recovery evidence. `activation_pending` means
+the cluster activation prerequisites are still pending, and
+`no_eligible_segments` or `no_superseded_records` means a scan found no work
+that could be published. The existing `cursus_consumer_history_runs_total`
+continues to report outcomes independently of the reason.
+
 ## Apache Kafka comparison
 
 The design and regression matrix were selected against

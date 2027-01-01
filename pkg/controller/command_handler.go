@@ -124,7 +124,12 @@ func (ch *CommandHandler) handleCreate(cmd string, ctx ...*ClientContext) string
 		}
 	}
 	definition := t.Definition()
-	return formatTopicDefinitionResponse(definition) + " " + ch.topicMinISRMetadata(definition.Policy) + fmt.Sprintf(" aggregate_replay=%t instance_id=%s", definition.Policy.AggregateReplay, definition.InstanceID)
+	if ch.ESHandler != nil && definition.Policy.EffectiveSnapshotRetention() == "state" {
+		if err := ch.ESHandler.RefreshSnapshotRetention(topicName); err != nil {
+			util.Warn("Snapshot retention disabled until catalog refresh: %v", err)
+		}
+	}
+	return formatTopicDefinitionResponse(definition) + " " + ch.topicMinISRMetadata(definition.Policy) + fmt.Sprintf(" aggregate_replay=%t instance_id=%s snapshot_retention=%s", definition.Policy.AggregateReplay, definition.InstanceID, definition.Policy.EffectiveSnapshotRetention())
 }
 
 // handleDelete processes DELETE command
@@ -872,30 +877,32 @@ func (ch *CommandHandler) handleListOffsets(cmd string, ctx *ClientContext) stri
 	if t == nil {
 		return fmt.Sprintf("ERROR: topic_not_found topic=%s", topicName)
 	}
-	if authResp := ch.authorizeTopicRead(t.PolicySnapshot(), ctx); authResp != "" {
+	definition := t.Definition()
+	if authResp := ch.authorizeTopicRead(definition.Policy, ctx); authResp != "" {
 		return fmt.Sprintf("%s topic=%s", authResp, topicName)
 	}
 
-	format := func(p *topic.Partition) string {
-		r := p.OffsetRange()
-		return fmt.Sprintf("P%d:earliest=%d:latest=%d:leo=%d:hwm=%d", p.ID(), r.Earliest, r.Latest, r.LEO, r.HWM)
-	}
-
-	entries := make([]string, 0, len(t.Partitions))
+	first, count := 0, definition.Partitions
 	if partitionStr := args["partition"]; partitionStr != "" {
 		partition, err := strconv.Atoi(partitionStr)
 		if err != nil {
 			return "ERROR: invalid_partition command=LIST_OFFSETS"
 		}
+		first, count = partition, 1
+	}
+
+	entries := make([]string, 0, count)
+	for i := range count {
+		partition := first + i
 		p, err := t.GetPartition(partition)
 		if err != nil {
 			return fmt.Sprintf("ERROR: partition_not_found partition=%d", partition)
 		}
-		entries = append(entries, format(p))
-	} else {
-		for _, p := range t.Partitions {
-			entries = append(entries, format(p))
+		r, err := consumerOffsetRange(p, topicName)
+		if err != nil {
+			return err.Error()
 		}
+		entries = append(entries, fmt.Sprintf("P%d:earliest=%d:latest=%d:leo=%d:hwm=%d", p.ID(), r.Earliest, r.Latest, r.LEO, r.HWM))
 	}
 
 	return fmt.Sprintf("OK topic=%s partitions=%d offsets=%s", topicName, len(entries), strings.Join(entries, ","))

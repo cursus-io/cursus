@@ -33,7 +33,7 @@ func TestConsumerHistoryCompactionRetainsCooperativeFences(t *testing.T) {
 	c.ownershipSince["workers"] = clock
 	plan, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, uint64(len(r.messages[0])))
 	require.NoError(t, err)
-	require.Len(t, plan.RemovedRecords(), 199)
+	require.Len(t, plan.Removals(), 199)
 	require.Equal(t, expected, c.ExportState(), "certification cannot install recovered state")
 	require.Equal(t, clock, c.groups["workers"].Members["a"].LastHeartbeat)
 	require.Equal(t, clock, c.ownershipSince["workers"])

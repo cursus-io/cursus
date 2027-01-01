@@ -27,6 +27,14 @@ type Policy struct {
 	WriteACL          []string `json:"write_acl,omitempty"`
 	MinInSyncReplicas *int     `json:"min_in_sync_replicas,omitempty"`
 	AggregateReplay   bool     `json:"aggregate_replay,omitempty"`
+	SnapshotRetention string   `json:"snapshot_retention,omitempty"`
+}
+
+func (p Policy) EffectiveSnapshotRetention() string {
+	if p.SnapshotRetention == "" {
+		return "off"
+	}
+	return p.SnapshotRetention
 }
 
 func DefaultPolicy() Policy {
@@ -88,6 +96,11 @@ func (p Policy) Normalize() (Policy, error) {
 	if p.MinInSyncReplicas != nil && *p.MinInSyncReplicas < 1 {
 		return p, fmt.Errorf("min_in_sync_replicas must be >= 1")
 	}
+	switch p.SnapshotRetention {
+	case "", "off", "state":
+	default:
+		return p, fmt.Errorf("invalid snapshot_retention %q", p.SnapshotRetention)
+	}
 	return p, nil
 }
 
@@ -118,6 +131,14 @@ func (p Policy) EffectiveMinInSyncReplicas(brokerDefault int) int {
 func validateCleanupPolicyForTopic(policy Policy, cfg *config.Config, eventSourcing bool) error {
 	if policy.AggregateReplay && !eventSourcing {
 		return fmt.Errorf("aggregate_replay requires event_sourcing")
+	}
+	if policy.SnapshotRetention != "" && policy.SnapshotRetention != "off" {
+		if !eventSourcing || policy.CleanupPolicy != config.CleanupPolicyDelete {
+			return fmt.Errorf("snapshot_retention requires event_sourcing and cleanup_policy=delete")
+		}
+		if policy.AggregateReplay {
+			return fmt.Errorf("snapshot_retention=state cannot preserve aggregate_replay history")
+		}
 	}
 	if !config.HasCleanupPolicy(policy.CleanupPolicy, config.CleanupPolicyCompact) {
 		return nil

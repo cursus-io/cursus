@@ -72,7 +72,7 @@ func (cc *ClusterController) continueReplicaSnapshots(ctx context.Context, key f
 		if cc.proofSubmitter == nil {
 			return nil
 		}
-		for _, proof := range cc.RaftManager.GetFSM().BuildISRCatchupProofs(request.BrokerID) {
+		for _, proof := range cc.RaftManager.GetFSM().BuildOrdinaryISRCatchupProofsContext(ctx, request.BrokerID) {
 			if proof.Topic == request.Topic && proof.Partition == request.Partition {
 				proofCtx, cancel := context.WithTimeout(ctx, replicaCatchupProofSubmitTimeout)
 				defer cancel()

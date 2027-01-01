@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cursus-io/cursus/pkg/types"
@@ -301,5 +302,44 @@ func TestLineageHeaderValidationWithUnchangedStat(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestLineageBackgroundReusesExactDataSync(t *testing.T) {
+	d, _ := newLineageHandler(t)
+	appendLineageRecords(t, d, "first")
+	_ = lineageTail(t, d, 1)
+	var syncs atomic.Int64
+	d.ioMu.Lock()
+	d.syncFileFn = func(file *os.File) error {
+		syncs.Add(1)
+		return file.Sync()
+	}
+	d.ioMu.Unlock()
+
+	runLineagePeriodicPass(t, d)
+	if got := syncs.Load(); got != 0 {
+		t.Fatalf("unchanged background lineage synced the data %d times", got)
+	}
+	if err := d.WriteBatchSync([]types.DiskMessage{{Topic: "orders", Offset: 1, Payload: "synced append"}}); err != nil {
+		t.Fatal(err)
+	}
+	runLineagePeriodicPass(t, d)
+	if got := syncs.Load(); got != 1 {
+		t.Fatalf("background lineage repeated a synchronous append: %d syncs", got)
+	}
+	if err := d.WriteBatch([]types.DiskMessage{{Topic: "orders", Offset: 2, Payload: "dirty append"}}); err != nil {
+		t.Fatal(err)
+	}
+	runLineagePeriodicPass(t, d)
+	if got := syncs.Load(); got != 2 {
+		t.Fatalf("dirty background lineage did not cross the data boundary: %d syncs", got)
+	}
+	if records := readLineageJournal(t, d); records[0].EndOffset != 3 {
+		t.Fatal("background lineage did not publish the appended tail")
+	}
+	_ = lineageTail(t, d, 3)
+	if got := syncs.Load(); got != 3 {
+		t.Fatalf("explicit proof did not perform its own fresh sync: %d syncs", got)
 	}
 }

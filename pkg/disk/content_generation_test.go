@@ -74,6 +74,29 @@ func TestContentGenerationConditionalTruncate(t *testing.T) {
 	require.ErrorIs(t, reopened.CheckContentGeneration(g), ErrStaleContentGeneration)
 }
 
+func TestContentGenerationRecoveryPinPreventsDestructiveChange(t *testing.T) {
+	d, _ := bootstrapTestHandler(t, 1)
+	for range 3 {
+		_, err := d.AppendMessageSync("orders", 1, &types.Message{Payload: "record"})
+		require.NoError(t, err)
+	}
+	generation, err := d.CaptureContentGeneration()
+	require.NoError(t, err)
+	pin, err := TryPinContentGenerations([]ContentGeneration{generation})
+	require.NoError(t, err)
+	defer pin.Release()
+	require.ErrorIs(t, d.TruncateTo(1), ErrContentGenerationPinned)
+	require.ErrorIs(t, d.TruncateTo(1), ErrTruncateNotApplied)
+	require.Equal(t, uint64(3), d.GetFlushedOffset())
+	require.NoError(t, d.CheckContentGeneration(generation))
+	_, err = d.AppendMessageSync("orders", 1, &types.Message{Payload: "new append"})
+	require.NoError(t, err)
+	require.NoError(t, d.CheckContentGeneration(generation))
+	pin.Release()
+	require.NoError(t, d.TruncateTo(3))
+	require.ErrorIs(t, d.CheckContentGeneration(generation), ErrStaleContentGeneration)
+}
+
 func TestContentGenerationAvailabilityAndCompactedExtension(t *testing.T) {
 	d, _ := bootstrapTestHandler(t, 1)
 	g, err := d.CaptureContentGeneration()

@@ -191,8 +191,9 @@ func (f *BrokerFSM) fetchRetainedRecovery(ctx context.Context, request ReplicaCa
 		}
 		return result, err
 	}
+	read := p.ReadReplicaRetainedPage
 	readPage := func(start, end uint64, max int) (disk.RetainedPage, error) {
-		page, err := readRecoveryPage(ctx, p, start, end, max, request.MaxBytes)
+		page, err := readRecoveryPage(ctx, read, start, end, max, request.MaxBytes)
 		if err != nil {
 			return disk.RetainedPage{}, err
 		}
@@ -215,7 +216,21 @@ func (f *BrokerFSM) fetchRetainedRecovery(ctx context.Context, request ReplicaCa
 			if err != nil {
 				return ReplicaCatchupBatch{}, err
 			}
-			batch.BootstrapRequired = actual.Proof != *challenge
+			physical := *challenge
+			physical.HistoryDigest = ""
+			batch.BootstrapRequired = actual.Proof != physical
+			if batch.BootstrapRequired && challenge.HistoryDigest != "" {
+				digest, generation, err := p.ReplicaConsumerHistoryDigest(ctx, ticket.anchor, challenge.End)
+				if err != nil && !errors.Is(err, disk.ErrConsumerHistoryProofUnavailable) {
+					return ReplicaCatchupBatch{}, err
+				}
+				if err == nil {
+					if generation != ticket.generation {
+						return ReplicaCatchupBatch{}, disk.ErrStaleContentGeneration
+					}
+					batch.BootstrapRequired = digest != challenge.HistoryDigest
+				}
+			}
 		}
 		if batch.BootstrapRequired {
 			return f.publishRetainedSource(ctx, ticket, batch)
@@ -269,7 +284,12 @@ func (f *BrokerFSM) fetchRetainedRecovery(ctx context.Context, request ReplicaCa
 			}
 		}
 	}
-	page, err := readPage(request.NextOffset, state.cut, request.MaxRecords)
+	pageCut := state.cut
+	if request.RetainedPrefix != nil && request.RetainedPrefix.HistoryDigest != "" {
+		read = p.ReadReplicaConsumerHistoryPage
+		pageCut = request.NextOffset + min(state.cut-request.NextOffset, disk.MaxConsumerHistoryPageOffsets)
+	}
+	page, err := readPage(request.NextOffset, pageCut, request.MaxRecords)
 	if err != nil {
 		return ReplicaCatchupBatch{}, err
 	}
@@ -277,6 +297,7 @@ func (f *BrokerFSM) fetchRetainedRecovery(ctx context.Context, request ReplicaCa
 		return ReplicaCatchupBatch{}, fmt.Errorf("indexed source changed to marked history")
 	}
 	batch.EndOffset, batch.Messages, batch.Compacted = page.EndOffset, page.Messages, page.Compacted
+	batch.HistoryGaps = page.HistoryGaps
 	batch.Verified = page.Exhausted && page.EndOffset == state.cut
 	return f.publishRetainedSource(ctx, ticket, batch)
 }

@@ -45,6 +45,16 @@ scenarios against the same broker release. File checksums and the chart render
 prove which artifacts were inspected. Deployed integration results and
 provenance attestations are separate release evidence.
 
+Kafka 4.1's
+[KRaft startup checks](https://github.com/apache/kafka/blob/4.1.0/core/src/main/scala/kafka/server/KafkaRaftServer.scala)
+require initialized metadata at the configured path and verify the storage
+identity. Cursus stores Raft state and partition logs under one log root.
+The coordinated restore test explicitly sets that root to the restored
+volume mount and disables new cluster bootstrap. The restore job builds its
+candidate with the same Dockerfile used to publish the broker. This path
+binding adds no file copy or hash work to the backup and prevents a fresh
+initialization from concealing an empty restore.
+
 ## Recovery test evidence
 
 Run the [seeded compound fault campaign](../compound-fault-soak.md) from the

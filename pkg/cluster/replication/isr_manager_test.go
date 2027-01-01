@@ -2,6 +2,8 @@ package replication
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,7 +57,7 @@ type MockCommandApplier struct {
 }
 
 func (m *MockCommandApplier) ApplyCommand(prefix string, data []byte) error {
-	if prefix == "PARTITION" || prefix == "ISR_CATCHUP" || prefix == "ISR_EMPTY_RECOVER" {
+	if prefix == "PARTITION" || prefix == "ISR_CATCHUP" || prefix == "ISR_EMPTY_RECOVER" || prefix == "CONSUMER_EMPTY_ISR_CONFLICT" {
 		fullData := fmt.Sprintf("%s:%s", prefix, string(data))
 		result := m.fsm.Apply(&raft.Log{Data: []byte(fullData)})
 		if err, ok := result.(error); ok {
@@ -116,9 +118,14 @@ func TestISRManager_SubmitCatchupProofsFencesIdentityAndAppliesOnLeader(t *testi
 }
 
 func newEmptyISRManagerTest(t *testing.T) (*fsm.BrokerFSM, *ISRManager, *MockCommandApplier) {
+	return newEmptyISRManagerTestWithProvider(t, &FakeHandlerProvider{})
+}
+
+func newEmptyISRManagerTestWithProvider(t *testing.T, provider topic.HandlerProvider) (*fsm.BrokerFSM, *ISRManager, *MockCommandApplier) {
 	t.Helper()
 	cfg := &config.Config{LogDir: t.TempDir()}
-	tm := topic.NewTopicManager(cfg, &FakeHandlerProvider{}, nil)
+	tm := topic.NewTopicManager(cfg, provider, nil)
+	t.Cleanup(tm.Stop)
 	state := fsm.NewBrokerFSM(tm, nil)
 	for _, id := range []string{"node1", "node2", "node3"} {
 		data, err := json.Marshal(fsm.BrokerInfo{
@@ -149,6 +156,63 @@ func newEmptyISRManagerTest(t *testing.T) (*fsm.BrokerFSM, *ISRManager, *MockCom
 	return state, manager, applier
 }
 
+type stalledEmptyISRStorage struct {
+	MockStorageHandler
+	started chan struct{}
+}
+
+func (s *stalledEmptyISRStorage) CaptureContentGenerationContext(ctx context.Context) (disk.ContentGeneration, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return disk.ContentGeneration{}, ctx.Err()
+}
+
+func (s *stalledEmptyISRStorage) CheckContentGenerationContext(ctx context.Context, _ disk.ContentGeneration) error {
+	return ctx.Err()
+}
+
+type stalledEmptyISRProvider struct{ storage *stalledEmptyISRStorage }
+
+func (p stalledEmptyISRProvider) GetHandler(_ string, _ int) (types.StorageHandler, error) {
+	return p.storage, nil
+}
+
+func TestISRManagerStalledProofDoesNotStarveHeartbeatOrRaft(t *testing.T) {
+	storage := &stalledEmptyISRStorage{started: make(chan struct{}, 1)}
+	state, manager, _ := newEmptyISRManagerTestWithProvider(t, stalledEmptyISRProvider{storage})
+	manager.Start()
+	t.Cleanup(manager.Stop)
+	select {
+	case <-storage.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("proof worker did not enter injected storage stall")
+	}
+	var maximum time.Duration
+	for range 100 {
+		started := time.Now()
+		require.Empty(t, manager.BuildCatchupProofs())
+		manager.UpdateHeartbeat("node2")
+		require.True(t, manager.IsBrokerAlive("node2"))
+		maximum = max(maximum, time.Since(started))
+	}
+	t.Logf("100 heartbeat preparation/liveness calls during blocked storage: maximum=%s", maximum)
+	require.Less(t, maximum, 250*time.Millisecond)
+	completed := make(chan interface{}, 1)
+	go func() {
+		completed <- state.Apply(&raft.Log{Index: 50, Data: []byte(`REGISTER:{"id":"node4","status":"active"}`)})
+	}()
+	select {
+	case result := <-completed:
+		require.Nil(t, result)
+		require.Equal(t, uint64(50), state.AppliedIndex())
+	case <-time.After(time.Second):
+		t.Fatal("Raft apply blocked behind proof storage")
+	}
+}
+
 func emptyISRManagerProof(state *fsm.BrokerFSM, brokerID, digest string) fsm.ISRCatchupProof {
 	broker := state.GetBroker(brokerID)
 	return fsm.ISRCatchupProof{
@@ -172,6 +236,103 @@ func TestISRManagerRecoversEmptyISRFromMatchingProofQuorum(t *testing.T) {
 	require.Equal(t, "node1", metadata.Leader)
 	require.Equal(t, 6, metadata.LeaderEpoch)
 	require.NotContains(t, metadata.ISR, "node3", "remaining replicas must use normal catch-up admission")
+}
+
+func TestISRManagerRetainsUnpublishedCertifiedProofUntilReceiptWindowExpires(t *testing.T) {
+	state, manager, _ := newEmptyISRManagerTest(t)
+	manager.heartbeatTimeout = 3 * time.Second
+	ordinary := emptyISRManagerProof(state, "node1", strings.Repeat("a", 64))
+	certified := ordinary
+	certified.ConsumerHistory = &fsm.ConsumerEmptyISRProof{AuthorityDigest: "unpublished"}
+	manager.localProofs = []fsm.ISRCatchupProof{ordinary, certified}
+	manager.localProofsAt = time.Now().Add(-500 * time.Millisecond)
+	// The ordinary proof is consumed. The certified proof cannot currently
+	// publish without a live local replay but remains available for retry.
+	require.Equal(t, []fsm.ISRCatchupProof{ordinary}, manager.BuildCatchupProofs())
+	require.Equal(t, []fsm.ISRCatchupProof{certified}, manager.localProofs)
+	manager.localProofsAt = time.Now().Add(-1500 * time.Millisecond)
+	require.Empty(t, manager.BuildCatchupProofs())
+	require.Len(t, manager.localProofs, 1)
+	manager.localProofsAt = time.Now().Add(-4 * time.Second)
+	require.Empty(t, manager.BuildCatchupProofs())
+	require.Empty(t, manager.localProofs)
+}
+
+func TestISRManagerRejectsInvalidOrdinaryEmptyProof(t *testing.T) {
+	state, manager, _ := newEmptyISRManagerTest(t)
+	proof := emptyISRManagerProof(state, "node1", strings.Repeat("a", 64))
+	proof.LeaderEpoch--
+	require.ErrorContains(t, manager.SubmitCatchupProofs("node1", []fsm.ISRCatchupProof{proof}), "stale leader epoch")
+	require.Empty(t, state.GetPartitionMetadata("orders-0").ISR)
+}
+
+func TestISRManagerCertifiedRetryChecksNonselectedConflict(t *testing.T) {
+	cfg := &config.Config{LogDir: t.TempDir()}
+	tm := topic.NewTopicManager(cfg, &FakeHandlerProvider{}, nil)
+	t.Cleanup(tm.Stop)
+	state := fsm.NewBrokerFSM(tm, nil)
+	apply := func(prefix string, data any, index uint64) {
+		t.Helper()
+		payload, err := json.Marshal(data)
+		require.NoError(t, err)
+		require.Nil(t, state.Apply(&raft.Log{Data: append([]byte(prefix+":"), payload...), Index: index}))
+	}
+	ids := []string{"node1", "node2", "node3"}
+	for _, id := range ids {
+		apply("REGISTER", fsm.BrokerInfo{ID: id, Status: "active", IncarnationID: id + "-process",
+			RecoveryProtocol: fsm.RecoveryProtocolVersionCurrent, LifecycleProtocol: fsm.BrokerProtocolVersionCurrent, ConsumerRecoveryDefaultMinISR: 2}, 1)
+	}
+	definition := topic.DefaultDefinition(config.ConsumerOffsetsTopicName, nil)
+	definition.Partitions, definition.ReplicationFactor = 1, 3
+	definition.Policy.CleanupPolicy = config.CleanupPolicyCompact
+	apply("TOPIC", fsm.TopicCommand{Definition: &definition, LeaderID: "node3"}, 2)
+	key := definition.Name + "-0"
+	meta := state.GetPartitionMetadata(key)
+	meta.ISR = nil
+	payload, err := json.Marshal(meta)
+	require.NoError(t, err)
+	require.Nil(t, state.Apply(&raft.Log{Data: append([]byte("PARTITION:"+key+":"), payload...), Index: 3}))
+	apply("CONSUMER_HISTORY_ACTIVATE", fsm.ConsumerHistoryActivation{Voters: ids}, 4)
+	activation, err := state.BuildConsumerEmptyISRActivation(ids)
+	require.NoError(t, err)
+	apply("CONSUMER_EMPTY_ISR_ACTIVATE", activation, 5)
+	definition, _ = state.GetTopicDefinition(config.ConsumerOffsetsTopicName)
+	meta = state.GetPartitionMetadata(key)
+	authorityBytes, err := json.Marshal(struct {
+		Definition *topic.Definition
+		Metadata   []fsm.PartitionMetadata
+		Revision   uint64
+		MinISR     int
+	}{&definition, []fsm.PartitionMetadata{*meta}, 5, 2})
+	require.NoError(t, err)
+	checksum := sha256.Sum256(authorityBytes)
+	authority := hex.EncodeToString(checksum[:])
+	var proofs []fsm.ISRCatchupProof
+	for _, id := range ids {
+		broker := state.GetBroker(id)
+		proof := fsm.ISRCatchupProof{Topic: definition.Name, Partition: 0, BrokerID: id, LeaderEpoch: meta.LeaderEpoch,
+			LifecycleEpoch: meta.LifecycleEpoch, IncarnationID: broker.IncarnationID, IncarnationEpoch: broker.IncarnationEpoch,
+			RecoveryProtocol: fsm.ConsumerEmptyISRRecoveryProtocolVersion,
+			RetainedPrefix:   &disk.RetainedPrefix{Version: 1, Digest: strings.Repeat("a", 64), HistoryDigest: strings.Repeat("b", 64)},
+			ConsumerHistory: &fsm.ConsumerEmptyISRProof{AuthorityDigest: authority, HistoryVectorDigest: strings.Repeat("c", 64),
+				ReplayDigest: strings.Repeat("d", 64), LocalWitnessID: strings.Repeat("e", 64)}}
+		require.NoError(t, state.ValidateEmptyISRRecoveryProof(proof))
+		proofs = append(proofs, proof)
+	}
+	manager := NewISRManager(context.Background(), state, "node1", time.Second, &MockCommandApplier{IsLeaderResult: true, fsm: state})
+	for _, proof := range proofs[:2] {
+		require.NoError(t, manager.SubmitCatchupProofs(proof.BrokerID, []fsm.ISRCatchupProof{proof}))
+	}
+	command, ready, err := state.BuildISREmptyRecoveryCommand(proofs[:2])
+	require.NoError(t, err)
+	require.True(t, ready)
+	manager.emptyPending[key] = command // The first proposal failed before apply.
+	contradictory := proofs[2]
+	contradictory.ConsumerHistory.ReplayDigest = strings.Repeat("f", 64)
+	require.NoError(t, manager.SubmitCatchupProofs(contradictory.BrokerID, []fsm.ISRCatchupProof{contradictory}))
+	require.NoError(t, manager.retryPendingEmptyISRRecoveries())
+	require.Empty(t, state.GetPartitionMetadata(key).ISR)
+	require.ErrorContains(t, state.ValidateEmptyISRRecoveryProof(proofs[0]), "conflicting certified witnesses")
 }
 
 func TestISRManagerDoesNotMixDivergentOrExpiredProofs(t *testing.T) {

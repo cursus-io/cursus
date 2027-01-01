@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -302,4 +303,40 @@ func mustOffset(t *testing.T, c *Coordinator, group, topic string, partition int
 	offset, found := c.GetOffset(group, topic, partition)
 	require.True(t, found)
 	return offset
+}
+
+func TestCanonicalConsumerMetadataVersionPreservesStrictDecoding(t *testing.T) {
+	record := replayOffset("g", 1, 5, 10)
+	payload, _, err := encodeConsumerMetadataRecord(record)
+	require.NoError(t, err)
+	canonical := string(payload)
+	version, ok := canonicalConsumerMetadataVersion(canonical)
+	require.True(t, ok)
+	require.Equal(t, record.Version, version)
+	for _, test := range []struct {
+		name, payload   string
+		invalid, legacy bool
+	}{
+		{"canonical", canonical, false, false},
+		{"escaped_key", strings.Replace(canonical, `"version"`, `"\u0076ersion"`, 1), false, false},
+		{"duplicate_same", canonical[:len(canonical)-1] + fmt.Sprintf(`,"version":%d}`, version), false, false},
+		{"alternate_case_conflict", canonical[:len(canonical)-1] + fmt.Sprintf(`,"VERSION":%d}`, version+1), true, false},
+		{"duplicate_and_case_conflict", canonical[:len(canonical)-1] + fmt.Sprintf(`,"version":%d,"VERSION":%d}`, version+1, version), true, false},
+		{"unknown", canonical[:len(canonical)-1] + `,"unknown":1}`, true, false},
+		{"trailing", canonical + `{}`, true, false},
+		{"legacy", `{"group":"g","topic":"events","partition":0,"offset":10}`, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			decoded, versioned, err := decodeConsumerMetadataRecord(test.payload)
+			if test.invalid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, !test.legacy, versioned)
+			if versioned {
+				require.Equal(t, canonicalConsumerMetadataRecord(record), decoded)
+			}
+		})
+	}
 }

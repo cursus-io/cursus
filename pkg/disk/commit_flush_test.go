@@ -5,6 +5,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/types"
@@ -59,4 +60,82 @@ func TestFlushCommittedDataReusesOnlyCurrentSyncedBatch(t *testing.T) {
 	require.ErrorContains(t, handler.WriteBatchSync(appendBatch(3, "failed sync")), "injected fsync error")
 	fail.Store(false)
 	expectSyncs(1, func() { handler.FlushCommittedData(3) })
+}
+
+func TestPeriodicSyncReusesCleanDataAndStillFlushesDirtySuffix(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.LogDir = t.TempDir()
+	cfg.DiskFlushIntervalMS = 50
+	cfg.DiskMinFreePercent = 0
+	handler, err := NewDiskHandler(cfg, "orders", 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, handler.Close()) })
+	var syncs atomic.Int64
+	handler.ioMu.Lock()
+	handler.syncFileFn = func(file *os.File) error {
+		syncs.Add(1)
+		return file.Sync()
+	}
+	handler.ioMu.Unlock()
+	batch := func(offset uint64) []types.DiskMessage {
+		return []types.DiskMessage{{Topic: "orders", Offset: offset, Payload: "record"}}
+	}
+	notified := make(chan uint64, 16)
+	handler.SetOnSync(func(end uint64) {
+		select {
+		case notified <- end:
+		default:
+		}
+	})
+	waitTicks := func(end uint64) {
+		t.Helper()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for count := 0; count < 2; {
+			select {
+			case got := <-notified:
+				if got == end {
+					count++
+				}
+			case <-timer.C:
+				t.Fatalf("periodic sync did not notify offset %d", end)
+			}
+		}
+	}
+	require.NoError(t, handler.WriteBatchSync(batch(0)))
+	before := syncs.Load()
+	waitTicks(1)
+	require.Equal(t, before, syncs.Load(), "clean data must not be synced every tick")
+	require.NoError(t, handler.WriteBatch(batch(1)))
+	waitTicks(2)
+	require.Equal(t, before+1, syncs.Load(), "a new dirty suffix must be synced once")
+}
+
+func TestCommittedFlushDoesNotWaitForDurabilityProofLock(t *testing.T) {
+	handler, _ := newLineageHandler(t)
+	require.NoError(t, handler.WriteBatchSync([]types.DiskMessage{{Topic: "orders", Offset: 0, Payload: "committed"}}))
+	var syncs atomic.Int64
+	handler.ioMu.Lock()
+	handler.syncFileFn = func(file *os.File) error {
+		syncs.Add(1)
+		return file.Sync()
+	}
+	handler.ioMu.Unlock()
+
+	handler.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		handler.FlushCommittedData(1)
+		close(done)
+	}()
+	completed := false
+	select {
+	case <-done:
+		completed = true
+	case <-time.After(time.Second):
+	}
+	handler.mu.Unlock()
+	<-done
+	require.True(t, completed, "a busy proof lock must fall back to the ordinary data sync")
+	require.Equal(t, int64(1), syncs.Load())
 }

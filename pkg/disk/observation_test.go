@@ -66,6 +66,84 @@ func TestRuntimeObservationRejectsMissingSegmentMeasurements(t *testing.T) {
 	require.Positive(t, unavailable.RuntimeSnapshot().StatFailures)
 }
 
+func TestRuntimeObservationReusesSealedSizesAndAuditsMissingFiles(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.LogDir = t.TempDir()
+	cfg.DiskMinFreeBytes, cfg.DiskMinFreePercent = 0, 0
+	dm := NewDiskManager(cfg)
+	handler := &DiskHandler{
+		BaseName: filepath.Join(cfg.LogDir, "orders"), segments: []uint64{0, 1, 2, 3, 4, 5}, CurrentSegment: 5,
+	}
+	dm.handlers["orders"] = handler
+	for _, base := range handler.segments {
+		for _, path := range []string{handler.GetSegmentPath(base), handler.GetIndexPath(base)} {
+			require.NoError(t, os.WriteFile(path, []byte("file"), 0o600))
+		}
+	}
+	var paths []string
+	sample := func() RuntimeSnapshot {
+		paths = nil
+		return dm.runtimeSnapshot(func(path string) (os.FileInfo, error) {
+			paths = append(paths, path)
+			return os.Stat(path)
+		})
+	}
+
+	cold := sample()
+	require.Zero(t, cold.StatFailures)
+	require.EqualValues(t, 48, cold.Bytes)
+	require.Len(t, paths, 12)
+
+	require.NoError(t, os.WriteFile(handler.GetSegmentPath(5), []byte("longer"), 0o600))
+	warm := sample()
+	require.Zero(t, warm.StatFailures)
+	require.EqualValues(t, 50, warm.Bytes)
+	require.Len(t, paths, 4, "active files and one sealed pair")
+
+	for _, path := range []string{handler.GetSegmentPath(6), handler.GetIndexPath(6)} {
+		require.NoError(t, os.WriteFile(path, []byte("file"), 0o600))
+	}
+	handler.mu.Lock()
+	handler.segments = append(handler.segments, 6)
+	handler.CurrentSegment = 6
+	handler.mu.Unlock()
+	rotated := sample()
+	require.Zero(t, rotated.StatFailures)
+	require.EqualValues(t, 58, rotated.Bytes)
+	require.Len(t, paths, 6, "active files, newly sealed files and one audited pair")
+	require.Contains(t, paths, handler.GetSegmentPath(5))
+
+	// Retention changes the revision under the ordinary mutation locks. Cached
+	// measurements from the old revision must not be counted.
+	handler.maintenanceMu.Lock()
+	handler.mu.Lock()
+	err := handler.markAsDeletedLocked(handler.GetSegmentPath(0))
+	handler.mu.Unlock()
+	handler.maintenanceMu.Unlock()
+	require.NoError(t, err)
+	afterRetention := sample()
+	require.Zero(t, afterRetention.StatFailures)
+	require.Equal(t, 6, afterRetention.Segments)
+	require.EqualValues(t, 50, afterRetention.Bytes)
+	require.Len(t, paths, 12, "retained files are measured under the new revision")
+
+	missing := handler.GetIndexPath(4)
+	require.NoError(t, os.Remove(missing))
+	var failed RuntimeSnapshot
+	for range afterRetention.Segments {
+		failed = sample()
+		if failed.StatFailures > 0 {
+			break
+		}
+	}
+	require.Positive(t, failed.StatFailures, "round-robin checks detect a missing cached file")
+	require.Positive(t, sample().StatFailures, "failed files must not retain their cached size")
+	require.NoError(t, os.WriteFile(missing, []byte("file"), 0o600))
+	recovered := sample()
+	require.Zero(t, recovered.StatFailures)
+	require.EqualValues(t, afterRetention.Bytes, recovered.Bytes)
+}
+
 func TestRuntimeObservationReconcilesConcurrentRetention(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.LogDir = t.TempDir()

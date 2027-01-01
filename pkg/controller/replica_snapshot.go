@@ -13,6 +13,7 @@ import (
 	"github.com/cursus-io/cursus/pkg/protocol"
 	"github.com/cursus-io/cursus/pkg/recovery"
 	"github.com/cursus-io/cursus/pkg/topic"
+	"github.com/cursus-io/cursus/util"
 )
 
 // CatchupReplicaSnapshots is the synchronous compatibility entry point. The
@@ -106,7 +107,13 @@ func (ch *CommandHandler) CatchupReplicaSnapshotPage(ctx context.Context, reques
 		progress.AfterKey = cursor
 	}
 	if page.Done {
-		return true, ch.Cluster.RaftManager.GetFSM().WithReplicaSnapshotRecoveryFenceContext(ctx, request, func() error { return nil })
+		if err := ch.Cluster.RaftManager.GetFSM().WithReplicaSnapshotRecoveryFenceContext(ctx, request, func() error { return nil }); err != nil {
+			return false, err
+		}
+		if err := ch.ESHandler.RefreshReplicaSnapshotRetention(ctx, request.Topic, request.Partition, actual, request.Leader, request.LeaderEpoch, request.LifecycleEpoch, request.CommittedHWM); err != nil {
+			util.Warn("Snapshot retention disabled after replica catch-up: %v", err)
+		}
+		return true, nil
 	}
 	if len(page.Snapshots) == 0 {
 		return false, fmt.Errorf("snapshot catalog page did not advance")

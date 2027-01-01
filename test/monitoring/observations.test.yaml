@@ -37,9 +37,11 @@ tests:
         values: '1x5'
       - series: 'cursus_storage_filesystem_headroom_ready{namespace="brokers",instance="failed"}'
         values: '1 stale'
-      - series: 'cursus_observation_valid{namespace="brokers",instance="failed",component="runtime"}'
+      - series: 'cursus_observation_valid{namespace="brokers",instance="failed",component="storage"}'
         values: '1 0x1 1x2'
-      - series: 'cursus_observation_last_failed{namespace="brokers",instance="failed",component="runtime"}'
+      - series: 'cursus_observation_valid{namespace="brokers",instance="failed",component="runtime"}'
+        values: '1x5'
+      - series: 'cursus_observation_last_failed{namespace="brokers",instance="failed",component="storage"}'
         values: '0 1x1 0x2'
       - series: 'cursus_observation_valid{namespace="brokers",instance="expired",component="readiness"}'
         values: '1 0x1 1x2'
@@ -63,11 +65,11 @@ tests:
           - exp_labels:
               namespace: brokers
               instance: failed
-              component: runtime
+              component: storage
               severity: warning
             exp_annotations: &unavailable
               summary: Cursus diagnostic observation is unavailable
-              description: A readiness, runtime, or process observation is missing, failed, expired, or over budget. Omitted metrics do not indicate healthy state.
+              description: A readiness, runtime, storage, or process observation is missing, failed, expired, or over budget. Omitted metrics do not indicate healthy state.
           - exp_labels:
               namespace: brokers
               instance: expired

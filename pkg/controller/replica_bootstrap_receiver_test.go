@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/cluster/replication/fsm"
@@ -75,6 +76,11 @@ func replicaReceiverFixture(t *testing.T) (*CommandHandler, *CommandHandler, *re
 
 func replicaReceiverFixtureOptions(t *testing.T, retained, eventSourcing bool) (*CommandHandler, *CommandHandler, *replicaReceiverClient, fsm.ReplicaCatchupRequest, fsm.ReplicaCatchupBatch) {
 	t.Helper()
+	return replicaReceiverFixtureWithPayload(t, retained, eventSourcing, "payload")
+}
+
+func replicaReceiverFixtureWithPayload(t *testing.T, retained, eventSourcing bool, payload string) (*CommandHandler, *CommandHandler, *replicaReceiverClient, fsm.ReplicaCatchupRequest, fsm.ReplicaCatchupBatch) {
+	t.Helper()
 	end := uint64(1)
 	if retained {
 		end = 2
@@ -107,7 +113,7 @@ func replicaReceiverFixtureOptions(t *testing.T, retained, eventSourcing bool) (
 			partition, err := tm.GetTopic("orders").GetPartition(p)
 			require.NoError(t, err)
 			if id == "source" {
-				require.NoError(t, partition.ReplicaAppendWithMode([]types.Message{{Offset: 0, Key: "key", Payload: "payload"}}, true))
+				require.NoError(t, partition.ReplicaAppendWithMode([]types.Message{{Offset: 0, Key: "key", Payload: payload}}, true))
 				require.NoError(t, partition.ApplyReplicaHWM(1))
 				if retained {
 					storage, err := dm.GetHandler("orders", p)
@@ -225,6 +231,93 @@ func TestReplicaBootstrapReceiverSurvivesTurnAndRequiresFreshProof(t *testing.T)
 	require.NoError(t, err)
 	require.True(t, excluded["orders-0"])
 	require.False(t, h.ReplicaBootstrapExcluded("orders", 0))
+}
+
+func TestReplicaBootstrapReceiverKeepsStagePastLegacyTTL(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		expire bool
+	}{
+		{name: "installs_after_legacy_ttl"},
+		{name: "cleans_up_at_attempt_deadline", expire: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				payload := strings.Repeat("x", 3*disk.BootstrapChunkBytes)
+				h, source, client, request, batch := replicaReceiverFixtureWithPayload(t, false, false, payload)
+				// Model a rate-limited export with a finite lifetime and a
+				// refreshed source idle lease on successful reads.
+				source.bootstrapSource.maxLifetime = 8 * time.Minute
+				client.beforeChunk = func(ctx context.Context) error {
+					chunk := client.chunks.Load()
+					if chunk <= 3 {
+						time.Sleep(2 * time.Minute)
+					}
+					if test.expire && chunk == 4 {
+						<-ctx.Done()
+					}
+					return ctx.Err()
+				}
+				started := time.Now()
+				require.NoError(t, h.RecoverReplicaBootstrap(context.Background(), request, batch))
+				a := receiverAttempt(t, h, 0)
+				<-a.done
+				require.Greater(t, time.Since(started), disk.BootstrapTTL)
+				p := receiverPartition(t, h)
+				if test.expire {
+					require.ErrorIs(t, a.err, context.DeadlineExceeded)
+					require.Zero(t, p.NextOffset())
+				} else {
+					require.NoError(t, a.err)
+					require.EqualValues(t, 1, p.NextOffset())
+					require.EqualValues(t, 1, p.GetHWM())
+				}
+				require.False(t, p.BootstrapPending())
+				require.EqualValues(t, 1, client.begins.Load())
+				require.EqualValues(t, 1, client.releases.Load())
+				transferWaitEmpty(t, source.bootstrapSource)
+				for _, directory := range []string{h.Config.LogDir, source.Config.LogDir} {
+					stages, err := filepath.Glob(filepath.Join(directory, "orders", "partition_0.bootstrap-*"))
+					require.NoError(t, err)
+					require.Empty(t, stages, "the attempt must release its snapshot files in %s", directory)
+				}
+			})
+		})
+	}
+}
+
+func TestReplicaBootstrapHistoryBeginDowngradesOnlyUnsupported(t *testing.T) {
+	request := fsm.BootstrapBeginRequest{Version: fsm.BootstrapTransferVersion, Purpose: fsm.BootstrapPurposeReplica,
+		Topic: config.ConsumerOffsetsTopicName, AttemptID: strings.Repeat("a", 32)}
+	legacyError := errors.New("legacy source response")
+	for _, tc := range []struct {
+		name  string
+		first error
+		want  []int
+	}{
+		{"old source", fsm.ErrBootstrapTransferUnsupported, []int{2, 1}},
+		{"unavailable source", fsm.ErrBootstrapTransferUnavailable, []int{2}},
+		{"uncertain delivery", io.ErrUnexpectedEOF, []int{2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var versions []int
+			_, err := beginReplicaBootstrap(context.Background(), request, func(r fsm.BootstrapBeginRequest) (fsm.BootstrapBeginResponse, error) {
+				versions = append(versions, r.Version)
+				r.Version = request.Version
+				require.Equal(t, request, r)
+				if len(versions) == 1 {
+					return fsm.BootstrapBeginResponse{}, tc.first
+				}
+				return fsm.BootstrapBeginResponse{}, legacyError
+			})
+			require.Equal(t, tc.want, versions)
+			if len(tc.want) == 1 {
+				require.ErrorIs(t, err, tc.first)
+			} else {
+				require.ErrorIs(t, err, legacyError)
+			}
+		})
+	}
 }
 
 func TestReplicaBootstrapReceiverTransientRetriesKeepFingerprint(t *testing.T) {

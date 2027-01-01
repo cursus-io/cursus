@@ -53,6 +53,17 @@ func verifyBootstrapIncoming(ctx context.Context, t *bootstrapTransfer) error {
 
 func buildBootstrapCanonicalIndex(ctx context.Context, t *bootstrapTransfer, interval, emptyIndexBytes uint64) error {
 	m := t.metadata
+	var history []historyDigest
+	if len(m.Files) == 3 {
+		var err error
+		history, err = readHistoryDigests(filepath.Join(t.dir, BootstrapHistoryFileID))
+		if err != nil {
+			return err
+		}
+		if history[0].offset < m.StartOffset || history[len(history)-1].offset >= m.EndOffset {
+			return fmt.Errorf("bootstrap consumer history evidence outside logical bounds")
+		}
+	}
 	indexPath := filepath.Join(t.dir, "range-index")
 	// #nosec G304 -- the filename is fixed and t.dir is the privately generated staging directory.
 	index, err := os.OpenFile(indexPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -74,6 +85,12 @@ func buildBootstrapCanonicalIndex(ctx context.Context, t *bootstrapTransfer, int
 			return fmt.Errorf("unmarked bootstrap offset gap")
 		}
 		next = msg.Offset + 1
+		for len(history) != 0 && history[0].offset < msg.Offset {
+			history = history[1:]
+		}
+		if len(history) != 0 && history[0].offset == msg.Offset {
+			return fmt.Errorf("bootstrap consumer history evidence overlaps a retained record")
+		}
 		if t.detached != nil && position == 0 {
 			t.detached.firstOffset = msg.Offset
 		}

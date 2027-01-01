@@ -384,7 +384,7 @@ func (c *ConsumerClient) execTxnCommand(transactionalID, cmd string) (string, er
 	const maxRedirects = 5
 	var lastErr error
 	for attempt := 0; attempt < maxRedirects; attempt++ {
-		conn, _, err := c.connectTransactionCoordinator(transactionalID)
+		conn, address, err := c.connectTransactionCoordinator(transactionalID)
 		if err != nil {
 			return "", err
 		}
@@ -395,7 +395,23 @@ func (c *ConsumerClient) execTxnCommand(transactionalID, cmd string) (string, er
 		}
 
 		var brokerErr *BrokerError
-		if !errors.As(commandErr, &brokerErr) || !strings.EqualFold(brokerErr.Code, "NOT_COORDINATOR") {
+		if !errors.As(commandErr, &brokerErr) {
+			return "", commandErr
+		}
+		if retryTxnOffsetAdmission(cmd, brokerErr) {
+			// The transactional owner rejected the request before recording
+			// the staged offsets. Keep the identical transaction and consumer
+			// identities, and avoid retrying an ambiguous durable mutation.
+			if brokerErr.Code == "consumer_metadata_recovering" && address != "" {
+				c.transactionCoordinators.Store(transactionalID, address)
+			}
+			lastErr = brokerErr
+			if attempt+1 < maxRedirects {
+				time.Sleep(min(100*time.Millisecond<<attempt, time.Second))
+			}
+			continue
+		}
+		if !strings.EqualFold(brokerErr.Code, "NOT_COORDINATOR") {
 			return "", commandErr
 		}
 		addr, addrErr := c.transactionCoordinatorAddress(brokerErr)
@@ -408,7 +424,12 @@ func (c *ConsumerClient) execTxnCommand(transactionalID, cmd string) (string, er
 			time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
 		}
 	}
-	return "", fmt.Errorf("transaction coordinator redirect limit exceeded: %w", lastErr)
+	return "", fmt.Errorf("transaction coordinator retry limit exceeded: %w", lastErr)
+}
+
+func retryTxnOffsetAdmission(cmd string, err *BrokerError) bool {
+	return strings.HasPrefix(cmd, "SEND_OFFSETS_TO_TXN ") && err != nil && err.Retryable && err.Fields["reason"] == "" &&
+		(err.Code == "consumer_metadata_recovering" || err.Code == "coordinator_not_available")
 }
 
 func (c *ConsumerClient) connectTransactionCoordinator(transactionalID string) (net.Conn, string, error) {

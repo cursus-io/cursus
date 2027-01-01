@@ -79,14 +79,18 @@ func (d *DiskHandler) flushLoop() {
 			// Check the proof after draining queued writes. A newer dirty
 			// suffix still needs the ordinary flush.
 			alreadySynced := false
-			if request.committedOffset != 0 {
-				d.mu.Lock()
-				d.ioMu.Lock()
-				proof := d.syncedBatch
-				alreadySynced = proof.file != nil && proof.file == d.file &&
-					proof.revision == d.contentRevision && proof.end == d.writtenTail &&
-					proof.end >= request.committedOffset && d.writeAvailabilityError() == nil
+			// Proof reuse is an optimization. Never wait on an additional
+			// metadata lock for it; the ordinary data barrier remains safe
+			// when either proof lock is busy.
+			if request.committedOffset != 0 && d.mu.TryLock() {
+				ioLocked := d.ioMu.TryLock()
+				if ioLocked {
+					alreadySynced = d.currentDataSyncCoversTailLocked() && d.syncedBatch.end >= request.committedOffset
+				}
 				d.mu.Unlock()
+				if !ioLocked {
+					d.ioMu.Lock()
+				}
 			} else {
 				d.ioMu.Lock()
 			}
@@ -140,11 +144,13 @@ func (d *DiskHandler) syncLoop() {
 	ticker := time.NewTicker(time.Duration(d.syncIntervalMS) * time.Millisecond)
 	defer ticker.Stop()
 
+	var syncedIndex periodicIndexSync
 	for {
 		select {
 		case <-ticker.C:
 			d.mu.Lock()
 			if d.bootstrapPending.Load() {
+				syncedIndex = periodicIndexSync{}
 				d.mu.Unlock()
 				continue
 			}
@@ -152,7 +158,7 @@ func (d *DiskHandler) syncLoop() {
 			syncSuccess := false
 
 			if d.file != nil {
-				if err := d.syncFile(d.file); err == nil {
+				if err := d.syncCurrentDataLocked(); err == nil {
 					syncSuccess = true
 				} else {
 					util.Error("failed to sync data file: %v", err)
@@ -161,21 +167,24 @@ func (d *DiskHandler) syncLoop() {
 				}
 			}
 
-			if d.indexFile != nil {
-				if err := d.indexFile.Sync(); err != nil {
-					util.Error("failed to sync index file: %v", err)
-					_ = d.markWriteUnavailable(fmt.Errorf("periodic index sync: %w", err))
-					syncSuccess = false
-				}
+			if err := d.syncCurrentIndexLocked(&syncedIndex, (*os.File).Sync); err != nil {
+				util.Error("failed to sync index file: %v", err)
+				_ = d.markWriteUnavailable(fmt.Errorf("periodic index sync: %w", err))
+				syncSuccess = false
 			}
 
 			currentOffset := atomic.LoadUint64(&d.AbsoluteOffset)
+			// Background lineage never initializes a missing or suppressed
+			// proof. Preserve notification and verification of existing ones.
+			updateLineage := d.lineage != nil && !d.lineageAutoSuppressed
 			d.ioMu.Unlock()
 			d.mu.Unlock()
 
 			if syncSuccess {
 				d.notifySync(currentOffset)
-				d.requestLineageUpdate()
+				if updateLineage {
+					d.requestLineageUpdate()
+				}
 			}
 		case <-d.done:
 			return
@@ -500,6 +509,11 @@ func (d *DiskHandler) WriteDirect(topic string, partition int, msg types.Message
 			d.indexBytesWritten += uint64(types.IndexEntrySize)
 		}
 	}
+	// The direct write crossed the same data sync boundary as a synchronous
+	// batch. Record its proof only after all required index work succeeded.
+	if newAbsOffset == d.writtenTail {
+		d.syncedBatch = committedDataSync{file: d.file, revision: d.contentRevision, end: newAbsOffset}
+	}
 	if d.lineage != nil && msg.Offset < d.lineage.tail.EndOffset {
 		d.lineage = nil
 	}
@@ -627,7 +641,7 @@ func (d *DiskHandler) Flush() {
 }
 
 // FlushCommittedData drains pending writes and synchronizes the data file
-// unless a synchronous batch already covered the current log and committed offset.
+// unless a successful sync already covered the current log and committed offset.
 func (d *DiskHandler) FlushCommittedData(hwm uint64) {
 	d.flush(hwm)
 }

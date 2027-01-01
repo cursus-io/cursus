@@ -170,7 +170,7 @@ func TestBootstrapTransferSourceCertificateEviction(t *testing.T) {
 	s.mu.Unlock()
 }
 
-func TestBootstrapTransferSourceStaleContinuityFullFallback(t *testing.T) {
+func TestBootstrapTransferSourceCleanLeaderEpochRevalidatesSuffix(t *testing.T) {
 	h, s, r := transferSourceFixture(t)
 	first, err := h.BeginBootstrapTransfer(context.Background(), r)
 	require.NoError(t, err)
@@ -181,9 +181,13 @@ func TestBootstrapTransferSourceStaleContinuityFullFallback(t *testing.T) {
 	r.LeaderEpoch++
 	r.AttemptID = transferID(t)
 	r.PriorCertificateID = first.CertificateID
+	r.SuffixStart = first.Manifest.EndOffset
 	response, err := h.BeginBootstrapTransfer(context.Background(), r)
 	require.NoError(t, err)
-	require.Equal(t, fsm.BootstrapCaptureFull, response.CaptureMode)
+	require.Equal(t, fsm.BootstrapCaptureSuffix, response.CaptureMode)
+	require.Equal(t, r.SuffixStart, response.StartOffset)
+	require.Equal(t, int64(0), response.Manifest.Files[0].Size)
+	require.NotEqual(t, first.CertificateID, response.CertificateID)
 	require.Equal(t, r, response.Request)
 }
 

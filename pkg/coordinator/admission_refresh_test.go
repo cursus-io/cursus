@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
@@ -57,6 +58,35 @@ func TestAdmissionRefreshPreservesClocksAndDoesNotExtendTimeout(t *testing.T) {
 	c.expirationHandler = func(_ string, _ int, members []string) error { expired = members; return nil }
 	c.checkSingleGroupTimeout("live", 30*time.Second)
 	require.Equal(t, []string{"member"}, expired, "admin requests must not grant new ownership/session grace")
+}
+
+func TestAdmissionRefreshAndOwnershipReloadStartAtCheckpointCut(t *testing.T) {
+	c, handler, _ := admissionClockFixture(t)
+	baseline := c.ExportState()
+	checkpoint := &ConsumerRecoveryEnvelope{
+		Version: ConsumerRecoveryCheckpointVersion, KnownComplete: true,
+		RaftCompatibilityKnown: true, SourcePartitionsKnown: true,
+		RaftCompatibilityState: baseline, SourcePartitions: map[string][]int{"live": {0}},
+		ReplayStartOffsets: []uint64{2, 0, 0, 0},
+	}
+	require.NoError(t, c.ImportStateWithRecovery(baseline, checkpoint))
+	legacy, err := json.Marshal(OffsetCommitMessage{Group: "live", Topic: "payments", Partition: 0, Offset: 1})
+	require.NoError(t, err)
+	handler.messages[0][0] = types.Message{Offset: 0, Key: "legacy-live-payments", Payload: string(legacy)}
+	handler.messages[0] = append(handler.messages[0], encodedMetadataMessage(t, ConsumerMetadataRecord{
+		Version: ConsumerMetadataRecordVersion, Type: ConsumerMetadataRecordOffsetSnapshot,
+		Group: "live", Topic: "payments", Epoch: 1, Revision: 1,
+		Offsets: []OffsetItem{{Partition: 0, Offset: 42}},
+	}, 2))
+	require.NoError(t, recoverDeferredMetadataForTest(t, c))
+	for _, reload := range []func() error{c.RefreshConsumerMetadataForAdmission, c.ReloadDistributedConsumerMetadata} {
+		require.NoError(t, reload())
+		offset, found := c.GetOffset("live", "payments", 0)
+		require.True(t, found)
+		require.Equal(t, uint64(42), offset)
+	}
+	handler.messages[0] = append(handler.messages[0], types.Message{Offset: 3, Key: "legacy-live-payments", Payload: string(legacy)})
+	require.ErrorContains(t, c.RefreshConsumerMetadataForAdmission(), "legacy consumer offset records after checkpoint cut")
 }
 
 func TestAdmissionRefreshRetainsHeartbeatReceivedDuringScan(t *testing.T) {

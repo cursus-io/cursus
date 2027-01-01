@@ -94,11 +94,11 @@ func (ch *CommandHandler) consumerOffsetRoute(internalTopic *topic.Topic, groupN
 	if ch.hasRouter() {
 		routes, _, err := ch.Cluster.RaftManager.GetFSM().ConsumerMetadataRoutes([]string{groupName})
 		if err != nil {
-			return "", nil, fmt.Errorf("resolve durable consumer offset partition: %w", err)
+			return "", nil, fmt.Errorf("ERROR: coordinator_not_available reason=%q", "resolve durable consumer offset partition: "+err.Error())
 		}
 		route := routes[groupName]
 		if route.Owner != ch.Cluster.Router.BrokerID() {
-			return "", nil, fmt.Errorf("consumer metadata origin is not the current coordinator")
+			return "", nil, fmt.Errorf("ERROR: coordinator_not_available reason=%q", "consumer metadata origin is not the current coordinator")
 		}
 		return strconv.Itoa(route.Partition), &route, nil
 	}
@@ -113,7 +113,7 @@ func consumerOffsetAppendError(response string) error {
 		if parsed.Retryable {
 			return fmt.Errorf("%s", response)
 		}
-		if parsed.Code == "broker_error" || parsed.Code == "consumer_route_fenced" {
+		if parsed.Code == "broker_error" || parsed.Code == "consumer_route_fenced" || parsed.Code == "PARTITION_LEADER_FENCED" {
 			return fmt.Errorf("ERROR: coordinator_not_available reason=%q", "consumer offset append failed: "+response)
 		}
 	}

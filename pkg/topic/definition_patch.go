@@ -24,6 +24,7 @@ type DefinitionPatch struct {
 	Idempotent        *bool     `json:"idempotent,omitempty"`
 	EventSourcing     *bool     `json:"event_sourcing,omitempty"`
 	AggregateReplay   *bool     `json:"aggregate_replay,omitempty"`
+	SnapshotRetention *string   `json:"snapshot_retention,omitempty"`
 	MinInSyncReplicas *int      `json:"min_in_sync_replicas,omitempty"`
 	CleanupPolicy     *string   `json:"cleanup_policy,omitempty"`
 	RetentionHours    *int      `json:"retention_hours,omitempty"`
@@ -127,6 +128,9 @@ func MergeDefinitionPatch(current Definition, patch DefinitionPatch, existing bo
 		}
 		next.Policy.AggregateReplay = *patch.AggregateReplay
 	}
+	if patch.SnapshotRetention != nil {
+		next.Policy.SnapshotRetention = *patch.SnapshotRetention
+	}
 	if patch.MinInSyncReplicas != nil {
 		value := *patch.MinInSyncReplicas
 		next.Policy.MinInSyncReplicas = &value
@@ -162,6 +166,9 @@ func MergeDefinitionPatch(current Definition, patch DefinitionPatch, existing bo
 
 	next, err = next.Normalize()
 	if err != nil {
+		return current, err
+	}
+	if err := validateCleanupPolicyForTopic(next.Policy, nil, next.EventSourcing); err != nil {
 		return current, err
 	}
 	if !existing {

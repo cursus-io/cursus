@@ -56,15 +56,16 @@ type ReadinessSource interface {
 
 // Collector publishes expiring runtime observations. Collect never queries storage.
 type Collector struct {
-	worker       *observation.Worker[[]prometheus.Metric]
-	topics       topicSource
-	groups       groupSource
-	disk         diskSource
-	streams      streamSource
-	cluster      clusterSource
-	readiness    ReadinessSource
-	descriptors  []*prometheus.Desc
-	transactions transactionSource
+	worker        *observation.Worker[[]prometheus.Metric]
+	storageWorker *observation.Worker[[]prometheus.Metric]
+	topics        topicSource
+	groups        groupSource
+	disk          diskSource
+	streams       streamSource
+	cluster       clusterSource
+	readiness     ReadinessSource
+	descriptors   []*prometheus.Desc
+	transactions  transactionSource
 
 	observationMu       sync.Mutex
 	observationFailures map[observationFailureKey]uint64
@@ -246,6 +247,9 @@ func NewCollector(topics topicSource, groups groupSource, diskState diskSource, 
 	if len(transactions) > 0 {
 		c.transactions = transactions[0]
 	}
+	if diskState != nil {
+		c.storageWorker = observation.New[[]prometheus.Metric](5*time.Second, observation.Timeout, 15*time.Second)
+	}
 	c.descriptors = []*prometheus.Desc{
 		c.ready, c.topicCount, c.metadataLoadFailure, c.metadataRestoredTopics, c.metadataOrphanTopics,
 		c.metadataDurabilityWarning, c.metadataDurabilityWarningsTotal,
@@ -303,6 +307,9 @@ func (c *Collector) sample(ctx context.Context) ([]prometheus.Metric, error) {
 		key := partitionKey(partition.Topic, partition.Partition)
 		partitionState[key] = partition
 		partitionKeysByTopic[partition.Topic] = append(partitionKeysByTopic[partition.Topic], key)
+		if partition.RangeUnavailable {
+			continue
+		}
 		ch(gauge(c.logStart, float64(partition.LogStart), partition.Topic, partitionLabel))
 		ch(gauge(c.logEnd, float64(partition.LogEnd), partition.Topic, partitionLabel))
 		ch(gauge(c.highWatermark, float64(partition.HighWatermark), partition.Topic, partitionLabel))
@@ -340,9 +347,6 @@ func (c *Collector) sample(ctx context.Context) ([]prometheus.Metric, error) {
 		activeStreams = c.streams.ActiveCount()
 	}
 	ch(gauge(c.activeStreams, float64(activeStreams)))
-	if err := c.collectStorage(ch); err != nil {
-		return nil, err
-	}
 	c.collectWire(ch)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -416,13 +420,16 @@ func (c *Collector) collectGroups(
 				continue
 			}
 			committed := positions[key]
+			partitionLabel := strconv.Itoa(partition.Partition)
+			ch(gauge(c.groupCommittedOffset, float64(committed), name, partition.Topic, partitionLabel))
+			if partition.RangeUnavailable {
+				continue
+			}
 			lag := uint64(0)
 			if partition.HighWatermark > committed {
 				lag = partition.HighWatermark - committed
 			}
 			outOfRange := committed < partition.LogStart || committed > partition.HighWatermark
-			partitionLabel := strconv.Itoa(partition.Partition)
-			ch(gauge(c.groupCommittedOffset, float64(committed), name, partition.Topic, partitionLabel))
 			ch(gauge(c.groupLag, float64(lag), name, partition.Topic, partitionLabel))
 			ch(gauge(c.groupOffsetOutOfRange, boolValue(outOfRange), name, partition.Topic, partitionLabel))
 		}
@@ -571,28 +578,29 @@ func timestampSeconds(value time.Time) float64 {
 	return float64(value.Unix())
 }
 
-func (c *Collector) collectStorage(ch func(prometheus.Metric)) error {
-	if c.disk == nil {
-		return nil
-	}
+func (c *Collector) sampleStorage(ctx context.Context) ([]prometheus.Metric, error) {
 	state := c.disk.RuntimeSnapshot()
-	if state.StatFailures > 0 {
-		return fmt.Errorf("storage observation failed: %d stat failures", state.StatFailures)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	ch(gauge(c.storageHandlers, float64(state.Handlers)))
-	ch(gauge(c.storageSegments, float64(state.Segments)))
-	ch(gauge(c.storageBytes, float64(state.Bytes)))
-	ch(gauge(c.storageFilesystemFreeBytes, float64(state.FilesystemFreeBytes)))
-	ch(gauge(c.storageFilesystemTotalBytes, float64(state.FilesystemTotalBytes)))
-	ch(gauge(c.storageFilesystemHeadroom, boolValue(state.FilesystemHeadroomOK)))
-	ch(gauge(c.storagePendingWrites, float64(state.PendingWrites)))
-	ch(gauge(c.storageActiveReaders, float64(state.ActiveReaders)))
-	ch(gauge(c.storageStatFailures, float64(state.StatFailures)))
-	ch(gauge(c.storageSegmentCacheEntries, float64(state.SegmentCacheEntries)))
-	ch(gauge(c.storageSegmentCacheHits, float64(state.SegmentCacheHits)))
-	ch(gauge(c.storageSegmentCacheMisses, float64(state.SegmentCacheMisses)))
-	ch(gauge(c.storageSegmentCacheEvictions, float64(state.SegmentCacheEvictions)))
-	return nil
+	if state.StatFailures > 0 {
+		return nil, fmt.Errorf("storage observation failed: %d file measurement failures", state.StatFailures)
+	}
+	return []prometheus.Metric{
+		gauge(c.storageHandlers, float64(state.Handlers)),
+		gauge(c.storageSegments, float64(state.Segments)),
+		gauge(c.storageBytes, float64(state.Bytes)),
+		gauge(c.storageFilesystemFreeBytes, float64(state.FilesystemFreeBytes)),
+		gauge(c.storageFilesystemTotalBytes, float64(state.FilesystemTotalBytes)),
+		gauge(c.storageFilesystemHeadroom, boolValue(state.FilesystemHeadroomOK)),
+		gauge(c.storagePendingWrites, float64(state.PendingWrites)),
+		gauge(c.storageActiveReaders, float64(state.ActiveReaders)),
+		gauge(c.storageStatFailures, float64(state.StatFailures)),
+		gauge(c.storageSegmentCacheEntries, float64(state.SegmentCacheEntries)),
+		gauge(c.storageSegmentCacheHits, float64(state.SegmentCacheHits)),
+		gauge(c.storageSegmentCacheMisses, float64(state.SegmentCacheMisses)),
+		gauge(c.storageSegmentCacheEvictions, float64(state.SegmentCacheEvictions)),
+	}, nil
 }
 
 func (c *Collector) collectWire(ch func(prometheus.Metric)) {

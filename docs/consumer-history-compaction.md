@@ -8,6 +8,67 @@ The completed [whole-broker scaling report](consumer-history-whole-broker-result
 contains the hosted Linux 100 / 1,000 / 10,000 baseline/fix matrix, physical
 retained-log bounds, cache-miss recovery and all measured costs.
 
+## Idle certification
+
+Apache Kafka 4.1.0's [LogCleanerManager](https://github.com/apache/kafka/blob/13f70256db3c994c590e5d262a7cc50b9e973204/storage/src/main/java/org/apache/kafka/storage/internals/log/LogCleanerManager.java)
+uses a cleaned-offset checkpoint to identify eligible dirty bytes and excludes
+the active or unstable tail. Its
+[LogCleaner](https://github.com/apache/kafka/blob/13f70256db3c994c590e5d262a7cc50b9e973204/storage/src/main/java/org/apache/kafka/storage/internals/log/LogCleaner.java)
+updates progress after cleaning. Cursus adopts progress reuse, but its
+certification also depends on the full consumer compatibility baseline,
+cross-partition physical provenance and transaction visibility. A partition
+offset alone cannot prove that an older range remains free of superseded
+records.
+
+The monitor remembers only successful no-removal ranges on a complete local
+source vector. It compares the topic and durable prefix identities, retained
+starts, committed ends, topology, authority/recovery generations, transaction
+activation, resolver bindings and decision/evidence generations. Before
+remembering a range it captures these inputs again after certification.
+Adjacent clean ranges coalesce. Remote or unavailable provenance, any input
+change or a process restart discards the optimization. An empty segment still
+uses the checked installation path. For a zero-removal certificate, the full
+and raw replay checks still run, while a filtered replay of identical input is
+unnecessary. Every physical rewrite retains the existing certificate,
+publication, storage-generation and recovery fences. The idle cache cannot
+authorize deletion or participate in recovery.
+
+Regression checks exercise unchanged input, decision changes without HWM
+movement, resolver rebinding, compatibility authority changes, a new monitor,
+cross-partition identity/bounds changes, a newly committed superseding record
+and cache-absent recovery of the new offset. Existing mixed-source, remote,
+transaction, bootstrap and crash-stage tests retain their deletion and replay
+contracts.
+
+### Local idle measurement (2026-12-19)
+
+`RUN_CONSUMER_HISTORY_IDLE_MEASURE=1 go test ./pkg/controller -run
+^TestConsumerHistoryIdleMeasurement$ -count=1 -v` uses the real disk controller,
+four local metadata partitions, 1,024 distinct groups in one partition, 64 offsets per group,
+64 KiB segments, and one warm-up certification followed by five maintenance
+checks without writes. The fixture raises the scan budget to isolate work from
+the production rate limiter. On Windows with Go 1.25.0, the baseline
+`63061f15f93431d14dff490e2ea0d45d5b77de4d` and this change produced:
+
+| Five unchanged checks | Baseline | Idle certification |
+| --- | ---: | ---: |
+| Decoded key/payload bytes | 35,604,480 | 0 |
+| Cumulative Go allocation bytes | 1,209,760,432 | 294,816 |
+| Starting heap bytes | 6,555,072 | 6,567,768 |
+| Sampled peak heap bytes | 53,577,864 | 6,862,584 |
+| Elapsed time | 10.869 s | 0.029 s |
+
+The final optimized rerun read zero source bytes, allocated 294,968 bytes,
+and sampled a 6,855,824-byte peak heap in 0.022 s. The mutation and recovery
+fixture independently restored the superseding offset (43) after removing
+the recovery index, reading 256 source records and 296,704 key/payload bytes.
+
+These single-run samples measure the controller maintenance path with warm
+local storage, rather than whole-cluster Linux memory or physical device I/O.
+The baseline and optimized starting live heaps were comparable. The result
+demonstrates eliminated repeat decoding and reduced transient heap pressure;
+it does not quantify production cgroup memory or page-cache reclamation.
+
 ## Remaining-work design and regression contract
 
 The follow-up compares against Apache Kafka release commit
@@ -38,13 +99,18 @@ or removed by the same atomic segment publication. Control sequence numbers are
 the positive coordinator epoch; ownership movement advances sequence without
 creating another producer ID. Old control identities remain protected.
 
-A whole closed-prefix certificate can be reused for an ordered segment sweep
-only when every target group's ordinary state has one physical source, each semantic key advances
-epoch/revision, and lifecycle formats stay constant within an epoch. The retained
-final witnesses then preserve **every intermediate state**, not just final replay
-equivalence. Other histories use the conservative single-segment path. Each
-publication reacquires admission/FSM/storage fences and validates all identities;
-only its own successful rewrite can advance the certificate generation. Scanning
+A whole closed-prefix certificate can be reused for an ordered segment sweep.
+Groups with one physical source can reclaim their superseded ordinary state
+when each semantic key advances epoch/revision and lifecycle formats stay
+constant within an epoch. For other groups, the sweep keeps registrations,
+lifecycle snapshots and reservation records. It can still reclaim superseded
+offset snapshots. Replay sorts those snapshots by epoch and revision, and the
+retained witnesses preserve the latest offsets and physical provenance after
+each segment. The sweep retains legacy records under the checkpoint cut. When
+the ordered proof cannot authorize any useful reclamation, maintenance can
+still certify one segment independently.
+Each publication reacquires admission/FSM/storage fences and validates all identities.
+Only its own successful rewrite can advance the certificate generation. Scanning
 uses the monitor's cancellation context, avoiding a fixed one-minute deadline
 that could restart a large scan forever. Each individual admission acquisition
 still has a 250 ms bound. When the FSM fence was never entered, publication can
@@ -56,8 +122,9 @@ Version-7 transactional intents may reside on another physical partition. They
 do not supply materialized offset state and use the separate retirement proof;
 the final intent preserves that source's provenance and producer continuity.
 Cross-partition transaction tests replay after every single-frame publication,
-including each gap between intent and control removal. Ordinary multi-source
-histories still require conservative single-segment certification.
+including each gap between intent and control removal. Mixed-source ordinary
+history tests replay after each publication and compare both offsets and
+physical provenance.
 
 Nonreplica partitions use the existing budgeted detached-transfer cache, with
 raw reads and immutable adopted-prefix generation. Before publication, refresh
@@ -281,6 +348,54 @@ deadline. This does not prove maintenance keeps up with an arbitrary append
 rate or segment-creation rate. Transaction intent/control frames require the
 additional v7 retirement proof. Distinct deleted-group fences and reservation-decision
 state can still grow: this is not a bound on every consumer metadata workload.
+
+Certification now scans at most 128 raw offsets per local read-view callback and
+caps decoded data at 1 MiB (except for one oversized record), including invisible
+transaction records. It releases
+all local views before the next page, even when a page returns no visible records.
+Each broker limits the combined certification passes to 2,000 scanned records/s
+and 4 MiB/s of decoded data by default. Configure `consumer.history.scan.records.per.second`
+and `consumer.history.scan.bytes.per.second` (or
+`CONSUMER_HISTORY_SCAN_RECORDS_PER_SECOND` and
+`CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND`) to set the limits for each broker.
+For a supervised initial backfill, `CONSUMER_HISTORY_SCAN_BYTES_PER_SECOND=33554432`
+sets the decoded-byte limit to 32 MiB/s. Start with one broker after all partitions
+have full ISR. Watch request latency, disk pressure, and recovery before moving
+to the next broker. Use a lower limit for continuous maintenance. The record rate
+also limits certification, and physical I/O depends on the host and cache.
+Source identities, committed cuts, replay equivalence, and the final fenced
+installation checks still decide whether a scan may delete records. A changed
+source aborts the attempt and starts a fresh proof on the next pass. Large
+histories can therefore take longer to shrink, but certification does not hold
+partition read views while waiting for its budget.
+
+Certified compaction records the SHA-256 of each removed frame in a checksummed,
+size-bound segment companion file. It publishes the evidence before replacing
+the log. The recovery verifier compares every logical offset in the challenged
+prefix, using the retained frame if present and the certified hash for a marked
+gap. A peer can acknowledge the compacted prefix even while it retains the
+original records. No committed offset, leader fence, or ISR admission
+requirement changes. Unavailable, invalid or unmatched evidence falls back to
+the existing retained-prefix and snapshot rules. Older peers echo the physical
+challenge and continue to use those rules. A canceled scan resumes from a
+validated checkpoint while the local storage generation is current.
+A durable replica bootstrap now negotiates a versioned Begin request for
+consumer history and carries the available certified gap hashes as a
+checksummed file alongside the canonical records. Installation maps the
+hashes to the canonical segment within the same crash-recoverable transaction.
+An older source explicitly rejects the new Begin version, allowing the
+receiver to retry the original format. Older compactions and older transfers
+can still lack the necessary hashes. A canonical segment carries at most
+262,144 evidence entries in the existing bounded format. If a merged snapshot
+exceeds that bound, remaining marked gaps cannot participate in a complete
+original-history proof, and recovery retains its safe fallback.
+
+The companion file uses 40 bytes per removed frame plus a fixed header and
+checksum. Before deleting an empty interior segment, the compactor merges its evidence
+into the predecessor. If that merge would exceed the evidence limit, it keeps
+the empty boundary and its proof.
+Retained log byte metrics exclude the companion files. Use filesystem usage
+when measuring the net savings after a restart.
 
 Observe `cursus_consumer_history_runs_total{result}` for completed/deferred/skipped
 attempts, `cursus_consumer_history_phase_seconds{phase}` for capture/certify/publish

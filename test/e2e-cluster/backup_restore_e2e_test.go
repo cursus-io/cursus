@@ -141,6 +141,16 @@ func runAcknowledgedClusterBackupRestore(t *testing.T, source, candidate string)
 		require.True(t, ok)
 		service["image"] = restoreImages[node]
 		delete(service, "build")
+		environment, ok := service["environment"].([]any)
+		require.True(t, ok)
+		for index, entry := range environment {
+			if entry == "BOOTSTRAP_CLUSTER=true" {
+				environment[index] = "BOOTSTRAP_CLUSTER=false"
+			}
+		}
+		// The published image defaults to /data/logs. Use the path at which
+		// the restored volume is mounted and require the persisted Raft state.
+		service["environment"] = append(environment, "LOG_DIR=/app/cluster-logs")
 	}
 	restoreConfiguration, err := yaml.Marshal(document)
 	require.NoError(t, err)

@@ -16,6 +16,7 @@ type ConsumerMetadataRecoveryStageRequest struct {
 	RequiredGeneration uint64
 	Metadata           []fsm.PartitionMetadata
 	Partitions         []int
+	Certificate        *fsm.ConsumerPartitionCertificate
 }
 type ConsumerMetadataRecoverySource struct {
 	BrokerID, IncarnationID string

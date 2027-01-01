@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 )
 
 // ContentGeneration is an opaque, comparable local witness for a handler's
@@ -24,6 +25,48 @@ func (g ContentGeneration) IsImmediateSuccessorOf(previous ContentGeneration) bo
 
 var ErrStaleContentGeneration = errors.New("stale disk content generation")
 var ErrContentPublicationBusy = errors.New("disk content publication busy")
+var ErrContentGenerationPinned = errors.New("disk committed prefix is pinned by a recovery proof")
+
+// ContentGenerationPin excludes managed destructive transitions until the
+// caller's replicated authority changes. Appends beyond the captured prefix
+// remain permitted. A process restart destroys this local pin and must be
+// fenced by the broker incarnation protocol.
+type ContentGenerationPin struct {
+	once   sync.Once
+	owners []*DiskHandler
+}
+
+func TryPinContentGenerations(tokens []ContentGeneration) (*ContentGenerationPin, error) {
+	pin := &ContentGenerationPin{}
+	seen := make(map[*DiskHandler]bool, len(tokens))
+	err := TryPublishIfContentGenerations(tokens, func() {
+		for _, token := range tokens {
+			if !seen[token.owner] {
+				seen[token.owner] = true
+				token.owner.contentPins++
+				pin.owners = append(pin.owners, token.owner)
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return pin, nil
+}
+
+// Release must be called without FSM or partition transition gates.
+func (p *ContentGenerationPin) Release() {
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		for _, owner := range p.owners {
+			owner.mu.Lock()
+			owner.contentPins--
+			owner.mu.Unlock()
+		}
+	})
+}
 
 // TryPublishIfContentGenerations validates all local generations atomically.
 // It never waits while holding another handler's locks: contention releases the
@@ -158,6 +201,9 @@ func (d *DiskHandler) contentGenerationLocked() ContentGeneration {
 
 // Caller holds mu, immediately before a potentially destructive operation.
 func (d *DiskHandler) advanceContentGenerationLocked() error {
+	if d.contentPins != 0 {
+		return ErrContentGenerationPinned
+	}
 	d.retentionTimes = nil
 	if _, err := replaceCleanupGeneration(d.BaseName, false); err != nil {
 		return d.markWriteUnavailable(err)

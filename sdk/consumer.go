@@ -650,7 +650,9 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 	c.commitConnMu.Lock()
 	defer c.commitConnMu.Unlock()
 
-	for attempt := 0; attempt < 2; attempt++ {
+	loadingBackoff := 100 * time.Millisecond
+	retryUsed := false
+	for attempt := 0; ; attempt++ {
 		if err := requestCtx.Err(); err != nil {
 			LogDebug("Batch commit stopped before attempt %d: %v", attempt+1, err)
 			return false
@@ -678,10 +680,31 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 			}
 			var brokerErr *BrokerError
 			if errors.As(err, &brokerErr) {
-				if c.handleNotCoordinatorResponse(conn, "BATCH_COMMIT", brokerErr) {
+				redirected := c.handleNotCoordinatorResponse(conn, "BATCH_COMMIT", brokerErr)
+				if redirected || retryableCoordinatorCommit(brokerErr) {
 					c.discardCommitConnLocked(conn)
-					LogWarn("Batch commit coordinator moved: %v", brokerErr)
-					return false
+					if !c.assignmentCanCommit(assignmentGeneration, allowClosing) {
+						return false
+					}
+					if redirected {
+						if retryUsed {
+							return false
+						}
+						retryUsed = true
+						continue
+					}
+					// Loading is an explicit coordinator response. Preserve the
+					// original generation, member and vector until the existing
+					// request deadline; transport ambiguity still has one retry.
+					timer := time.NewTimer(loadingBackoff)
+					select {
+					case <-requestCtx.Done():
+						timer.Stop()
+						return false
+					case <-timer.C:
+					}
+					loadingBackoff = min(2*loadingBackoff, time.Second)
+					continue
 				}
 				switch strings.ToUpper(brokerErr.Code) {
 				case "NOT_OWNER", "GEN_MISMATCH", "REBALANCE_REQUIRED", "MEMBER_NOT_FOUND":
@@ -693,12 +716,13 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 				LogError("Batch commit rejected: %v", brokerErr)
 				return false
 			}
-			LogError("Batch commit transport failed (attempt %d/2): %v", attempt+1, err)
+			LogError("Batch commit transport failed (attempt %d): %v", attempt+1, err)
 			c.markCoordinatorReconnect()
 			c.discardCommitConnLocked(conn)
-			if attempt == 0 && requestCtx.Err() == nil &&
+			if !retryUsed && requestCtx.Err() == nil &&
 				c.assignmentCanCommit(assignmentGeneration, allowClosing) &&
 				isRetryableCommitTransportError(err) {
+				retryUsed = true
 				continue
 			}
 			return false
@@ -714,8 +738,6 @@ func (c *Consumer) sendBatchCommitWithContext(requestParent context.Context, off
 		LogError("Batch commit rejected: %s", respStr)
 		return false
 	}
-
-	return false
 }
 
 func (c *Consumer) assignmentCanCommit(generation uint64, allowClosing bool) bool {
@@ -764,6 +786,12 @@ func (c *Consumer) exchangeBatchCommit(ctx context.Context, conn net.Conn, reque
 		return nil, fmt.Errorf("read BATCH_COMMIT response: %w", err)
 	}
 	return resp, nil
+}
+
+// A retry sends the identical generation/member and offset vector. A later
+// registration, ownership fence or invalid request still requires handoff.
+func retryableCoordinatorCommit(err *BrokerError) bool {
+	return err != nil && err.Retryable && (err.Code == "consumer_metadata_recovering" || err.Code == "coordinator_not_available")
 }
 
 func isRetryableCommitTransportError(err error) bool {
@@ -1151,47 +1179,53 @@ func parseGroupAssignments(resp string) []int {
 }
 
 func (c *Consumer) fetchOffsetWithRetry(partition int) (uint64, error) {
-	ctx := c.assignmentContext()
-	var lastErr error
-	for attempt := 1; attempt <= 5; attempt++ {
-		offset, err := c.fetchOffset(partition)
+	ctx, cancel := boundedRequestContext(c.assignmentContext(), c.requestTimeout())
+	defer cancel()
+	backoff := 100 * time.Millisecond
+	nonLoadingAttempts := 0
+	for {
+		offset, err := c.fetchOffset(ctx, partition)
 		if err == nil {
 			return offset, nil
 		}
-		lastErr = err
 		if !isRetryableFetchOffsetError(err) {
 			return 0, err
 		}
-		if attempt == 5 {
-			var brokerErr *BrokerError
-			if errors.As(err, &brokerErr) && strings.EqualFold(brokerErr.Code, "NOT_COORDINATOR") {
-				c.logCoordinatorRetryExhausted("FETCH_OFFSET", attempt, 5)
+		var brokerErr *BrokerError
+		loading := errors.As(err, &brokerErr) && retryableCoordinatorCommit(brokerErr)
+		// Offset fetch is read-only. A loading coordinator can take longer
+		// than five quick retries; use the configured request deadline and
+		// the assignment cancellation fence for this explicit rejection.
+		if !loading {
+			nonLoadingAttempts++
+			if nonLoadingAttempts >= 5 {
+				if brokerErr != nil && strings.EqualFold(brokerErr.Code, "NOT_COORDINATOR") {
+					c.logCoordinatorRetryExhausted("FETCH_OFFSET", nonLoadingAttempts, 5)
+				}
+				return 0, err
 			}
-			break
 		}
 		select {
 		case <-ctx.Done():
 			return 0, ctx.Err()
-		case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+		case <-time.After(backoff):
 		}
+		backoff = min(backoff*2, time.Second)
 	}
-	return 0, lastErr
 }
 
-func (c *Consumer) fetchOffset(partition int) (uint64, error) {
-	if err := c.assignmentContext().Err(); err != nil {
+func (c *Consumer) fetchOffset(ctx context.Context, partition int) (uint64, error) {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 
-	requestCtx, cancelRequest := boundedRequestContext(c.assignmentContext(), c.requestTimeout())
-	defer cancelRequest()
-	conn, err := c.getCoordinatorConnContext(requestCtx)
+	conn, err := c.getCoordinatorConnContext(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer c.forgetCoordinatorConnection(conn)
 	defer func() { _ = conn.Close() }()
-	cleanup, err := bindConnectionToContext(requestCtx, conn)
+	cleanup, err := bindConnectionToContext(ctx, conn)
 	if err != nil {
 		return 0, err
 	}

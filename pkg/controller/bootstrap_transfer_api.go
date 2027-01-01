@@ -63,6 +63,9 @@ func (ch *CommandHandler) ConfigureBootstrapTransferSource(ctx context.Context, 
 		source.replicaCapture = func(ctx context.Context, ticket *fsm.ReplicaBootstrapSourceTicket) (*fsm.ReplicaBootstrapCapture, error) {
 			return ticket.CaptureContext(ctx, func(source *topic.BootstrapSource, fence disk.BootstrapFence) (*disk.BootstrapExport, error) {
 				if !ticket.EventSourcing() {
+					if ticket.IncludesConsumerHistory() {
+						return source.ExportWithHistoryOwnedContext(ctx, fence)
+					}
 					return source.ExportOwnedContext(ctx, fence, nil)
 				}
 				return handler.ExportBootstrapWithCatalogOwnedContext(ctx, fence.Topic, fence.Partition, source, fence.LifecycleEpoch, fence)

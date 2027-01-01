@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -352,6 +353,74 @@ func TestBuildReplicaCatchupRequestsNeverTruncatesInISRAppendTail(t *testing.T) 
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 	require.Equal(t, "in-flight", messages[0].Payload)
+}
+
+type schedulerFlushStorage struct {
+	*disk.DiskHandler
+	ordinary, committed atomic.Int64
+	lastHWM             atomic.Uint64
+}
+
+func (s *schedulerFlushStorage) Flush() {
+	s.ordinary.Add(1)
+	s.DiskHandler.Flush()
+}
+
+func (s *schedulerFlushStorage) FlushCommittedData(hwm uint64) {
+	s.committed.Add(1)
+	s.lastHWM.Store(hwm)
+	s.DiskHandler.FlushCommittedData(hwm)
+}
+
+type schedulerFlushProvider struct {
+	*disk.DiskManager
+	storage *schedulerFlushStorage
+}
+
+func (p *schedulerFlushProvider) GetHandler(name string, id int) (types.StorageHandler, error) {
+	handler, err := p.DiskManager.GetHandler(name, id)
+	if err != nil {
+		return nil, err
+	}
+	p.storage = &schedulerFlushStorage{DiskHandler: handler.(*disk.DiskHandler)}
+	return p.storage, nil
+}
+
+func (p *schedulerFlushProvider) GetHandlerWithPolicy(name string, id int, policy string, hours int, bytes int64) (types.StorageHandler, error) {
+	handler, err := p.DiskManager.GetHandlerWithPolicy(name, id, policy, hours, bytes)
+	if err != nil {
+		return nil, err
+	}
+	p.storage = &schedulerFlushStorage{DiskHandler: handler.(*disk.DiskHandler)}
+	return p.storage, nil
+}
+
+func TestBuildReplicaCatchupRequestReusesCommittedFlushBarrier(t *testing.T) {
+	var provider *schedulerFlushProvider
+	state, partition := indexedRecoveryFSMWithProvider(t, []types.Message{{Offset: 0, Payload: "committed"}}, func(dm *disk.DiskManager) topic.HandlerProvider {
+		provider = &schedulerFlushProvider{DiskManager: dm}
+		return provider
+	})
+	state.partitionMetadata["orders-0"].ISR = []string{"node-1", "node-2"}
+	require.NotNil(t, provider.storage)
+	ordinary, committed := provider.storage.ordinary.Load(), provider.storage.committed.Load()
+	_, needed, err := state.BuildReplicaCatchupRequestContext(t.Context(), "node-2", "orders", 0)
+	require.NoError(t, err)
+	require.False(t, needed)
+	require.Equal(t, ordinary, provider.storage.ordinary.Load())
+	require.Equal(t, committed+1, provider.storage.committed.Load())
+	require.Equal(t, uint64(1), provider.storage.lastHWM.Load())
+
+	// An uncommitted suffix must still be drained and synced by the existing
+	// committed-data flush policy without advancing or truncating it.
+	require.NoError(t, partition.ReplicaAppendWithMode([]types.Message{{Offset: 1, Payload: "tail"}}, false))
+	_, needed, err = state.BuildReplicaCatchupRequestContext(t.Context(), "node-2", "orders", 0)
+	require.NoError(t, err)
+	require.False(t, needed)
+	require.Equal(t, uint64(1), partition.GetHWM())
+	require.Equal(t, uint64(2), partition.NextOffset())
+	require.Equal(t, uint64(2), provider.storage.GetFlushedOffset())
+	require.Equal(t, committed+2, provider.storage.committed.Load())
 }
 
 func TestBuildReplicaCatchupRequestsRepairsLaggingMetadataLeaderFromActiveISR(t *testing.T) {

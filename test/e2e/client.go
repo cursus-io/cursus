@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -143,9 +144,13 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 	bc.requestMu.Lock()
 	defer bc.requestMu.Unlock()
 	const maxRetries = 5
+	const coordinatorLoadingTimeout = 30 * time.Second
 	var lastErr error
+	loadingDeadline := time.Now().Add(coordinatorLoadingTimeout)
+	loading := false
 
-	for i := 0; i <= maxRetries; i++ {
+	for i := 0; i <= maxRetries || loading && time.Now().Before(loadingDeadline); i++ {
+		loading = false
 		if err := bc.connect(); err != nil {
 			lastErr = err
 			bc.rotateAddrs()
@@ -189,7 +194,11 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 					bc.closeInternal()
 					bc.preferAddr(redirectAddr)
 					lastErr = err
-					util.Debug("Coordinator moved to %s, retrying (%d/%d)", redirectAddr, i, maxRetries)
+					loading = isConsumerCoordinatorCommand(command)
+					if loading && !time.Now().Before(loadingDeadline) {
+						return "", fmt.Errorf("coordinator routing timeout: %w", err)
+					}
+					util.Debug("Coordinator moved to %s, retrying (attempt=%d)", redirectAddr, i+1)
 					time.Sleep(500 * time.Millisecond)
 					continue
 				}
@@ -202,11 +211,35 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 					continue
 				}
 				if shouldRetryBrokerError(cmdPayload, brokerErr) {
-					bc.closeInternal()
-					bc.rotateAddrs()
+					delay := 100 * time.Millisecond
+					if isConsumerCoordinatorCommand(command) {
+						delay = min(delay<<min(i, 5), 2*time.Second)
+					}
+					// A loading response is an explicit rejection on a live
+					// connection. Retrying the same coordinator avoids wasting
+					// the bounded attempts on needless redirect round trips.
+					if isConsumerCoordinatorCommand(command) && (brokerErr.Code == "consumer_metadata_recovering" || brokerErr.Code == "coordinator_not_available") {
+						// Continue safe read-only requests or explicitly rejected,
+						// membership-fenced requests within the bounded recovery
+						// budget; do not extend ambiguous transport retries.
+						loading = true
+						if !time.Now().Before(loadingDeadline) {
+							return "", fmt.Errorf("coordinator loading timeout: %w", err)
+						}
+						delay = min(delay, time.Until(loadingDeadline))
+						if brokerErr.Code == "consumer_metadata_recovering" {
+							_ = conn.SetReadDeadline(time.Time{})
+						} else {
+							bc.closeInternal()
+							bc.rotateAddrs()
+						}
+					} else {
+						bc.closeInternal()
+						bc.rotateAddrs()
+					}
 					lastErr = err
-					util.Debug("Retryable broker error on idempotent command, retrying (%d/%d): %v", i, maxRetries, err)
-					time.Sleep(100 * time.Millisecond)
+					util.Debug("Retryable broker error, retrying (attempt=%d): %v", i+1, err)
+					time.Sleep(delay)
 					continue
 				}
 				return "", err
@@ -229,6 +262,15 @@ func (bc *BrokerClient) SendCommand(cmdTopic, cmdPayload string, readTimeout tim
 	return "", fmt.Errorf("command failed after retries: %w", lastErr)
 }
 
+func isConsumerCoordinatorCommand(command wire.Command) bool {
+	switch command {
+	case wire.CommandJoinGroup, wire.CommandSyncGroup, wire.CommandCommitOffset, wire.CommandFetchOffset, wire.CommandGroupStatus, wire.CommandSendOffsetsToTxn, wire.CommandHeartbeat:
+		return true
+	default:
+		return false
+	}
+}
+
 func shouldRetryBrokerError(cmdPayload string, brokerErr *wire.BrokerError) bool {
 	if brokerErr == nil || !brokerErr.Retryable {
 		return false
@@ -238,7 +280,22 @@ func shouldRetryBrokerError(cmdPayload string, brokerErr *wire.BrokerError) bool
 	}
 
 	command, _, err := wire.ParseCommandText(cmdPayload)
-	if err != nil || command != wire.CommandJoinGroup {
+	if err != nil {
+		return false
+	}
+	switch command {
+	case wire.CommandSendOffsetsToTxn:
+		// Group readiness/transaction-owner admission is checked before
+		// AddOffsets and its replicated mutation. A staging or sync failure
+		// after that boundary must remain terminal to this retry.
+		return (brokerErr.Code == "consumer_metadata_recovering" || brokerErr.Code == "coordinator_not_available") &&
+			brokerErr.Fields["reason"] == ""
+	case wire.CommandCommitOffset, wire.CommandSyncGroup, wire.CommandHeartbeat:
+		// The same membership/generation and, for commits, monotonic offset
+		// permit a retry after explicit coordinator unavailability.
+		return brokerErr.Code == "consumer_metadata_recovering" || brokerErr.Code == "coordinator_not_available"
+	case wire.CommandJoinGroup:
+	default:
 		return false
 	}
 	// JOIN_GROUP appends a random suffix before persisting the member, so an
@@ -380,6 +437,21 @@ func isIdempotent(payload string) bool {
 		// not an idempotency key for CREATE. Replaying the same definition patch is
 		// a no-op (or a deterministic conflict), so every CREATE payload is safe.
 		return true
+	case wire.CommandCommitOffset:
+		// The identical absolute offset is a no-op under the same member
+		// and generation. Ownership changes or a newer committed offset
+		// are fenced by the server, including after an ambiguous timeout.
+		generation, generationErr := strconv.ParseUint(request.Fields["generation"], 10, 64)
+		_, offsetErr := strconv.ParseUint(request.Fields["offset"], 10, 64)
+		_, partitionErr := strconv.ParseUint(request.Fields["partition"], 10, 64)
+		return generationErr == nil && generation > 0 && offsetErr == nil && partitionErr == nil &&
+			request.Fields["member"] != "" && request.Fields["group"] != "" && request.Fields["topic"] != "" && request.Fields["ownership"] == ""
+	case wire.CommandHeartbeat:
+		// Repeating this same heartbeat only refreshes an existing member's
+		// session. A replaced generation or member is still rejected.
+		generation, err := strconv.ParseUint(request.Fields["generation"], 10, 64)
+		return err == nil && generation > 0 && request.Fields["member"] != "" &&
+			request.Fields["group"] != "" && request.Fields["topic"] != "" && request.Fields["protocol"] == ""
 	case wire.CommandPublish:
 		return strings.EqualFold(request.Fields["isIdempotent"], "true")
 	default:
