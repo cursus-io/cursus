@@ -391,9 +391,14 @@ func (ch *CommandHandler) HandleCommand(rawCmd string, ctx *ClientContext) (resp
 	if resp := ch.authorizeClientCommand(input, ctx); resp != "" {
 		return ch.fail(rawCmd, resp)
 	}
-	if err := ch.consumerCommandReadinessError(input); err != nil {
+	request, err := ch.beginConsumerCommand(ctx.RequestContext(), input)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ch.fail(rawCmd, requestTimeoutOutcome(ctx.RequestContext(), "not_accepted"))
+		}
 		return ch.fail(rawCmd, err.Error())
 	}
+	defer request.Release()
 	if _, topicMismatch := raftApplyLifecycleTopic(input); topicMismatch {
 		return ch.fail(rawCmd, "ERROR: raft_apply_topic_mismatch")
 	}

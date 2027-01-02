@@ -281,6 +281,11 @@ func waitConsumerHistoryPublication(ctx context.Context, previous time.Duration)
 }
 
 func (ch *CommandHandler) publishConsumerHistorySegment(ctx context.Context, plan *consumerRecoveryPlan, target int, selected disk.ConsumerHistorySegment, certificate *coordinator.ConsumerHistoryCompactionPlan, sweep *coordinator.ConsumerHistorySweep) (result disk.CompactionResult, err error) {
+	// Skip an already ineligible target without closing admission. Repeat
+	// the authoritative check under the FSM fence before installation.
+	if allowed, reason := ch.distributedCompactionAllowed(config.ConsumerOffsetsTopicName, target); !allowed {
+		return result, fmt.Errorf("consumer history replica gate: %s", reason)
+	}
 	state := ch.Cluster.RaftManager.GetFSM()
 	err = retryConsumerHistoryFence(ctx, func() (bool, error) {
 		entered := false
@@ -394,6 +399,7 @@ func (ch *CommandHandler) withConsumerHistoryFence(ctx context.Context, fn func(
 	}
 	release, err := ch.Coordinator.TryBeginConsumerHistoryPublication(ctx)
 	if errors.Is(err, coordinator.ErrConsumerSnapshotBusy) {
+		metrics.ConsumerHistoryDeferrals.Inc()
 		return fsm.ErrConsumerMetadataFencePending
 	}
 	if err != nil {
