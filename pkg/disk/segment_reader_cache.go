@@ -3,6 +3,7 @@ package disk
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"golang.org/x/exp/mmap"
 )
@@ -12,6 +13,7 @@ const defaultSegmentReaderCacheEntries = 8
 type segmentReaderCache struct {
 	mu         sync.Mutex
 	entries    map[uint64]*segmentReaderEntry
+	active     map[uint64]int // foreground leases, including uncached fallbacks
 	maxEntries int
 	clock      uint64
 	closed     bool
@@ -25,6 +27,7 @@ type segmentReaderEntry struct {
 	reader   *mmap.ReaderAt
 	refs     int
 	lastUsed uint64
+	lastRead time.Time
 	stale    bool
 }
 
@@ -47,12 +50,13 @@ type segmentReaderCacheStats struct {
 func newSegmentReaderCache(maxEntries int) *segmentReaderCache {
 	return &segmentReaderCache{
 		entries:    make(map[uint64]*segmentReaderEntry),
+		active:     make(map[uint64]int),
 		maxEntries: maxEntries,
 	}
 }
 
 func (c *segmentReaderCache) acquire(base uint64, path string) (*segmentReaderLease, error) {
-	if c == nil || c.maxEntries <= 0 {
+	if c == nil {
 		reader, err := mmap.Open(path)
 		if err != nil {
 			return nil, err
@@ -65,28 +69,36 @@ func (c *segmentReaderCache) acquire(base uint64, path string) (*segmentReaderLe
 	if c.closed {
 		return nil, fmt.Errorf("segment reader cache is closed")
 	}
+	if c.active == nil {
+		c.active = make(map[uint64]int)
+	}
 	c.clock++
 	if entry, ok := c.entries[base]; ok && !entry.stale {
 		entry.refs++
+		c.active[base]++
 		entry.lastUsed = c.clock
+		entry.lastRead = time.Now()
 		c.hits++
 		return &segmentReaderLease{cache: c, entry: entry, reader: entry.reader}, nil
 	}
 
 	c.misses++
-	if len(c.entries) >= c.maxEntries && !c.evictOldestIdleLocked() {
+	if c.maxEntries <= 0 || len(c.entries) >= c.maxEntries && !c.evictOldestIdleLocked() {
 		reader, err := mmap.Open(path)
 		if err != nil {
 			return nil, err
 		}
-		return &segmentReaderLease{reader: reader}, nil
+		c.active[base]++
+		entry := &segmentReaderEntry{base: base, reader: reader, refs: 1, stale: true, lastRead: time.Now()}
+		return &segmentReaderLease{cache: c, entry: entry, reader: reader}, nil
 	}
 	reader, err := mmap.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	entry := &segmentReaderEntry{base: base, reader: reader, refs: 1, lastUsed: c.clock}
+	entry := &segmentReaderEntry{base: base, reader: reader, refs: 1, lastUsed: c.clock, lastRead: time.Now()}
 	c.entries[base] = entry
+	c.active[base]++
 	return &segmentReaderLease{cache: c, entry: entry, reader: reader}, nil
 }
 
@@ -116,8 +128,15 @@ func (c *segmentReaderCache) release(entry *segmentReaderEntry) error {
 		return fmt.Errorf("segment reader %d released without a reference", entry.base)
 	}
 	entry.refs--
+	entry.lastRead = time.Now()
+	c.active[entry.base]--
+	if c.active[entry.base] == 0 {
+		delete(c.active, entry.base)
+	}
 	if entry.refs == 0 && (entry.stale || c.closed) {
-		delete(c.entries, entry.base)
+		if c.entries[entry.base] == entry {
+			delete(c.entries, entry.base)
+		}
 		return entry.reader.Close()
 	}
 	return nil
@@ -196,7 +215,7 @@ func (c *segmentReaderCache) stats() segmentReaderCacheStats {
 	}
 }
 
-func (l *segmentReaderLease) Reader() *mmap.ReaderAt {
+func (l *segmentReaderLease) Reader() segmentReadAt {
 	if l == nil {
 		return nil
 	}

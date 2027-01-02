@@ -643,6 +643,17 @@ func (dh *DiskHandler) ReadMessages(offset uint64, max int) ([]types.Message, er
 // storage bytes retained by the result. A first record larger than maxBytes is
 // returned on its own so every valid record remains consumable.
 func (dh *DiskHandler) ReadMessagesBounded(offset uint64, maxRecords, maxBytes int, allowOversizedFirst bool) ([]types.Message, int, error) {
+	return dh.readMessagesBounded(offset, maxRecords, maxBytes, allowOversizedFirst, false)
+}
+
+// ReadMessagesForMaintenance preserves ordinary read semantics while avoiding
+// retaining cold closed-segment pages solely for a background history scan.
+func (dh *DiskHandler) ReadMessagesForMaintenance(offset uint64, maxRecords, maxBytes int, allowOversizedFirst bool) ([]types.Message, int, error) {
+	return dh.readMessagesBounded(offset, maxRecords, maxBytes, allowOversizedFirst, true)
+}
+
+func (dh *DiskHandler) readMessagesBounded(offset uint64, maxRecords, maxBytes int, allowOversizedFirst, maintenance bool) ([]types.Message, int, error) {
+	maintenance = maintenance && maintenanceCacheAdviceEnabled
 	dh.replacementMu.RLock()
 	defer dh.replacementMu.RUnlock()
 	atomic.AddInt32(&dh.activeReaders, 1)
@@ -697,8 +708,10 @@ func (dh *DiskHandler) ReadMessagesBounded(offset uint64, maxRecords, maxBytes i
 			continue
 		}
 
-		var lease *segmentReaderLease
-		if segBase == currentSegment {
+		var lease segmentReadLease
+		if maintenance && segBase != currentSegment {
+			lease, err = openMaintenanceSegment(currentFile, actualSize, dh.segmentReaders, segBase)
+		} else if segBase == currentSegment {
 			// mmap.ReaderAt captures the file length at open time. Never cache the
 			// active segment because an append would leave the mapping stale.
 			reader, openErr := mmap.Open(currentFile)
@@ -776,11 +789,11 @@ func (dh *DiskHandler) ReadMessagesBounded(offset uint64, maxRecords, maxBytes i
 	return messages, decodedBytes, nil
 }
 
-func (dh *DiskHandler) readMessagesFromPositionBounded(reader *mmap.ReaderAt, position uint64, max, maxBytes int, allowOversizedFirst bool, targetOffset, segmentBase uint64, allowPartialTail, allowOffsetGaps bool) ([]types.Message, int, bool, error) {
+func (dh *DiskHandler) readMessagesFromPositionBounded(reader segmentReadAt, position uint64, max, maxBytes int, allowOversizedFirst bool, targetOffset, segmentBase uint64, allowPartialTail, allowOffsetGaps bool) ([]types.Message, int, bool, error) {
 	var readBytes, frames int64
 	if dh.internalMetadata {
 		defer func() {
-			// Actual mmap ReadAt return counts, including rejected headers,
+			// Actual storage ReadAt return counts, including rejected headers,
 			// partial failures and retries. This is logical frame I/O, not
 			// physical device I/O and not merely visible key/payload bytes.
 			metrics.RecordRecoveryBytes(metrics.RecoveryConsumerFrames, metrics.RecoveryReadBytes, readBytes)
