@@ -237,3 +237,49 @@ func TestStreamAdvancesPastEmptyFilteredPage(t *testing.T) {
 	require.Equal(t, "visible", batch.Messages[0].Payload)
 	require.Equal(t, uint64(1), batch.Messages[0].Offset)
 }
+
+func TestConsumeFailedResponseKeepsUndeliveredCursor(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.LogDir = t.TempDir()
+	storage := &authTestStorage{messages: []types.Message{{Offset: 0, Payload: "first"}, {Offset: 1, Payload: "second"}}}
+	topics := topic.NewTopicManager(cfg, &authStorageProvider{storage: storage}, nil)
+	require.NoError(t, topics.CreateTopic("delivery", 1, false, false))
+	handler := NewCommandHandler(topics, cfg, nil, nil, nil)
+	defer func() { _ = handler.Close() }()
+	partition, err := topics.GetTopic("delivery").GetPartition(0)
+	require.NoError(t, err)
+	partition.SetHWM(2)
+	ctx := NewClientContext("g", 0)
+	ctx.OffsetCache["unrelated"] = 42
+	const cmd = "CONSUME topic=delivery partition=0 offset=0 group=g member=m batch=1"
+	args, err := handler.parseCommonArgs(parseKeyValueArgs(cmd[8:]))
+	require.NoError(t, err)
+	key := consumerOffsetCacheKey("delivery", args)
+	for offset := uint64(0); offset < 2; offset++ {
+		server, client := net.Pipe()
+		require.NoError(t, client.Close())
+		_, err := handler.HandleConsumeCommand(server, cmd, ctx)
+		_ = server.Close()
+		require.ErrorContains(t, err, "failed to stream batch")
+		if offset == 0 {
+			require.NotContains(t, ctx.OffsetCache, key)
+		} else {
+			require.Equal(t, offset, ctx.OffsetCache[key])
+		}
+		server, client = net.Pipe()
+		done := make(chan error, 1)
+		go func() { _, e := handler.HandleConsumeCommand(server, cmd, ctx); done <- e }()
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(2*time.Second)))
+		data, err := util.ReadWithLength(client)
+		_ = client.Close()
+		require.NoError(t, <-done)
+		_ = server.Close()
+		require.NoError(t, err)
+		batch, err := util.DecodeBatchMessages(data)
+		require.NoError(t, err)
+		require.Len(t, batch.Messages, 1)
+		require.Equal(t, offset, batch.Messages[0].Offset)
+		require.Equal(t, offset+1, ctx.OffsetCache[key])
+		require.Equal(t, uint64(42), ctx.OffsetCache["unrelated"])
+	}
+}

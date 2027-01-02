@@ -153,8 +153,10 @@ never retries an executed transaction or commit.
 
 The wait happens before command dispatch. It never holds a lifecycle lock
 while waiting. A long poll releases priority between reads and a stream
-takes priority for each read, independently of its setup request. A stream
-read has the same one-second maintenance bound. No timer is created on
+takes priority for each read, independently of its setup request. An established
+stream defers reads during publication to its next poll without entering
+the wait queue or advancing its cursor. A CONSUME request stages scan
+progress until the response write succeeds. No timer is created on
 the uncontended path. Normal recovery, restore and bootstrap retain their
 existing checks and can preempt foreground priority at any time. Internal
 metadata writes and readiness probes do not join the queue.
@@ -172,7 +174,7 @@ record counts.
 | --- | --- |
 | `cursus_consumer_history_exclusive_seconds` | Histogram of individual exclusive admission holds, including attempts that defer. The existing publish phase also counts pauses between segments. |
 | `cursus_consumer_history_wait_seconds` | Histogram of foreground waits, excluding immediate overflow. |
-| `cursus_consumer_history_admission_total{outcome}` | Contended requests admitted after waiting, rejected at capacity, expired, cancelled or blocked by recovery (`admitted`, `full`, `timeout`, `cancelled`, `recovery`). |
+| `cursus_consumer_history_admission_total{outcome}` | Contended requests admitted after waiting, rejected at capacity, expired, cancelled or blocked by recovery (`admitted`, `full`, `timeout`, `cancelled`, `recovery`). Established streams count deferred polls as `stream_deferred`. |
 | `cursus_consumer_history_busy_total` | Publication attempts deferred by contention at the coordinator. |
 
 Run the deterministic contention tests with

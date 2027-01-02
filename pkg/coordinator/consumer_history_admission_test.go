@@ -159,3 +159,22 @@ func BenchmarkConsumerHistoryAdmission(b *testing.B) {
 		}
 	})
 }
+
+func TestConsumerHistoryStreamPollDefersOnlyForPublication(t *testing.T) {
+	var c Coordinator
+	publish := startHistory(t, &c)
+	_, err := c.TryBeginConsumerStreamRead()
+	require.ErrorIs(t, err, ErrConsumerSnapshotBusy)
+	require.Zero(t, c.consumerAdmission.historyWaiters)
+	publish()
+	read, err := c.TryBeginConsumerStreamRead()
+	require.NoError(t, err)
+	_, err = c.TryBeginConsumerHistoryPublication(context.Background())
+	require.ErrorIs(t, err, ErrConsumerSnapshotBusy)
+	read.Release()
+	recovery, err := c.BeginConsumerMetadataRecovery(context.Background())
+	require.NoError(t, err)
+	defer recovery()
+	_, err = c.TryBeginConsumerStreamRead()
+	require.ErrorIs(t, err, ErrConsumerMetadataRecovering)
+}

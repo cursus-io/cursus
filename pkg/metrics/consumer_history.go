@@ -25,7 +25,7 @@ var (
 	})
 	ConsumerHistoryAdmission = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "cursus_consumer_history_admission_total",
-		Help: "Contended foreground requests by outcome: admitted, full, timeout, cancelled or recovery.",
+		Help: "Contended foreground requests by outcome: admitted, full, timeout, cancelled, recovery or stream_deferred.",
 	}, []string{"outcome"})
 	ConsumerHistoryDeferrals = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "cursus_consumer_history_busy_total",

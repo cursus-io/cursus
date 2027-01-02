@@ -35,6 +35,17 @@ func (r *ConsumerRequest) Release() {
 // recovery. The normal counted admission and ownership checks still apply.
 // Callers must release before a long poll, socket write or stream idle wait.
 func (c *Coordinator) BeginConsumerRequest(ctx context.Context) (ConsumerRequest, error) {
+	return c.beginConsumerRequest(ctx, false)
+}
+
+// TryBeginConsumerStreamRead lets an established stream defer an idle poll
+// instead of queueing or closing the connection during history publication.
+// Only ErrConsumerSnapshotBusy means retry on the next poll.
+func (c *Coordinator) TryBeginConsumerStreamRead() (ConsumerRequest, error) {
+	return c.beginConsumerRequest(context.Background(), true)
+}
+
+func (c *Coordinator) beginConsumerRequest(ctx context.Context, stream bool) (ConsumerRequest, error) {
 	if c == nil || c.standalone {
 		return ConsumerRequest{}, nil
 	}
@@ -48,6 +59,11 @@ func (c *Coordinator) BeginConsumerRequest(ctx context.Context) (ConsumerRequest
 	if !g.historyOnlyLocked() {
 		g.mu.Unlock()
 		return ConsumerRequest{}, ErrConsumerMetadataRecovering
+	}
+	if stream {
+		g.mu.Unlock()
+		metrics.ConsumerHistoryAdmission.WithLabelValues("stream_deferred").Inc()
+		return ConsumerRequest{}, ErrConsumerSnapshotBusy
 	}
 	if g.historyWaiters >= maxConsumerHistoryWaiters {
 		g.mu.Unlock()
