@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/cursus-io/cursus/pkg/config"
@@ -18,9 +20,13 @@ import (
 // certificate. An append beyond the captured committed end stays invisible.
 type consumerHistoryPagedSource struct {
 	ctx    context.Context
+	ch     *CommandHandler
 	reader consumerRecoveryReader
 	plan   *consumerRecoveryPlan
 	budget consumerHistoryReadBudget
+	// Optional early rejection only; publication still validates every fence.
+	authority  *coordinator.ConsumerHistoryAuthority
+	identities map[int]string
 }
 
 var _ coordinator.ConsumerMetadataIndexReader = (*consumerHistoryPagedSource)(nil)
@@ -47,9 +53,64 @@ func newConsumerHistoryPagedSource(ctx context.Context, ch *CommandHandler, plan
 		reader.indexTopicInstance = t.Definition().InstanceID
 	}
 	return &consumerHistoryPagedSource{
-		ctx: ctx, reader: reader, plan: plan,
+		ctx: ctx, ch: ch, reader: reader, plan: plan, identities: make(map[int]string),
 		budget: consumerHistoryReadBudget{recordsPerSecond: int64(recordsPerSecond), bytesPerSecond: int64(bytesPerSecond)},
 	}
+}
+
+// Stop consuming history once a captured authority/topology is known to be
+// obsolete. Ordinary appends beyond the captured cut remain valid. A busy
+// authority observation is inconclusive and does not invalidate useful work.
+func (s *consumerHistoryPagedSource) checkReadAuthority() error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if s.authority == nil {
+		return nil
+	}
+	current, err := s.ch.Coordinator.TryCaptureConsumerHistoryAuthority()
+	if err != nil && !errors.Is(err, coordinator.ErrConsumerSnapshotBusy) {
+		return err
+	}
+	if err == nil && current != *s.authority {
+		return fmt.Errorf("consumer history authority changed before page read")
+	}
+	metadata, err := s.ch.Cluster.RaftManager.GetFSM().ConsumerMetadataRecoverySnapshot()
+	if err != nil {
+		return err
+	}
+	if len(metadata) != len(s.plan.metadata) {
+		return ErrConsumerRecoveryPending
+	}
+	for p, before := range s.plan.metadata {
+		after := metadata[p]
+		if after.CommittedHWM < before.CommittedHWM {
+			return ErrConsumerRecoveryPending
+		}
+		after.CommittedHWM = before.CommittedHWM
+		if !reflect.DeepEqual(before, after) {
+			return fmt.Errorf("consumer history topology changed before page read")
+		}
+	}
+	return nil
+}
+
+func (s *consumerHistoryPagedSource) withReadPartition(partition int, fn func(consumerHistorySource) error) error {
+	if err := s.checkReadAuthority(); err != nil {
+		return err
+	}
+	return s.withPartition(partition, func(source consumerHistorySource) error {
+		if expected := s.identities[partition]; expected != "" {
+			identity, err := source.ConsumerMetadataIndexIdentity(partition)
+			if err != nil {
+				return err
+			}
+			if identity != expected {
+				return fmt.Errorf("consumer history source changed before page read")
+			}
+		}
+		return fn(source)
+	})
 }
 
 // A page or source check concerns only its requested partition. The cut vector
@@ -115,6 +176,9 @@ func (s *consumerHistoryPagedSource) ConsumerMetadataIndexIdentity(partition int
 		identity, err = source.ConsumerMetadataIndexIdentity(partition)
 		return err
 	})
+	if err == nil && s.identities[partition] == "" {
+		s.identities[partition] = identity
+	}
 	return identity, err
 }
 
@@ -128,7 +192,7 @@ func (s *consumerHistoryPagedSource) ReadCommittedConsumerMetadata(name string, 
 		var scanNext uint64
 		var scannedRecords, payloadBytes, decodedBytes int
 		var local bool
-		err := s.withPartition(partition, func(source consumerHistorySource) (err error) {
+		err := s.withReadPartition(partition, func(source consumerHistorySource) (err error) {
 			local = source.views[partition] != nil
 			if !local {
 				messages, err = source.ReadCommittedConsumerMetadata(name, partition, cursor, min(max, consumerHistoryScanPageRecords))
@@ -172,7 +236,20 @@ func consumerHistoryPayloadBytes(messages []types.Message) int {
 
 func (s *consumerHistoryPagedSource) ReadRawConsumerMetadataIndex(partition int, next uint64, max int) ([]types.Message, error) {
 	var messages []types.Message
-	err := s.withPartition(partition, func(source consumerHistorySource) (err error) {
+	err := s.withReadPartition(partition, func(source consumerHistorySource) (err error) {
+		if max <= 0 || next >= s.plan.ends[partition] {
+			return nil
+		}
+		if view := source.views[partition]; view != nil {
+			messages, _, err = view.ReadMessagesBounded(next, min(max, consumerHistoryScanPageRecords), consumerHistoryScanPageBytes, true)
+			for i, message := range messages {
+				if message.Offset >= s.plan.ends[partition] {
+					messages = messages[:i]
+					break
+				}
+			}
+			return err
+		}
 		messages, err = source.ReadRawConsumerMetadataIndex(partition, next, min(max, consumerHistoryScanPageRecords))
 		return err
 	})

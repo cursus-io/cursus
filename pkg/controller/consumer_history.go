@@ -25,6 +25,8 @@ type consumerHistoryCursor struct {
 	raw       coordinator.ConsumerHistoryRawCache
 }
 
+var errConsumerHistoryReplicaLag = errors.New("consumer history replica temporarily behind commit boundary")
+
 func (c *consumerHistoryCursor) advance(partition int, first uint64) {
 	c.partition, c.first, c.valid = partition, first, true
 }
@@ -167,7 +169,10 @@ func (ch *CommandHandler) compactConsumerHistory(ctx context.Context, cursor *co
 	if len(segments) > 1 {
 		_, end = segments[len(segments)-1].Range()
 	}
-	counted := &consumerHistoryCountingReader{ConsumerMetadataIndexReader: newConsumerHistoryPagedSource(ctx, ch, plan)}
+	source := newConsumerHistoryPagedSource(ctx, ch, plan)
+	authority := work.Authority()
+	source.authority = &authority
+	counted := &consumerHistoryCountingReader{ConsumerMetadataIndexReader: source}
 	certificate, err = work.PrepareCached(counted, target, first, end, len(segments) > 1, raw)
 	if err == nil && len(segments) > 1 {
 		var safe bool
@@ -296,6 +301,9 @@ func (ch *CommandHandler) publishConsumerHistorySegment(ctx context.Context, pla
 				return e
 			}
 			if allowed, reason := ch.distributedCompactionAllowed(config.ConsumerOffsetsTopicName, target); !allowed {
+				if reason == "replica_not_caught_up" {
+					return fmt.Errorf("%w: consumer history replica gate: %s", errConsumerHistoryReplicaLag, reason)
+				}
 				return fmt.Errorf("consumer history replica gate: %s", reason)
 			}
 			return plan.local[target].WithConsumerHistoryInstallation(ctx, func(view *topic.PartitionReadView, install func(disk.ConsumerHistorySegment, disk.ConsumerHistoryRemovalCertificate) (disk.CompactionResult, error)) error {
@@ -326,10 +334,12 @@ func (ch *CommandHandler) publishConsumerHistorySegment(ctx context.Context, pla
 				})
 			})
 		})
-		if errors.Is(e, topic.ErrConsumerHistoryBusy) {
+		if errors.Is(e, topic.ErrConsumerHistoryBusy) || errors.Is(e, errConsumerHistoryReplicaLag) {
 			// The partition callback never ran. Release both admission and the
 			// FSM fence before retrying so an in-flight replication decision can
-			// apply and release its partition mutation gate.
+			// apply and release its partition mutation gate. A temporarily
+			// lagging commit boundary also precedes installation: release both
+			// fences and recheck them before reusing the completed certificate.
 			return false, fsm.ErrConsumerMetadataFencePending
 		}
 		return entered, e
