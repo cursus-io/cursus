@@ -78,6 +78,9 @@ func (s *consumerHistoryPagedSource) withPartition(partition int, fn func(consum
 		return err
 	}
 	return p.WithReadViewContext(s.ctx, func(view *topic.PartitionReadView) error {
+		if err := view.UseConsumerHistoryScanCache(); err != nil {
+			return err
+		}
 		if view.CommittedEnd() < s.plan.ends[partition] {
 			return fmt.Errorf("%w: partition %d committed end is below the captured cut", ErrConsumerRecoveryPending, partition)
 		}

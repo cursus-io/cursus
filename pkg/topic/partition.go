@@ -1135,6 +1135,15 @@ func (p *Partition) readMessagesBounded(offset uint64, maxRecords, maxBytes int,
 	return fitMessagesToDecodedBudget(messages, maxBytes, allowOversizedFirst)
 }
 
+func (p *Partition) readMessagesForMaintenance(offset uint64, maxRecords, maxBytes int, allowOversizedFirst bool) ([]types.Message, int, error) {
+	if reader, ok := p.dh.(interface {
+		ReadMessagesForMaintenance(uint64, int, int, bool) ([]types.Message, int, error)
+	}); ok {
+		return reader.ReadMessagesForMaintenance(offset, maxRecords, maxBytes, allowOversizedFirst)
+	}
+	return p.readMessagesBounded(offset, maxRecords, maxBytes, allowOversizedFirst)
+}
+
 func fitMessagesToDecodedBudget(messages []types.Message, maxBytes int, allowOversizedFirst bool) ([]types.Message, int, error) {
 	if maxBytes <= 0 {
 		return messages, estimateDecodedMessageBytes(messages), nil
@@ -1311,6 +1320,10 @@ func (p *Partition) readVisibleCommittedBounded(offset uint64, max, maxBytes int
 }
 
 func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHWM uint64, maxVisible, maxBytes, maxScanned int, allowOversizedFirst bool, markers map[transactionMarkerKey]transactionMarkerInfo, resolver TransactionDecisionResolver) ([]types.Message, int, int, int, uint64, error) {
+	return p.readCommittedScanRangeUsing(offset, scanLimit, committedHWM, maxVisible, maxBytes, maxScanned, allowOversizedFirst, markers, resolver, p.readMessagesBounded)
+}
+
+func (p *Partition) readCommittedScanRangeUsing(offset, scanLimit, committedHWM uint64, maxVisible, maxBytes, maxScanned int, allowOversizedFirst bool, markers map[transactionMarkerKey]transactionMarkerInfo, resolver TransactionDecisionResolver, read func(uint64, int, int, bool) ([]types.Message, int, error)) ([]types.Message, int, int, int, uint64, error) {
 	if offset >= scanLimit {
 		return nil, 0, 0, 0, offset, nil
 	}
@@ -1348,7 +1361,7 @@ func (p *Partition) readCommittedScanRangeBounded(offset, scanLimit, committedHW
 				break
 			}
 		}
-		batch, batchBytes, err := p.readMessagesBounded(current, readMax, remainingBytes, allowOversizedFirst && decodedBytes == 0)
+		batch, batchBytes, err := read(current, readMax, remainingBytes, allowOversizedFirst && decodedBytes == 0)
 		if err != nil {
 			return nil, decodedBytes, scannedRecords, scannedPayloadBytes, offset, err
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/types"
 )
 
@@ -19,6 +20,21 @@ type PartitionReadView struct {
 	generation          uint64
 	offline             bool
 	end                 uint64
+	consumerHistoryScan bool
+}
+
+// UseConsumerHistoryScanCache changes only this callback's raw/metadata reads.
+// Foreground views, active segments and offline snapshot readers keep their
+// ordinary cache behavior. It does not alter any visibility or recovery fence.
+func (v *PartitionReadView) UseConsumerHistoryScanCache() error {
+	if err := v.check(); err != nil {
+		return err
+	}
+	if v.offline || v.snapshotCut != nil || v.p.topic != config.ConsumerOffsetsTopicName {
+		return fmt.Errorf("maintenance cache policy requires a live consumer history view")
+	}
+	v.consumerHistoryScan = true
+	return nil
 }
 
 func (p *Partition) WithReadView(fn func(*PartitionReadView) error) error {
@@ -151,7 +167,13 @@ func (v *PartitionReadView) ReadMessages(offset uint64, max int) ([]types.Messag
 		page, err := v.snapshotCut.ReadRawPage(v.snapshotCut.ctx, offset, max, 0, true)
 		return page.Messages, err
 	}
-	records, err := v.p.readMessages(offset, max)
+	var records []types.Message
+	var err error
+	if v.consumerHistoryScan {
+		records, _, err = v.p.readMessagesForMaintenance(offset, max, 1<<20, true)
+	} else {
+		records, err = v.p.readMessages(offset, max)
+	}
 	if v.offline {
 		for i, m := range records {
 			if m.Offset >= v.end {
@@ -169,7 +191,11 @@ func (v *PartitionReadView) ReadMessagesBounded(offset uint64, max, maxBytes int
 		page, err := v.snapshotCut.ReadRawPage(v.snapshotCut.ctx, offset, max, maxBytes, oversized)
 		return page.Messages, page.DecodedBytes, err
 	}
-	records, n, err := v.p.readMessagesBounded(offset, max, maxBytes, oversized)
+	read := v.p.readMessagesBounded
+	if v.consumerHistoryScan {
+		read = v.p.readMessagesForMaintenance
+	}
+	records, n, err := read(offset, max, maxBytes, oversized)
 	if v.offline {
 		for i, m := range records {
 			if m.Offset >= v.end {
@@ -270,7 +296,11 @@ func (v *PartitionReadView) readCommittedMetadataWindow(offset, scanEnd, end uin
 	}
 	v.p.txnMarkerMu.RLock()
 	defer v.p.txnMarkerMu.RUnlock()
-	return v.p.readCommittedScanRangeBounded(offset, scanEnd, end, max, maxBytes, maxScanRecords, true, v.p.txnMarkers, v.p.txnResolver)
+	read := v.p.readMessagesBounded
+	if v.consumerHistoryScan {
+		read = v.p.readMessagesForMaintenance
+	}
+	return v.p.readCommittedScanRangeUsing(offset, scanEnd, end, max, maxBytes, maxScanRecords, true, v.p.txnMarkers, v.p.txnResolver, read)
 }
 func (v *PartitionReadView) OffsetRange() (PartitionOffsetRange, error) {
 	if err := v.check(); err != nil {
