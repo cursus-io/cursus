@@ -12,6 +12,7 @@ import (
 )
 
 func init() {
+	prometheus.MustRegister(ConsumerHistoryExclusiveSeconds, ConsumerHistoryWaitSeconds, ConsumerHistoryAdmission, ConsumerHistoryDeferrals)
 	prometheus.MustRegister(ConsumerHistoryPhaseSeconds, ConsumerHistoryRuns, ConsumerHistorySkips, ConsumerHistoryReadRecords, ConsumerHistoryReadPayloadBytes, ConsumerHistoryRemovedRecords, ConsumerHistoryRemovedBytes)
 	prometheus.MustRegister(recoveryWork, recoveryAttempts, RetentionHolds)
 	prometheus.MustRegister(MessagesProcessed, MessagesPerSec, LatencyHist, QueueSize, CleanupCount, SeqNumGapTotal, SeqNumDuplicateTotal)

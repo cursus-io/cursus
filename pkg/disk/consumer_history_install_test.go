@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/cursus-io/cursus/pkg/config"
 	"github.com/cursus-io/cursus/pkg/coordinator"
@@ -83,6 +84,30 @@ func TestConsumerHistoryPublicationFailureStillFencesWrites(t *testing.T) {
 	reopened := openConsumerHistoryDisks(t, cfg, 10, false)
 	assertHistoryDiskRecovery(t, cfg, reopened, 10)
 	require.NoError(t, reopened.handlers[0].writeAvailabilityError())
+}
+
+func TestConsumerHistoryInstallerDefersDuringDiskMaintenance(t *testing.T) {
+	cfg := consumerHistoryDiskConfig(t, t.TempDir())
+	r := openConsumerHistoryDisks(t, cfg, 10, true)
+	c := historyDiskCoordinator(t, cfg, r)
+	d := r.handlers[0]
+	segments, err := d.ConsumerHistorySegments(context.Background(), r.end)
+	require.NoError(t, err)
+	require.Len(t, segments, 1)
+	plan, err := c.PrepareConsumerHistoryCompaction(r, 0, 0, r.end)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	func() {
+		d.maintenanceMu.Lock()
+		defer d.maintenanceMu.Unlock()
+		_, err := d.RefreshConsumerHistorySegment(ctx, segments[0])
+		require.ErrorIs(t, err, errHistoryMaintenanceBusy)
+		_, err = d.RewriteCertifiedConsumerHistory(ctx, segments[0], plan)
+		require.ErrorIs(t, err, errHistoryMaintenanceBusy)
+	}()
+	require.NoError(t, d.CheckContentGeneration(segments[0].generation))
+	assertHistoryDiskRecovery(t, cfg, r, 10)
 }
 
 func TestConsumerHistoryInstallerRejectsStaleOrForgedRemoval(t *testing.T) {

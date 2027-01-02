@@ -140,6 +140,48 @@ and abrupt process exit at all nine replacement durability stages. Compare full
 state, physical provenance and raw producer/control recovery. Whole-broker
 measurements remain separate from these correctness tests.
 
+### Foreground admission during publication
+
+A distributed broker gives consumer commands priority over optional history
+publication. A request arriving during a segment installation can wait for
+its release for up to one second, subject to the caller's earlier deadline.
+At most 128 callers can wait per coordinator. A full queue or an expired
+maintenance budget returns the existing retryable
+`consumer_metadata_recovering` error. Request cancellation and deadline
+expiry use the existing cancellation and timeout responses. The broker
+never retries an executed transaction or commit.
+
+The wait happens before command dispatch. It never holds a lifecycle lock
+while waiting. A long poll releases priority between reads and a stream
+takes priority for each read, independently of its setup request. A stream
+read has the same one-second maintenance bound. No timer is created on
+the uncontended path. Normal recovery, restore and bootstrap retain their
+existing checks and can preempt foreground priority at any time. Internal
+metadata writes and readiness probes do not join the queue.
+
+Publication still takes the exclusive lease and repeats the replica and
+certificate checks under the FSM fence. A busy disk maintenance lock at
+segment refresh or certified rewrite defers the attempt before any file
+changes. No cancellation is added inside durable installation.
+When foreground traffic is
+continuous, publication can defer and disk reclamation may take longer.
+Watch these metrics alongside the existing phase durations and reclaimed
+record counts.
+
+| Metric | Interpretation |
+| --- | --- |
+| `cursus_consumer_history_exclusive_seconds` | Histogram of individual exclusive admission holds, including attempts that defer. The existing publish phase also counts pauses between segments. |
+| `cursus_consumer_history_wait_seconds` | Histogram of foreground waits, excluding immediate overflow. |
+| `cursus_consumer_history_admission_total{outcome}` | Contended requests admitted after waiting, rejected at capacity, expired, cancelled or blocked by recovery (`admitted`, `full`, `timeout`, `cancelled`, `recovery`). |
+| `cursus_consumer_history_busy_total` | Publication attempts deferred by contention at the coordinator. |
+
+Run the deterministic contention tests with
+`go test -race ./pkg/coordinator ./pkg/controller -run 'TestConsumerHistory(ForegroundLoad|CommandBurst|AdmissionWaitLimits|RecoveryTakesPriority)'`.
+The burst test uses virtual time and 128 simultaneous callers per round.
+The dispatch test substitutes the final handler so no data is written.
+Measure admission overhead separately with
+`go test ./pkg/coordinator -run '^$' -bench BenchmarkConsumerHistoryAdmission -benchmem`.
+
 ## Implementation and rollout contract
 
 The current integration base is official main

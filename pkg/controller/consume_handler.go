@@ -37,9 +37,8 @@ func (ch *CommandHandler) HandleConsumeCommand(conn net.Conn, rawCmd string, ctx
 	if authResp := ch.authorizeClientPermissions("CONSUME", argsMap, ctx, PermissionTopicRead, PermissionGroup); authResp != "" {
 		return 0, fmt.Errorf("%s", authResp)
 	}
-	if err := ch.consumerReadinessError(); err != nil {
-		return 0, err
-	}
+	// HandleCommand checked admission before dispatch. A long poll must
+	// release its foreground priority while waiting for new messages.
 	if err := ch.validateConsumeArgs(argsMap); err != nil {
 		return 0, err
 	}
@@ -69,6 +68,11 @@ func (ch *CommandHandler) HandleConsumeCommand(conn net.Conn, rawCmd string, ctx
 	var allMessages []types.Message
 
 	readAvailable := func() error {
+		request, err := ch.beginConsumerRequest(ctx.RequestContext())
+		if err != nil {
+			return err
+		}
+		defer request.Release()
 		for _, tName := range matchedTopics {
 			if totalStreamed >= cArgs.BatchSize {
 				break
@@ -131,7 +135,13 @@ func (ch *CommandHandler) HandleConsumeCommand(conn net.Conn, rawCmd string, ctx
 		return totalStreamed, err
 	}
 
-	if err := ch.validateCooperativeFetch(cArgs); err != nil {
+	request, err := ch.beginConsumerRequest(ctx.RequestContext())
+	if err != nil {
+		return 0, err
+	}
+	err = ch.validateCooperativeFetch(cArgs)
+	request.Release()
+	if err != nil {
 		return 0, err
 	}
 	batchData, err := util.EncodeBatchMessages(cArgs.TopicName, cArgs.PartitionID, "1", false, allMessages)
@@ -334,9 +344,11 @@ func (ch *CommandHandler) HandleStreamCommand(conn net.Conn, rawCmd string, ctx 
 	if authResp := ch.authorizeClientPermissions("STREAM", argsMap, ctx, PermissionTopicRead, PermissionGroup); authResp != "" {
 		return fmt.Errorf("%s", authResp)
 	}
-	if err := ch.consumerReadinessError(); err != nil {
+	request, err := ch.beginConsumerRequest(ctx.RequestContext())
+	if err != nil {
 		return err
 	}
+	defer request.Release()
 	if err := ch.validateStreamArgs(argsMap); err != nil {
 		return err
 	}
@@ -380,6 +392,13 @@ func (ch *CommandHandler) HandleStreamCommand(conn net.Conn, rawCmd string, ctx 
 	// delivered offset so empty filtered pages cannot strand later visible data.
 	scanOffset := actualOffset
 	readFn := func(offset uint64, max int) ([]types.Message, error) {
+		// The setup request has ended. Bound each read independently and
+		// never pin admission for the lifetime of this stream.
+		request, err := ch.beginConsumerRequest(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		defer request.Release()
 		stable, found, err := ch.stableGroupOffset(cArgs.GroupName, cArgs.TopicName, cArgs.PartitionID)
 		if err != nil {
 			return nil, err

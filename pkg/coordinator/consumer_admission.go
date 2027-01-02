@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
+
+	"github.com/cursus-io/cursus/pkg/metrics"
 )
 
 // ErrConsumerMetadataRecovering is stable and wire-ready so callers can retry
@@ -19,6 +22,8 @@ var ErrConsumerMetadataRecoveryStandalone = errors.New("exclusive consumer metad
 type consumerAdmission struct {
 	mu                           sync.Mutex
 	active                       int
+	foreground, historyWaiters   int
+	publishingHistory            bool
 	recoveries                   int
 	owned                        bool
 	lease                        uint64 // Monotonic identity; zero is never an acquired lease.
@@ -85,7 +90,11 @@ func (c *Coordinator) ConsumerOperationsReadinessError() error {
 }
 
 func (g *consumerAdmission) unavailableLocked() bool {
-	return g.recoveries != 0 || len(g.tickets) != 0 || g.startupPending || g.restoreInstalling || g.restoreError != nil || g.completedGeneration != g.requiredGeneration
+	return g.recoveries != 0 || g.recoveryRequiredLocked()
+}
+
+func (g *consumerAdmission) recoveryRequiredLocked() bool {
+	return len(g.tickets) != 0 || g.startupPending || g.restoreInstalling || g.restoreError != nil || g.completedGeneration != g.requiredGeneration
 }
 
 // BeginConsumerMetadataRecovery closes ordinary admission and drains admitted
@@ -149,14 +158,20 @@ func (c *Coordinator) TryBeginConsumerHistoryPublication(ctx context.Context) (f
 	if g.unavailableLocked() {
 		return nil, ErrConsumerMetadataRecovering
 	}
-	if g.active != 0 || g.owned {
+	if g.active != 0 || g.owned || g.foreground != 0 || g.historyWaiters != 0 {
 		return nil, ErrConsumerSnapshotBusy
 	}
 	g.recoveries++
 	g.lease++
 	g.owned = true
+	g.publishingHistory = true
+	started := time.Now()
 	g.notifyLocked()
-	return g.releaseRecoveryLease(), nil
+	release := g.releaseRecoveryLease()
+	return sync.OnceFunc(func() {
+		release()
+		metrics.ConsumerHistoryExclusiveSeconds.Observe(time.Since(started).Seconds())
+	}), nil
 }
 
 func (g *consumerAdmission) releaseRecoveryLease() func() {
@@ -166,6 +181,7 @@ func (g *consumerAdmission) releaseRecoveryLease() func() {
 			g.mu.Lock()
 			defer g.mu.Unlock()
 			g.owned = false
+			g.publishingHistory = false
 			g.recoveries--
 			g.notifyLocked()
 		})

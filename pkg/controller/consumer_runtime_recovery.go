@@ -231,14 +231,22 @@ func (ch *CommandHandler) consumerReadinessError() error {
 	return ch.Coordinator.ConsumerOperationsReadinessError()
 }
 
-func (ch *CommandHandler) consumerCommandReadinessError(input commandInput) error {
+func (ch *CommandHandler) beginConsumerRequest(ctx context.Context) (coordinator.ConsumerRequest, error) {
+	if !ch.isDistributed() || ch.Coordinator == nil {
+		return coordinator.ConsumerRequest{}, nil
+	}
+	return ch.Coordinator.BeginConsumerRequest(ctx)
+}
+
+func (ch *CommandHandler) beginConsumerCommand(ctx context.Context, input commandInput) (coordinator.ConsumerRequest, error) {
 	switch input.Name {
 	case "GROUP", "REGISTER_GROUP", "JOIN_GROUP", "SYNC_GROUP", "LEAVE_GROUP", "LIST_GROUPS", "GROUP_STATUS", "COMMIT", "COMMIT_OFFSET", "BATCH_COMMIT", "FETCH_OFFSET", "HEARTBEAT", "FETCH", "CONSUME", "STREAM", "INIT_PRODUCER_ID", "SEND_OFFSETS_TO_TXN", "END_TXN":
-		return ch.consumerReadinessError()
+		return ch.beginConsumerRequest(ctx)
 	case "PUBLISH", "BATCH_PUBLISH":
+		// Internal metadata writes may already hold replication locks.
 		if input.Args["topic"] == config.ConsumerOffsetsTopicName {
-			return ch.consumerReadinessError()
+			return coordinator.ConsumerRequest{}, ch.consumerReadinessError()
 		}
 	}
-	return nil
+	return coordinator.ConsumerRequest{}, nil
 }

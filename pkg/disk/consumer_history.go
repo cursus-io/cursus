@@ -2,6 +2,7 @@ package disk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -30,6 +31,10 @@ func (s ConsumerHistorySegment) Empty() bool { return s.empty }
 // The checked installation still validates the sidecars and range.
 func (s ConsumerHistorySegment) Prunable() bool { return s.prunable }
 
+// Publication already holds consumer admission and the FSM fence. Never
+// queue behind another disk maintenance pass while blocking foreground work.
+var errHistoryMaintenanceBusy = errors.New("consumer history publication deferred: disk maintenance busy")
+
 // RefreshConsumerHistorySegment is used only after the coordinator validates
 // the sweep's current prefix generation. Recheck the physical boundaries and
 // capture a fresh storage witness without statting every other segment again.
@@ -37,12 +42,13 @@ func (d *DiskHandler) RefreshConsumerHistorySegment(ctx context.Context, old Con
 	if old.owner != d || ctx.Err() != nil {
 		return ConsumerHistorySegment{}, ErrStaleContentGeneration
 	}
-	unlock, err := lockProofContext(ctx, &d.maintenanceMu)
-	if err != nil {
-		return ConsumerHistorySegment{}, err
+	if !d.maintenanceMu.TryLock() {
+		return ConsumerHistorySegment{}, errHistoryMaintenanceBusy
 	}
-	defer unlock()
-	d.mu.Lock()
+	defer d.maintenanceMu.Unlock()
+	if !d.mu.TryLock() {
+		return ConsumerHistorySegment{}, errHistoryMaintenanceBusy
+	}
 	defer d.mu.Unlock()
 	if err := d.writeAvailabilityError(); err != nil {
 		return ConsumerHistorySegment{}, err
@@ -160,11 +166,20 @@ func (d *DiskHandler) rewriteConsumerHistoryWithEvidence(ctx context.Context, se
 	if err = ctx.Err(); err != nil {
 		return result, err
 	}
-	unlock, err := lockProofContext(ctx, &d.maintenanceMu)
-	if err != nil {
-		return result, err
+	if preserveEvidence {
+		// Certified publication is entered through the exclusive live path.
+		// A busy disk invalidates this attempt before any file changes.
+		if !d.maintenanceMu.TryLock() {
+			return result, errHistoryMaintenanceBusy
+		}
+		defer d.maintenanceMu.Unlock()
+	} else {
+		unlock, lockErr := lockProofContext(ctx, &d.maintenanceMu)
+		if lockErr != nil {
+			return result, lockErr
+		}
+		defer unlock()
 	}
-	defer unlock()
 	if err = d.CheckContentGenerationContext(ctx, segment.generation); err != nil {
 		return result, err
 	}

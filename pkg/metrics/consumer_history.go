@@ -11,3 +11,24 @@ var (
 	ConsumerHistoryRemovedRecords   = prometheus.NewCounter(prometheus.CounterOpts{Name: "cursus_consumer_history_removed_records_total", Help: "Records removed by certified publication"})
 	ConsumerHistoryRemovedBytes     = prometheus.NewCounter(prometheus.CounterOpts{Name: "cursus_consumer_history_removed_frame_bytes_total", Help: "Original minus retained log frame bytes after certified publication; not physical I/O"})
 )
+
+var (
+	ConsumerHistoryExclusiveSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "cursus_consumer_history_exclusive_seconds",
+		Help:    "Time holding exclusive consumer admission per publication attempt, including deferred attempts.",
+		Buckets: prometheus.ExponentialBuckets(0.0001, 2, 18),
+	})
+	ConsumerHistoryWaitSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "cursus_consumer_history_wait_seconds",
+		Help:    "Foreground time waiting for history publication, excluding uncontended and overflow requests.",
+		Buckets: prometheus.ExponentialBuckets(0.0001, 2, 15),
+	})
+	ConsumerHistoryAdmission = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "cursus_consumer_history_admission_total",
+		Help: "Contended foreground requests by outcome: admitted, full, timeout, cancelled or recovery.",
+	}, []string{"outcome"})
+	ConsumerHistoryDeferrals = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "cursus_consumer_history_busy_total",
+		Help: "Publication attempts deferred before acquiring exclusive consumer admission due to contention.",
+	})
+)
